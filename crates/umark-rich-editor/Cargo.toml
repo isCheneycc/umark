@@ -1,0 +1,12 @@
+[package]
+name = "umark-rich-editor"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+umark-theme.workspace = true
+umark-workspace.workspace = true
+
+[lints]
+workspace = true

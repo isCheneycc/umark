@@ -1,0 +1,8 @@
+[package]
+name = "umark-document"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true

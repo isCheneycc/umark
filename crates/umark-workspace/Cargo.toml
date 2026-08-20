@@ -1,0 +1,13 @@
+[package]
+name = "umark-workspace"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+umark-assets.workspace = true
+umark-document.workspace = true
+umark-markdown.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,17 @@
+/target/
+
+# macOS metadata
+.DS_Store
+**/.DS_Store
+
+# Local editor state
+.idea/
+.vscode/
+*.swp
+*.swo
+*.tmp
+
+# Xcode user/build state
+DerivedData/
+xcuserdata/
+*.xcuserstate

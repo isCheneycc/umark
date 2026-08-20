@@ -1,0 +1,12 @@
+[package]
+name = "umark-render-html"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+umark-render-model.workspace = true
+umark-theme.workspace = true
+
+[lints]
+workspace = true
