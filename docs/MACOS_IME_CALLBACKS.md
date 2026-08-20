@@ -2,45 +2,49 @@
 
 ## Scope and status
 
-This report covers M0 Step 3C-2A only. It extends the String-backed low-level
-Proof from Step 3C-1 so a user can capture real Simplified Pinyin callback
-sequences and compare the macOS candidate window with Umark's returned caret
-bounds. It is not a formal Source Editor, `DocumentBuffer`, Rope, Markdown
-implementation, grapheme editor, Swift/FFI bridge, or Quick Look extension.
+This report now includes the real evidence gathered in M0 Step 3C-2B. It
+describes a short-String technical Proof built on public GPUI low-level input
+interfaces. It is not a formal Source Editor, `DocumentBuffer`, Rope,
+Markdown implementation, grapheme editor, Swift/FFI bridge, or Quick Look
+extension.
 
-The dependency revisions remain unchanged:
+The dependency pins did not move:
 
 | Dependency | Revision |
 |---|---|
 | `gpui-component` / `gpui-base` | `5e5a1a304b2a5a3d725c03b8759e9ba2b4ad58b3` |
 | Zed GPUI | `e0931d5a9dbf4f781b336fdf448739e74a2ac0b5` |
 
-With the user's explicit authorization, Codex used per-key computer control
-against the macOS Simplified Pinyin input method. A bulk `type_text` attempt was
-rejected as evidence because it bypassed IME and inserted ASCII directly; that
-scenario was reset. Per-key input did produce real marked-text callbacks and
-was used for the Space and Escape results below. Candidate-window overlays are
-not included in the app-scoped capture, so their visual position remains
-**Needs user manual verification**. The current decision remains **B2**.
+Real traces are indexed in
+[`ime-traces/step-3c-2b/INDEX.md`](ime-traces/step-3c-2b/INDEX.md).
+They were captured on 2026-08-20 with real macOS Simplified Pinyin and
+user-authorized per-key control. Candidate overlays are system UI and are not
+visible in app-scoped captures, so their final position remains **Needs user
+manual verification**.
+
+Step 3C-2B is classified **E1: callback evidence is sufficient to scope a
+separate Step 3C-2C termination-policy change**. The architectural result
+remains **B2**, because Escape restoration is intentionally still unfixed and
+candidate placement is not yet visually accepted.
 
 ## 1. Public low-level input path
 
-The Proof implements `gpui::EntityInputHandler` and installs a public
-`gpui::ElementInputHandler<LowLevelInputSpike>` with `Window::handle_input`
-during paint.
+The Proof implements `gpui::EntityInputHandler`, installs
+`gpui::ElementInputHandler<LowLevelInputSpike>` with
+`Window::handle_input`, and owns text, Selection, composition, and history.
 
-Exact locked-source locations:
+Locked-source locations:
 
 - Zed `crates/gpui/src/input.rs:10–96`: `EntityInputHandler`.
-- Zed `crates/gpui/src/input.rs:100–188`: `ElementInputHandler` forwarding.
-- Zed `crates/gpui/src/platform.rs:1635–1745`: UTF-16 platform
-  `InputHandler` contract corresponding to `NSTextInputClient`.
+- Zed `crates/gpui/src/input.rs:100–188`: `ElementInputHandler`.
+- Zed `crates/gpui/src/platform.rs:1635–1745`: UTF-16 platform input
+  contract corresponding to `NSTextInputClient`.
 - Zed `crates/gpui/src/window.rs:4739–4755`: focused handler installation.
-- Zed `crates/gpui_macos/src/window.rs:2849–2969`: AppKit
-  `selectedRange`, `markedRange`, `firstRectForCharacterRange`, `insertText`,
-  `setMarkedText`, and `unmarkText` forwarding.
+- Zed `crates/gpui_macos/src/window.rs:2849–2969`: macOS forwarding for
+  Selection, marked range, candidate bounds, committed text, marked text, and
+  unmark.
 
-The structured tracer can capture these event kinds:
+The trace records these public callbacks plus Umark history actions:
 
 ```text
 replace_text
@@ -54,299 +58,257 @@ bounds_requested
 point_index_requested
 focus_gained
 focus_lost
+undo
+redo
 ```
 
-No gpui-component Editor or EditorState owns text, Selection, composition, or
-Undo in this Proof.
+No gpui-component Editor or EditorState owns any part of this Proof.
 
-## 2. Trace format and privacy boundary
+## 2. Trace format and privacy
 
-The application retains at most the latest 100 events in memory. Every event
-contains:
+The in-memory ring retains at most 100 events. Each JSON event records sequence,
+monotonic elapsed microseconds, callback kind, composition before/after,
+requested UTF-16 and resolved UTF-8 range, replacement lengths, bounded
+replacement summary, Selection, marked range, history lengths, caret bounds,
+and a diagnostic note where relevant.
 
-- monotonic elapsed microseconds and sequence number;
-- event kind;
-- composition state before and after;
-- requested UTF-16 and resolved UTF-8 ranges;
-- replacement UTF-8-byte and UTF-16-unit lengths;
-- Selection and marked ranges before and after in both encodings;
-- Undo length before/after and Redo length before/after;
-- the current caret bounds in GPUI window coordinates; and
-- an error/classification note when applicable.
+The schema remains `umark-ime-trace-v1`. Text summaries are capped at 24
+Unicode scalar values. The saved evidence contains no complete document,
+absolute user path, input-method account data, unrelated clipboard content, or
+modeled sequence.
 
-`Copy Trace as JSON` copies schema `umark-ime-trace-v1` to the clipboard.
-Replacement text is not persisted or written to logs. The optional in-memory
-summary is limited to 24 Unicode scalar values and is explicitly named
-`replacement_summary_max_24_chars` in JSON. `Clear Trace` removes all retained
-events and resets the monotonic trace clock.
+The Step 3C-2B test-only observability patch adds `undo` and `redo` trace
+events. It records source and transaction ID, and reconciles the action source
+to `keyboard` after GPUI's resolved-keystroke observation without executing
+the action twice. It does not change composition classification.
 
-## 3. Composition state machine
+## 3. Composition policy retained during evidence collection
 
-The runtime states are:
+The runtime policy was deliberately left unchanged:
+
+| Public callback while composing | Current Proof behavior |
+|---|---|
+| `replace_text` | Explicit commit; one fragment-only `CompositionCommit` |
+| empty `replace_and_mark_text` | `AmbiguousTermination`; no silent commit/cancel |
+| `unmark_text` | `AmbiguousTermination`; no silent commit/cancel |
+
+No physical-key, input content, input-source identity, or timer heuristic is
+part of the state machine.
+
+## 4. Unified real callback Fingerprint matrix
+
+| Scenario | Callback Fingerprint | Final text result | Undo delta | Selection result | Current semantic classification |
+|---|---|---|---:|---|---|
+| Space commit | `marked* -> replace_text` | `中文` committed | +1 | Undo/Redo restored `0..0 <-> 6..6` UTF-8 | Explicit Commit |
+| Enter commit | `marked* -> replace_text` | raw `zhongwen` committed; no newline | +1 | Undo/Redo restored `0..0 <-> 8..8` | Explicit Commit |
+| Candidate number | `marked* -> replace_text` | candidate 2 committed `时` | +1 | `0..0 -> 3..3` UTF-8; Undo/Redo restored | Explicit Commit |
+| Escape | `marked* -> empty-marked` | original `English` not restored by current policy | 0 | Failed; ended `12..12`, not original `12..19` | Ambiguous |
+| Click editor | `marked* -> point lookup -> replace_text -> selection_updated` | raw `xianzai` committed, then caret moved | +1 | commit caret `7..7`, then click caret `121..121` | Explicit Commit, then Selection move |
+| Focus control | `marked* -> focus_lost only` | temporary marked `xian zai` retained | 0 | `8..8`, marked `0..8` retained | Composition remains Marked |
+| Window focus loss | `marked* -> no termination callback` | temporary marked `xian zai` retained after return | 0 | `8..8`, marked `0..8` retained | Composition remains Marked |
+| Input-source switch | `marked* -> replace_text` | raw `xianzai` committed | +1 | final `7..7`, marked cleared | Explicit Commit |
+
+The matrix contains no pair of semantically conflicting operations with an
+identical termination Fingerprint. In particular, the tested Escape
+`empty-marked` Fingerprint did not occur for editor click, control focus,
+window focus loss, or input-source switching.
+
+## 5. Scenario evidence
+
+### 5.1 Space commit (accepted Step 3C-2A evidence)
+
+Per-key `zhongwen` produced eight marked updates followed by
+`replace_text("中文")`. Marked updates kept Undo at 0. The final callback
+cleared marked range and changed Undo `0 -> 1`. One Undo and Redo restored
+both text and Selection. No `unmark_text` occurred.
+
+### 5.2 Enter commit
+
+Per-key `zhongwen` followed by Enter produced eight marked updates and a final
+`replace_text("zhongwen")`. On this machine Enter committed the raw Pinyin
+instead of the highlighted Chinese candidate. It did not insert a newline,
+cleared marked range, and created one transaction.
+
+### 5.3 Candidate-number commit
+
+Per-key `shi` followed by candidate number 2 produced three marked updates and
+`replace_text("时")`. It cleared marked range and created one transaction.
+Its termination shape matches Space and Enter: the content differs, but the
+public semantic boundary is the same explicit committed-text callback.
+
+### 5.4 Escape
+
+The accepted Step 3C-2A Escape trace selected `English` at UTF-8
+`12..19`, built marked `xian zai`, then received an empty
+`replace_and_mark_text`. It did not receive `replace_text` or
+`unmark_text`. The conservative runtime entered
+`AmbiguousTermination`, created no transaction, and did not restore the
+original fragment/Selection. This remains **Failed** and was not repaired in
+Step 3C-2B.
+
+### 5.5 Click another editor location
+
+The platform first requested a point index. It then sent
+`replace_text("xianzai")`, creating one composition transaction and clearing
+the mark, followed by `selection_updated` to the clicked caret
+`121..121`. This is an explicit commit followed by an independent mouse
+Selection change; it does not share Escape's empty-marked Fingerprint.
+
+### 5.6 Focus another GPUI control
+
+Clicking `Focus Other Control` emitted `focus_lost` after the marked
+updates. It emitted no committed text, empty marked update, or unmark.
+Temporary text and marked range remained, and Undo stayed 0.
+
+### 5.7 Native window focus loss
+
+Raising Finder and then returning to Umark emitted no input-handler
+`focus_lost`, `focus_gained`, or text termination callback after the final
+marked update. The GPUI FocusHandle remained the active input focus inside the
+window even while the native application was inactive. Temporary text and
+marked range remained, and Undo stayed 0.
+
+### 5.8 Input-source switch
+
+Switching from Simplified Pinyin to the U.S. layout during marked `xian zai`
+sent `replace_text("xianzai")`. It explicitly committed raw Pinyin, cleared
+the mark, and created one transaction. The input source was restored to
+Simplified Pinyin after capture.
+
+### 5.9 Replace an existing Selection
+
+The fixed Selection was `English` at UTF-8 `12..19` / UTF-16 `10..17`.
+Marked updates replaced only the current temporary range. Space committed
+`现在` through `replace_text`, producing one transaction and final Selection
+`18..18` UTF-8 / `12..12` UTF-16. Undo restored `English` and
+`12..19`; Redo restored `现在` and `18..18`.
+
+### 5.10 Native Edit menu Undo/Redo
+
+The real macOS Edit menu invoked Umark-owned actions after the Chinese
+Selection replacement. The trace records:
 
 ```text
-Idle
-Marked
-Committed
-Cancelled
-AmbiguousTermination
+undo source=menu transaction_id=1
+  Selection 18..18 -> 12..19
+  Undo 1 -> 0, Redo 0 -> 1
+
+redo source=menu transaction_id=1
+  Selection 12..19 -> 18..18
+  Undo 0 -> 1, Redo 1 -> 0
 ```
 
-The first non-empty `replace_and_mark_text_in_range` stores the original
-replacement fragment and Selection. Further marked updates replace only the
-temporary fragment and do not push Undo entries. A
-`replace_text_in_range` received while that state is pending is the only
-currently classified commit path; it creates one fragment-only
-`CompositionCommit` transaction.
+Both routes use the same `perform_undo` / `perform_redo` transaction system
+as buttons, shortcuts, and programmatic dispatch. No gpui-component Editor
+action is involved.
 
-Neither `unmark_text` nor an empty marked update carries an explicit public
-commit/cancel discriminator. The real tests now establish that Space commit
-ends with `replace_text`, while this Escape scenario ends with an empty
-`replace_and_mark_text`. The current Proof still handles an empty update
-conservatively because click, focus-loss, and input-method-switch termination
-have not yet been compared and could share that callback shape:
+### 5.11 Redo invalidation
 
-- marked range is cleared;
-- no Undo entry is created;
-- the original composition snapshot remains available;
-- state becomes `AmbiguousTermination`;
-- Undo/Redo remain blocked for that unresolved scenario; and
-- `Reset Scenario` restores a controlled test state.
+With the U.S. layout, the real sequence `A -> keyboard Undo -> B -> keyboard
+Redo attempt` ended with only `B`, Selection `1..1`, Undo 1, and Redo 0.
+The attempted Redo records `source=keyboard; no transaction available`.
+The new edit therefore clears the prior Redo branch.
 
-The `Cancelled` path still exists only in the modeled-sequence harness. The
-real Escape callback is distinguishable from the tested Space callback, but
-the runtime has not yet promoted the empty update to Cancel, so the Escape
-restoration test currently fails.
+## 6. Evidence comparison answers
 
-No Space, Enter, number, Escape, text-content, or timer heuristic is used.
+1. Every tested explicit commit ends with `replace_text`.
+2. Enter committed raw Pinyin on this machine and did not insert a newline.
+3. Candidate-number, Space, Enter, editor-click commit, and input-source-switch
+   commit share the same terminal `replace_text` semantic boundary.
+4. The empty marked update appeared only in the tested Escape scenario.
+5. Editor click is distinct: point lookup, explicit commit, then Selection.
+6. Control focus is distinct: `focus_lost` only, composition retained.
+7. Native window focus loss is distinct: no termination callback, composition
+   retained.
+8. Input-source switch is distinct: explicit `replace_text` commit.
+9. `unmark_text` did not occur in any accepted real trace.
+10. There is no observed user behavior to which a real `unmark_text` meaning
+    can be assigned.
+11. No two tested operations with conflicting final semantics produced the same
+    termination Fingerprint.
+12. No identical public termination sequence produced conflicting final text
+    semantics in this matrix.
 
-## 4. Real callback matrix
+The evidence is sufficient to propose a narrowly scoped Step 3C-2C rule for
+the observed empty-marked Escape path. Step 3C-2B intentionally does not apply
+that rule.
 
-| User operation | Real callback sequence | Classification | Status |
-|---|---|---|---|
-| Commit with Space | Eight marked updates, then `replace_text` | Explicit commit | Passed |
-| Commit with Enter | Not captured yet | Unresolved | Needs user manual verification |
-| Choose candidate with number | Not captured yet | Unresolved | Needs user manual verification |
-| Cancel with Escape while replacing `English` | Seven marked updates, then empty `replace_and_mark_text`; no `unmark_text` | Current runtime enters ambiguity and fails restoration | Failed |
-| Click another editor location | Not captured yet | Unresolved | Needs user manual verification |
-| Click `Focus Other Control` | Not captured yet | Unresolved | Needs user manual verification |
-| Window focus loss and return | Not captured yet | Unresolved | Needs user manual verification |
-| Replace an existing Selection | Not captured yet | Unresolved | Needs user manual verification |
-| Switch input method | Not captured yet | Unresolved | Needs user manual verification |
+## 7. Scenario isolation limitation
 
-### Space commit sequence
+`Reset Scenario` clears Umark state and trace, but the locked public GPUI API
+does not expose a way to discard the native `NSTextInputContext` marked
+session. After the control-focus scenario, macOS retained the platform
+composition across a Umark reset. The contaminated first window-focus-loss
+attempt was rejected and not saved.
 
-**Passed for `zhongwen` → `中文` at the start of the buffer.** The real callback
-sequence was:
+Every later scenario capable of retaining a platform composition began in a
+newly launched GPUI process. This preserves evidence isolation without private
+AppKit calls, an upstream patch, key-based inference, or a timer.
 
-```text
-replace_and_mark_text: z
-replace_and_mark_text: zh
-replace_and_mark_text: zho
-replace_and_mark_text: zhon
-replace_and_mark_text: zhong
-replace_and_mark_text: zhong w
-replace_and_mark_text: zhong we
-replace_and_mark_text: zhong wen
-replace_text: 中文
-```
+## 8. Candidate bounds and manual acceptance
 
-Every marked update kept Undo at 0. The final callback resolved UTF-8 range
-`0..9`, replaced it with 6 UTF-8 bytes / 2 UTF-16 units, cleared marked range,
-changed state `Marked → Committed`, and changed Undo `0 → 1`. There was no
-`unmark_text`. One `⌘Z` restored the original text and Selection `0..0`; one
-`⌘⇧Z` restored `中文` and Selection `6..6` UTF-8 (`2..2` UTF-16).
+Umark uses one `range_bounds` geometry source for the insertion caret, red
+dashed marker, diagnostics, and `bounds_for_range`. It combines shaped glyph
+x, actual line height, padding, element origin, line index, and vertical scroll
+offset. Locked `gpui_macos` converts that GPUI window rectangle to screen
+coordinates.
 
-### Enter commit sequence
+Codex confirmed that the red marker:
 
-**Needs user manual verification.** Select scenario 2 and repeat with Enter.
+- appears on the first line;
+- follows the middle-line control and controlled scroll;
+- appears beside line 30 at the visible bottom; and
+- is recomputed after native window zoom/resize.
 
-### Candidate-number sequence
+Those app-local observations do not validate the macOS candidate overlay.
 
-**Needs user manual verification.** Select scenario 3 and choose one candidate
-with its number key.
+| Candidate scenario | Current result |
+|---|---|
+| Ordinary first line | Needs user manual verification |
+| Multiline middle | Needs user manual verification |
+| After moving the window | Needs user manual verification |
+| After resizing the window | Needs user manual verification |
+| Lines 25–30 with caret at visible bottom after vertical scroll | Needs user manual verification |
 
-### Escape cancel sequence
+Pass only when the system candidate panel is anchored near the red dashed
+marker and follows move, resize, and scroll. An app-scoped screenshot that
+cannot see the system overlay is not a pass.
 
-**Failed — original text and Selection were not restored.** The test selected
-`English` at UTF-8 `12..19` / UTF-16 `10..17`, entered marked `xian zai`, and
-then pressed Escape. The termination callback was:
+## 9. Automatic tests
 
-```text
-replace_and_mark_text(
-    replacement range: implicit, resolved UTF-8 12..20,
-    replacement text length: 0
-)
-```
+`umark-source-editor` now has 34 tests. Step 3C-2B adds one test proving that
+late keyboard-source reconciliation updates only action metadata and does not
+reorder the trace. All composition replay tests remain explicitly modeled;
+none is presented as a standard macOS callback sequence.
 
-It changed `Marked → AmbiguousTermination`, cleared the marked range, kept Undo
-at 0, and moved Selection from `20..20` to `12..12`. It did not call
-`replace_text` or `unmark_text`. The current conservative implementation
-removed the temporary marked text but did not restore the original `English`
-fragment or its `12..19` Selection. `Reset Scenario` restored the controlled
-fixture after the trace was copied.
+## 10. Result and next decision boundary
 
-### Click and focus-loss sequences
+> **Step 3C-2B: E1 — callback evidence is sufficient.**
 
-**Needs user manual verification.** Scenarios 5–7 separately record an editor
-click, focus transfer to a rendered GPUI control, and native window
-deactivation/reactivation. Focus events and input-handler callbacks share one
-monotonic sequence, making their order observable.
+This means the termination matrix is complete enough to scope Step 3C-2C. It
+does not mean the low-level Proof is product-ready or that ADR 004 advances to
+B1. Overall status remains:
 
-### Input-method switch sequence
+> **B2 — input and Umark-owned Undo are feasible, but Escape restoration and
+> candidate-position acceptance remain explicit risks.**
 
-**Needs user manual verification.** Scenario 8 starts a Simplified Pinyin
-composition and then changes the active macOS input method. The result must be
-classified only from the captured public callbacks, not from observing the
-input-source switch itself.
+Step 3C-2C, if separately authorized, should implement and test only the
+evidence-backed termination policy. It must not infer from physical keys or
+timers.
 
-## 5. Meaning of `unmark_text`
+## 11. Known limitations
 
-The locked public trait describes `unmark_text` only as removal of the IME
-composing state. The macOS bridge forwards AppKit `unmarkText` directly; it
-does not add a commit/cancel flag. The locked gpui-component Editor commits its
-private Undo transaction on this callback, but that is component policy, not
-extra information in the public callback.
+- Escape still enters `AmbiguousTermination` and fails to restore the original
+  selected fragment/Selection.
+- `unmark_text` remains unobserved.
+- Umark Reset cannot clear a retained native IME context through the locked
+  public GPUI API; evidence capture used fresh processes where required.
+- Candidate positioning has not received user visual acceptance.
+- This remains a short-`String`, non-virtualized, 30-line test painter.
+- UTF-16 mapping is not the future indexed 10 MB strategy.
+- Grapheme-safe movement/deletion remains deferred.
+- The locked `block v0.1.6` future-incompatibility warning remains recorded;
+  no dependency was changed to suppress it.
 
-The Space and Escape traces did not call `unmark_text`, so its real meaning
-remains:
-
-> **Needs user manual verification.** If semantically different user actions
-> produce the same public callback sequence, record
-> `Public callback sequence is semantically ambiguous` and do not choose a
-> commit or cancel policy.
-
-## 6. Composition transaction and Selection evidence
-
-Pure modeled-sequence tests prove:
-
-- multiple marked updates add no Undo item;
-- an explicit modeled commit adds exactly one transaction;
-- one Undo restores the original affected fragment and Selection;
-- one Redo restores committed text and Selection;
-- a modeled cancel restores the original fragment and Selection with no Undo;
-- an ambiguous empty-mark or unmark sequence creates no transaction; and
-- an explicit later commit can resolve the retained ambiguous composition as
-  one transaction.
-
-The real Space test now confirms one Chinese commit transaction plus correct
-Undo/Redo Selection restoration for the tested insertion. The real Escape test
-confirms that the current runtime does not restore an existing Selection when
-it receives the observed empty marked update.
-
-## 7. Caret bounds coordinate path
-
-The public `InputHandler` comment calls the return value screen coordinates,
-but the locked macOS implementation defines the operative contract more
-precisely:
-
-1. Umark shapes each real line with GPUI's text system.
-2. `ShapedLine::x_for_index` provides x for the checked UTF-8 caret offset.
-3. Umark combines the element's window-coordinate content origin, real line
-   height, padding, line index, and vertical scroll offset.
-4. Umark returns that **GPUI window-coordinate** rectangle.
-5. `gpui_macos::first_rect_for_character_range` adds the native window frame
-   origin and flips y to create AppKit's screen rectangle.
-
-This is the same pattern used by the locked gpui-component Editor, which adds
-the `ElementInputHandler` bounds origin before returning its rectangle.
-
-The insertion caret, red dashed debug marker, diagnostics value, and
-`bounds_for_range` callback all use the same `range_bounds` geometry function.
-There is no fixed window origin, fixed first-line y, fixed glyph width, or
-fixed line height.
-
-## 8. Multiline and scroll test area
-
-The controlled String contains 30 lines. The editor viewport is height-limited
-and handles vertical wheel/trackpad deltas. Every shaped-line origin is:
-
-```text
-content window y + real line height × line index - vertical scroll offset
-```
-
-The test controls provide first/middle/last caret placement and top/middle/
-bottom scrolling. The caret bounds returned after scrolling are derived from
-the already scroll-adjusted shaped-line origins. This is only a candidate-
-position Spike; it is not virtualized product scrolling.
-
-## 9. Candidate-window visual matrix
-
-| Scenario | Caret marker implementation | macOS candidate result |
-|---|---|---|
-| Ordinary single visible line | Implemented | Needs user manual verification |
-| Multiple visible lines | Implemented | Needs user manual verification |
-| Window moved | Window-local bounds plus current native frame path | Needs user manual verification |
-| Window resized | Layout rebuilt from new element bounds | Needs user manual verification |
-| Vertically scrolled | Scroll offset subtracted from line origins | Needs user manual verification |
-| Caret at visible bottom | `Go to Last Line` / `Scroll to Bottom` available | Needs user manual verification |
-
-The red dashed marker makes the diagnostic split observable:
-
-- marker wrong: Umark layout/range calculation is wrong;
-- marker right but system panel wrong: GPUI/AppKit coordinate handoff is suspect;
-- both aligned: candidate path passes that scenario.
-
-## 10. Automatic tests
-
-`umark-source-editor` currently has 33 tests: the two retained Step 3B tests
-and 31 low-level Proof tests. Step 3C-2A adds modeled callback replay, strict
-ambiguity, the 100-event trace/JSON privacy boundary, first/middle/last-line
-geometry, padding, scrolling, resize, Chinese/Emoji byte positions, and
-UTF-16-to-UTF-8 caret-path coverage.
-
-The tests use only sequences labelled **modeled sequence**. They are not
-documented as standard macOS callback sequences.
-
-## 11. Manual procedure
-
-Run:
-
-```bash
-cargo run -p umark-app --locked
-```
-
-For each remaining in-app scenario (Space and Escape are already recorded):
-
-1. select the scenario;
-2. click `Reset Scenario`;
-3. perform only the stated operation with macOS Simplified Pinyin;
-4. compare the candidate panel with the red dashed caret marker when relevant;
-5. click `Copy Trace as JSON` before unrelated interaction; and
-6. return the JSON and the visual result using `Passed`, `Failed`, or
-   `Needs user manual verification`.
-
-For commit scenarios, also run one `⌘Z` and one `⌘⇧Z` and report text,
-Selection, marked range, and Undo delta. For the scroll scenario, use lines
-25–30 and place the caret near the visible viewport bottom.
-
-## 12. Current decision
-
-> **B2. Input and Umark-owned Undo are feasible, but real IME callback
-> semantics and candidate positioning still have explicit risks.**
-
-B1 is not selected because Escape restoration currently fails, Enter and
-candidate-number commits remain uncaptured, click/focus/input-method-switch
-termination remains unclassified, and candidate placement remains visually
-unchecked. C is not selected because the public interfaces exposed distinct
-Space and Escape callback shapes and can express the needed state; the safe
-policy for empty marked updates still requires comparison with the remaining
-termination scenarios.
-
-## 13. Known risks
-
-- The tested Escape sequence uses an empty marked update and currently loses
-  the replaced fragment/Selection. It must not be classified globally until
-  click, focus-loss, and input-method-switch traces are compared.
-- `unmark_text` was not emitted by either the tested Space or Escape sequence.
-- An ambiguous scenario intentionally blocks Undo/Redo until reset or a later
-  explicit committed callback; this is diagnostic behavior, not product UX.
-- Candidate-window position has not yet been visually verified in any required
-  scenario on this build.
-- The String and UTF-16 conversion remain short-Proof implementations and make
-  no 10 MB claim.
-- The 30-line painter is not virtualized, wrapped, or a formal editor viewport.
-- Scalar navigation/deletion remains unchanged; grapheme work is explicitly
-  deferred.
-- The locked `block v0.1.6` future-incompatibility notice remains recorded and
-  no dependency revision was moved.
+No Composition termination rule, formal editor, DocumentBuffer, Rope,
+Markdown, Grapheme implementation, or Swift/FFI work was added in Step 3C-2B.

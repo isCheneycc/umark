@@ -3,9 +3,11 @@
 ## Status
 
 Accepted for the M0 Step 3B feasibility decision on 2026-08-20. Reaffirmed by
-Step 3C-1 and Step 3C-2A with a provisional B2 result: the public low-level
-path and Umark-owned Undo are feasible, while real macOS IME callback semantics
-and candidate-window positioning still require user verification.
+Steps 3C-1, 3C-2A, and 3C-2B. The public low-level path and Umark-owned Undo are
+feasible. Step 3C-2B completed the requested termination-callback matrix with
+an E1 evidence result, while the overall result remains B2 because Escape
+restoration is not yet implemented and candidate positioning still requires
+user visual acceptance.
 
 ## Context
 
@@ -71,9 +73,16 @@ editing and Undo internals.
 - Public GPUI `EntityInputHandler` callbacks expose committed replacement,
   marked replacement, UTF-16 ranges, selected range, marked range, and caret
   bounds before client state mutation.
-- The Step 3B proof receives committed input into an independently owned short
-  String through only those public APIs. True Simplified Pinyin composition on
-  that proof remains a manual acceptance item.
+- The low-level Proof receives committed and marked Simplified Pinyin input
+  into an independently owned short String through only those public APIs.
+- Real Space, Enter, candidate-number, editor-click, and input-source-switch
+  commits all ended in `replace_text` and created exactly one transaction.
+- Escape alone ended in the tested empty marked update; editor click,
+  control-focus, native focus-loss, and input-source-switch scenarios did not
+  reuse that Fingerprint.
+- Native Edit-menu Undo/Redo restored the same transaction and Selection as
+  shortcuts. New ordinary input after Undo cleared Redo.
+- No accepted real trace emitted `unmark_text`.
 
 Detailed source locations, runtime observations, and the manual matrix are in
 `docs/SOURCE_EDITOR_FEASIBILITY.md`.
@@ -114,15 +123,15 @@ as commit or cancel. The tested Escape path produced the empty marked update,
 but other termination paths have not yet been compared, so the conservative
 runtime still enters `AmbiguousTermination` with no Undo entry.
 
-The first real Simplified Pinyin traces establish two distinct paths. Space
-commit emitted repeated `replace_and_mark_text` updates followed by
-`replace_text`; it created one transaction and its Undo/Redo restored
-Selection correctly. Escape while replacing selected `English` emitted an
-empty `replace_and_mark_text`, with no `replace_text` or `unmark_text`. The
-current conservative policy consequently failed to restore the original
-fragment and Selection. This keeps the result at B2 and requires comparison
-with click, focus-loss, and input-method-switch termination before adopting an
-empty marked update as a general Cancel signal.
+Step 3C-2B completed that comparison. Enter, candidate-number, editor-click,
+and input-source-switch commits all reached explicit `replace_text`. Control
+focus produced `focus_lost` only, and native window focus loss produced no
+input-handler termination callback; both retained marked composition. The
+empty marked update remained unique to the tested Escape path. No two
+operations with conflicting final semantics shared a termination Fingerprint.
+This is E1-quality evidence for a separately scoped Step 3C-2C policy change,
+but Step 3C-2B deliberately leaves the conservative
+`AmbiguousTermination` behavior unchanged.
 
 ## Consequences
 
@@ -136,9 +145,12 @@ empty marked update as a general Cancel signal.
 - The work is materially larger than wrapping gpui-component Editor, but it
   avoids a known impossible synchronization architecture.
 - The current GPUI dependency pins remain unchanged.
-- B1 is not approved. Space passed, but Escape restoration failed;
-  Enter/candidate-number, click/focus loss/input-method switch, and
-  move/resize/scroll candidate placement still need real evidence.
+- B1 is not approved. Escape restoration still fails under the deliberately
+  unchanged policy, and move/resize/scroll candidate placement still needs
+  user visual acceptance.
+- `Reset Scenario` cannot discard a native marked session because the locked
+  public GPUI API exposes no platform input-context reset. Evidence capture
+  used a fresh GPUI process after any non-terminating focus scenario.
 
 ## Rejected Options
 
@@ -162,13 +174,16 @@ is insufficient. No upstream code was copied or modified in Step 3B.
 
 Before any formal Source Editor implementation:
 
-1. Have the user complete the 12 real Pinyin/candidate scenarios in
-   `docs/MACOS_IME_CALLBACKS.md` and return the copied JSON traces plus visual
-   candidate results.
-2. Design the future Buffer's indexed UTF-8/UTF-16/line mapping and benchmark
+1. If separately authorized, execute Step 3C-2C to implement only the
+   evidence-backed composition termination rule. Do not infer from keys or a
+   timer.
+2. Have the user visually accept the five candidate-panel positions listed in
+   `docs/MACOS_IME_CALLBACKS.md` by comparing the system overlay with the red
+   marker.
+3. Design the future Buffer's indexed UTF-8/UTF-16/line mapping and benchmark
    it against a 10 MB fixture.
-3. Define grapheme-safe cursor/selection/delete semantics.
-4. Define Umark Actions and a single transaction/Undo boundary before adding
+4. Define grapheme-safe cursor/selection/delete semantics.
+5. Define Umark Actions and a single transaction/Undo boundary before adding
    rich layout behavior.
-5. Scope a separate Source Editor implementation milestone. Do not begin Swift
+6. Scope a separate Source Editor implementation milestone. Do not begin Swift
    FFI or formal document-core work as part of this ADR.

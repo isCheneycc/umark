@@ -1,4 +1,4 @@
-//! Technical validation code for M0 Steps 3C-1 and 3C-2A.
+//! Technical validation code for M0 Steps 3C-1 through 3C-2B.
 //!
 //! This is not the formal `DocumentBuffer` and not the formal Source Editor.
 
@@ -418,9 +418,15 @@ impl LowLevelInputSpike {
         if action.is_some_and(|action| action.as_any().is::<UmarkSpikeUndo>()) {
             self.last_action_source = Some(ActionSource::Keyboard);
             self.last_action = Some(SpikeEditKind::Undo);
+            self.trace
+                .borrow_mut()
+                .resolve_latest_action_source(ImeTraceEventKind::Undo, "keyboard");
         } else if action.is_some_and(|action| action.as_any().is::<UmarkSpikeRedo>()) {
             self.last_action_source = Some(ActionSource::Keyboard);
             self.last_action = Some(SpikeEditKind::Redo);
+            self.trace
+                .borrow_mut()
+                .resolve_latest_action_source(ImeTraceEventKind::Redo, "keyboard");
         }
         cx.notify();
     }
@@ -557,7 +563,8 @@ impl LowLevelInputSpike {
 
     fn perform_history_action(&mut self, source: ActionSource, action: SpikeEditKind) {
         self.last_ime_requested_range = None;
-        let before = self.buffer.selection();
+        let selection_before = self.buffer.selection();
+        let trace_before = self.trace_snapshot();
         let result = match action {
             SpikeEditKind::Undo => self.buffer.undo(),
             SpikeEditKind::Redo => self.buffer.redo(),
@@ -565,12 +572,36 @@ impl LowLevelInputSpike {
         };
         self.last_action_source = Some(source);
         self.last_action = Some(action);
-        self.selection_before_action = Some(before);
+        self.selection_before_action = Some(selection_before);
         self.selection_after_action = Some(self.buffer.selection());
-        match result {
-            Ok(_) => self.last_error = None,
-            Err(error) => self.record_error(&action.to_string(), error),
-        }
+        let note = match result {
+            Ok(Some(transaction)) => {
+                self.last_error = None;
+                format!("source={source}; transaction_id={}", transaction.id)
+            }
+            Ok(None) => {
+                self.last_error = None;
+                format!("source={source}; no transaction available")
+            }
+            Err(error) => {
+                let message = error.to_string();
+                self.record_error(&action.to_string(), error);
+                format!("source={source}; error={message}")
+            }
+        };
+        let kind = match action {
+            SpikeEditKind::Undo => ImeTraceEventKind::Undo,
+            SpikeEditKind::Redo => ImeTraceEventKind::Redo,
+            _ => return,
+        };
+        self.record_trace(
+            kind,
+            trace_before,
+            ImeTracePayload {
+                note: Some(note),
+                ..ImeTracePayload::default()
+            },
+        );
     }
 
     fn apply_selection(&mut self, selection: SpikeSelection) {

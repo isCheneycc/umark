@@ -20,6 +20,8 @@ pub enum ImeTraceEventKind {
     PointIndexRequested,
     FocusGained,
     FocusLost,
+    Undo,
+    Redo,
 }
 
 impl ImeTraceEventKind {
@@ -36,6 +38,8 @@ impl ImeTraceEventKind {
             Self::PointIndexRequested => "point_index_requested",
             Self::FocusGained => "focus_gained",
             Self::FocusLost => "focus_lost",
+            Self::Undo => "undo",
+            Self::Redo => "redo",
         }
     }
 }
@@ -170,6 +174,26 @@ impl ImeTrace {
 
     pub fn last(&self) -> Option<&ImeTraceEvent> {
         self.events.back()
+    }
+
+    pub fn resolve_latest_action_source(&mut self, kind: ImeTraceEventKind, source: &str) {
+        let Some(event) = self
+            .events
+            .iter_mut()
+            .rev()
+            .find(|event| event.kind == kind)
+        else {
+            return;
+        };
+        let detail = event
+            .payload
+            .note
+            .as_deref()
+            .and_then(|note| note.split_once("; ").map(|(_, detail)| detail));
+        event.payload.note = Some(detail.map_or_else(
+            || format!("source={source}"),
+            |detail| format!("source={source}; {detail}"),
+        ));
     }
 
     pub fn display_rows(&self) -> Vec<String> {
@@ -492,5 +516,34 @@ mod tests {
         assert!(json.contains("\"replacement_utf8_bytes\""));
         assert!(json.contains("abcdefghijklmnopqrstuvwx…"));
         assert!(!json.contains(long_text));
+    }
+
+    #[test]
+    fn resolving_action_source_updates_metadata_without_reordering_trace() {
+        let mut trace = ImeTrace::default();
+        trace.push(
+            ImeTraceEventKind::Undo,
+            snapshot(),
+            snapshot(),
+            ImeTracePayload {
+                note: Some("source=menu; transaction_id=7".to_string()),
+                ..ImeTracePayload::default()
+            },
+        );
+        trace.push(
+            ImeTraceEventKind::MarkedRangeRequested,
+            snapshot(),
+            snapshot(),
+            ImeTracePayload::default(),
+        );
+
+        trace.resolve_latest_action_source(ImeTraceEventKind::Undo, "keyboard");
+
+        assert_eq!(trace.events[0].sequence, 1);
+        assert_eq!(trace.events[1].sequence, 2);
+        assert_eq!(
+            trace.events[0].payload.note.as_deref(),
+            Some("source=keyboard; transaction_id=7")
+        );
     }
 }

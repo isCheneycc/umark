@@ -3,11 +3,12 @@
 ## Scope
 
 This report originated in M0 Step 3C-1 and now includes the Step 3C-2A
-observability update. The implementation is technical validation code backed
+observability work plus the real Step 3C-2B evidence matrix. The implementation is technical validation code backed
 by a short `String`; it is not `DocumentBuffer`, a Rope, or a product Source
 Editor. It does not implement Markdown, a Rich Editor, Swift/FFI, Quick Look,
-grapheme-safe editing, or a 10 MB benchmark. Step 3C-2A adds only the controlled
-30-line scrolling required to inspect candidate positioning.
+grapheme-safe editing, or a 10 MB benchmark. Step 3C-2B changes only test
+observability: history actions are now represented in the bounded Trace. It
+does not change composition termination behavior.
 
 The dependency revisions remain unchanged:
 
@@ -148,9 +149,10 @@ all end in the same `perform_undo` / `perform_redo` methods. Buttons do not
 refocus the input or move Selection before editing history. One root bubble
 handler performs each Action, so it is not processed twice.
 
-The Action-source diagnostic is set directly for button/menu/programmatic
-routes. A resolved keystroke observer relabels the same completed Action as
-`keyboard`; this observer does not execute Undo/Redo again.
+The Action-source diagnostic and Trace are set directly for
+button/menu/programmatic routes. A resolved keystroke observer relabels the
+same completed Trace event as `keyboard`; it does not reorder the Trace or
+execute Undo/Redo again.
 
 ## 6. Composition State Machine
 
@@ -200,7 +202,9 @@ function. Geometry uses shaped glyph x, actual line height, padding, element
 origin, and vertical scroll offset rather than a hard-coded point.
 
 The callback and geometry path compile and the native application launches.
-Candidate-window accuracy has not been visually asserted by Codex and remains
+Codex confirmed that the shared red caret marker follows the first, middle, and
+last visible line and is recomputed after native resize. Candidate-window
+accuracy cannot be asserted from an app-scoped screenshot and remains
 `Needs user manual verification`.
 
 ## 8. Diagnostics and Observability
@@ -217,7 +221,7 @@ The page displays:
 - last Action source/type and Selection before/after;
 - the latest error.
 
-A ring stores the latest 100 structured input/focus callback summaries. Each
+A ring stores the latest 100 structured input/focus/history-action summaries. Each
 entry includes monotonic time, before/after state, UTF-16/UTF-8 ranges,
 replacement lengths, history lengths, and caret bounds. `Copy Trace as JSON`
 exports the in-memory trace; it is never written to disk. An optional text
@@ -236,7 +240,8 @@ Step 3C-1 adds 18 focused tests:
 
 Together with the 2 retained Step 3B proof tests and the Step 3C-2A trace,
 modeled-sequence, ambiguity, scroll, resize, Chinese/Emoji, and caret tests,
-`umark-source-editor` currently runs 33 tests.
+`umark-source-editor` currently runs 34 tests. The Step 3C-2B addition verifies
+that resolved keyboard-source metadata is updated without reordering events.
 
 The tests establish pure state-machine behavior. They do not substitute for
 real macOS keyboard, input-source, native-menu, or candidate-window tests.
@@ -245,7 +250,7 @@ real macOS keyboard, input-source, native-menu, or candidate-window tests.
 
 The user completed the Step 3C-1 checks below. With explicit later
 authorization, Codex also used per-key computer control through the real macOS
-Simplified Pinyin service for the Space and Escape rows. These results do
+Simplified Pinyin service for the Step 3C-2A/2B rows. These results do
 **not** apply to the excluded `gpui_component::input::Editor`:
 
 | Scenario | Status |
@@ -259,14 +264,20 @@ Simplified Pinyin service for the Space and Escape rows. These results do
 | `abc`, move caret to start, `⌘Z` / `⌘⇧Z` | Passed; recorded transaction range, not the current caret, determines Undo |
 | Button Undo / Redo | Passed |
 | Programmatic Umark Action Undo / Redo | Passed; same owned history path |
-| Native Edit-menu Undo / Redo | Needs user manual verification |
+| Native Edit-menu Undo / Redo | Passed; one Umark transaction, `source=menu`, Selection restored |
 | Keyboard `⌘Z` / `⌘⇧Z` source/routing | Passed |
 | Simplified Pinyin marked updates | Passed for per-key `zhongwen` and `xianzai`; marked updates did not grow Undo |
 | Space Chinese commit creates one Undo transaction | Passed; final callback was `replace_text`, Undo `0 → 1` |
 | Chinese Undo/Redo restores Selection | Passed for Space commit: `0..0 ↔ 6..6` UTF-8 |
 | Escape cancel callback sequence | Captured, but Failed — empty marked update entered ambiguity and did not restore selected `English` or Selection |
-| Undo, new input, Redo disabled | Needs user manual verification |
-| Chinese replacement of selected `English` | Needs user manual verification |
+| Undo, new input, Redo disabled | Passed with U.S. input `A -> Undo -> B -> Redo`; text remained `B`, Redo 0 |
+| Chinese replacement of selected `English` | Passed; `English` / `12..19` and `现在` / `18..18` round-trip |
+| Enter commit | Passed; explicit `replace_text`, raw `zhongwen`, no newline |
+| Candidate-number commit | Passed; candidate `时`, explicit `replace_text` |
+| Click another editor location | Passed as explicit commit followed by Selection move |
+| Focus another GPUI control | Captured; `focus_lost` only, composition remains marked |
+| Native window focus loss | Captured; no handler termination callback, composition remains marked |
+| Input-source switch | Passed as explicit raw-Pinyin commit |
 | Candidate window follows caret after move/resize | Needs user manual verification |
 
 The passed Undo/Redo checks establish that Button, shortcut, and Umark-owned
@@ -275,10 +286,10 @@ stores its affected range and Selection before/after, so Undo does not consult
 the caret position at execution time. This does not rehabilitate the component
 Editor: its private Undo/Selection behavior remains excluded by ADR 004.
 
-The application page contains the remaining manual checklist. Step 3C-2A
-stays at B2: the real Space path passed, but Escape restoration failed; the
-other composition-termination paths and candidate-window placement remain
-unverified on this Proof.
+The Step 3C-2B callback matrix is classified E1 because all requested
+termination scenarios are captured without a conflicting public Fingerprint.
+The architectural result stays B2: Escape restoration remains deliberately
+unfixed and the system candidate overlay still requires user visual acceptance.
 
 ## 11. Required Questions
 
@@ -294,11 +305,12 @@ unverified on this Proof.
    `replace_and_mark_text_in_range` callback.
 5. **One composition transaction:** the state machine and tests produce one
    final `CompositionCommit`, not one entry per marked update.
-6. **Cancel identification:** the tested Escape operation is distinguishable
-   from Space: Escape produced an empty marked update, while Space produced
-   `replace_text`. The current runtime still enters `AmbiguousTermination` for
-   the empty update and fails restoration; click/focus/input-method-switch
-   traces must be compared before adopting it as a general Cancel rule.
+6. **Cancel identification:** the complete Step 3C-2B matrix found the empty
+   marked update only in the tested Escape path. Editor click and input-source
+   switch used explicit `replace_text`; control focus and native window focus
+   loss retained marked composition. This is sufficient evidence to scope a
+   separate 3C-2C rule, but the current runtime still enters
+   `AmbiguousTermination` and fails restoration.
 7. **Candidate positioning:** the public bounds callback accepts Umark's shaped
    caret geometry; real placement remains manual.
 8. **Undo independence from caret:** yes in the state model and automated test.
@@ -320,9 +332,8 @@ unverified on this Proof.
 
 The public callbacks and pure transaction model establish the required
 ownership boundary without gpui-component Editor. B1 is not selected because
-Escape restoration currently fails, other termination paths remain
-unclassified, and candidate-window placement after move, resize, and scroll
-has not been visually verified.
+Escape restoration is intentionally still unfixed and candidate-window
+placement after move, resize, and scroll has not been visually verified.
 
 ## 13. Known Limitations
 
@@ -336,11 +347,12 @@ has not been visually verified.
 - No full mouse selection, drag selection, word selection, clipboard command
   suite, syntax highlighting, line numbers, accessibility completion, or
   virtualized layout.
-- `unmark_text` was not emitted in either captured path. An empty marked update
-  identified the tested Escape path, but it cannot yet be promoted to a
-  general Cancel signal until click, focus-loss, and input-method-switch traces
-  are compared. No transaction is silently created; the ambiguity is shown and
-  the scenario can be reset.
+- `unmark_text` was not emitted in any accepted real trace. The empty marked
+  update appeared only in the tested Escape path, but Step 3C-2B intentionally
+  does not promote it to Cancel. No transaction is silently created.
+- `Reset Scenario` clears Umark state but cannot discard a retained native IME
+  context through the locked public GPUI API. Fresh application processes were
+  used to isolate scenarios after a non-terminating focus transition.
 - The known locked `block v0.1.6` future-incompatibility notice remains and was
   not addressed by changing dependency revisions.
 
@@ -354,8 +366,9 @@ has not been visually verified.
 | `cargo check --workspace --locked` | Passed |
 | `cargo fmt --all --check` | Passed |
 | `cargo clippy --workspace --all-targets --locked -- -D warnings` | Passed |
-| `cargo test --workspace --locked` | Passed: 33 passed, 0 failed; all 33 are source-editor tests |
-| `cargo run -p umark-app --locked` | Built and launched; manually interrupted after startup; no UI input or normal-close claim |
+| `cargo test --workspace --locked` | Passed: 34 passed, 0 failed; all 34 tests are in `umark-source-editor` |
+| `cargo run -p umark-app --locked` | Built and launched; native window close ended the process normally with exit 0 |
 
-Only Step 3C-2A observability and controlled candidate geometry were added. No
-Grapheme, formal editor, document-core, or Swift FFI work was executed.
+Step 3C-2B added real Trace evidence and minimal history-action observability
+only. It did not change composition termination policy. No Grapheme, formal
+editor, document-core, or Swift FFI work was executed.
