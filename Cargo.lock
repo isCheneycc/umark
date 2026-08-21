@@ -7079,6 +7079,7 @@ version = "0.1.0"
 dependencies = [
  "quickcheck",
  "ropey 1.6.1",
+ "sha2 0.10.9",
  "thiserror 2.0.20",
 ]
 

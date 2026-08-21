@@ -34,6 +34,10 @@ impl DocumentRevision {
         self.0
     }
 
+    pub(crate) const fn from_raw(value: u64) -> Self {
+        Self(value)
+    }
+
     fn checked_next(self) -> Result<Self, DocumentError> {
         self.0
             .checked_add(1)
@@ -136,7 +140,8 @@ impl DocumentBuffer {
     /// Creates a document containing `text` and the supplied metadata.
     ///
     /// Metadata describes the source and future insertion preference; it does
-    /// not transform the text. File BOM stripping belongs to Step 4D.
+    /// not transform the text. The file I/O boundary strips only a physical
+    /// leading UTF-8 BOM before calling this constructor.
     #[must_use]
     pub fn from_text_with_metadata(text: &str, metadata: DocumentMetadata) -> Self {
         let history = UndoHistory::new();
@@ -149,6 +154,15 @@ impl DocumentBuffer {
             saved_state,
             composition: None,
         }
+    }
+
+    pub(crate) fn from_recovered_text_with_metadata(
+        text: &str,
+        metadata: DocumentMetadata,
+    ) -> Result<Self, TransactionError> {
+        let mut document = Self::from_text_with_metadata(text, metadata);
+        document.history.mark_current_state_unsaved()?;
+        Ok(document)
     }
 
     /// Reports whether the document has no text bytes.
@@ -230,12 +244,19 @@ impl DocumentBuffer {
     }
 
     /// Creates a cheap immutable snapshot that initially shares Ropey storage.
+    ///
+    /// A snapshot captured while input-method composition is active reflects
+    /// the visible marked text, but persistence APIs reject it because those
+    /// bytes are not committed document state. Use [`Self::committed_snapshot`]
+    /// for background parsing and recovery, or [`Self::snapshot_for_save`] for
+    /// a durable file save.
     #[must_use]
     pub fn snapshot(&self) -> DocumentSnapshot {
         DocumentSnapshot {
             rope: self.rope.clone(),
             revision: self.revision,
             metadata: self.metadata,
+            contains_only_committed_text: self.composition.is_none(),
         }
     }
 
@@ -325,19 +346,6 @@ impl DocumentBuffer {
     #[must_use]
     pub fn is_dirty(&self) -> bool {
         self.history.is_dirty(&self.saved_state)
-    }
-
-    /// Marks the current committed content state as saved.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`TransactionError::CompositionInProgress`] while marked text
-    /// is active, because transient bytes must never become a save point.
-    pub fn mark_saved(&mut self) -> Result<DocumentSavePoint, TransactionError> {
-        self.ensure_no_composition("mark saved")?;
-        let point = self.history.save_point();
-        self.acknowledge_saved(&point)?;
-        Ok(point)
     }
 
     /// Returns the save point against which [`Self::is_dirty`] is evaluated.
@@ -1053,6 +1061,7 @@ pub struct DocumentSnapshot {
     rope: Rope,
     revision: DocumentRevision,
     metadata: DocumentMetadata,
+    contains_only_committed_text: bool,
 }
 
 impl DocumentSnapshot {
@@ -1096,6 +1105,14 @@ impl DocumentSnapshot {
     #[must_use]
     pub const fn metadata(&self) -> DocumentMetadata {
         self.metadata
+    }
+
+    /// Reports whether this snapshot excludes transient input-method text.
+    ///
+    /// This provenance is intentionally crate-private: persistence boundaries
+    /// enforce it rather than asking callers to remember a convention.
+    pub(crate) const fn contains_only_committed_text(&self) -> bool {
+        self.contains_only_committed_text
     }
 
     /// Returns the preferred line ending captured by this snapshot.
@@ -1667,6 +1684,11 @@ mod tests {
             kind,
             buffer.revision(),
         ))
+    }
+
+    fn acknowledge_current_state_as_saved(buffer: &mut DocumentBuffer) {
+        let (_, candidate) = must_ok(buffer.snapshot_for_save());
+        must_ok(buffer.acknowledge_saved(&candidate));
     }
 
     fn transient(
@@ -2377,7 +2399,7 @@ mod tests {
         )
         .with_group(group);
         must_ok(buffer.apply_transaction(first));
-        must_ok(buffer.mark_saved());
+        acknowledge_current_state_as_saved(&mut buffer);
 
         let second = transaction(
             &buffer,
@@ -2413,7 +2435,7 @@ mod tests {
         assert!(!buffer.is_dirty());
         must_ok(buffer.redo());
         assert!(buffer.is_dirty());
-        must_ok(buffer.mark_saved());
+        acknowledge_current_state_as_saved(&mut buffer);
         assert!(!buffer.is_dirty());
 
         must_ok(buffer.undo());
@@ -2668,10 +2690,6 @@ mod tests {
         ));
         assert!(matches!(
             buffer.redo(),
-            Err(TransactionError::CompositionInProgress { .. })
-        ));
-        assert!(matches!(
-            buffer.mark_saved(),
             Err(TransactionError::CompositionInProgress { .. })
         ));
         assert!(matches!(

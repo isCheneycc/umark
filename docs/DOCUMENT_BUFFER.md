@@ -75,10 +75,13 @@ must still compare revisions before applying derived results to a newer live
 buffer.
 
 `snapshot()` can intentionally capture the visible Rope during marked-text
-composition for an active view. Background Markdown parsing, autosave, and
-future file persistence must call `committed_snapshot()`, which rejects an
-active composition so transient input-method bytes cannot cross a committed
-document boundary.
+composition for an active view. Background Markdown parsing and Recovery use
+`committed_snapshot()`. Normal file persistence uses `snapshot_for_save()` so
+it receives both committed bytes and the exact save-point candidate. Both
+boundaries reject active composition, preventing transient input-method bytes
+from becoming parse, Recovery, or file content. Snapshot also retains private
+committed/transient provenance, so file and Recovery writers fail fast even if
+a caller passes a general snapshot captured during composition.
 
 ## Lines and metadata
 
@@ -94,14 +97,14 @@ Text is never normalized when constructed or read. Mixed line endings, a
 trailing line ending, and literal U+FEFF content are preserved. Metadata says:
 
 - `TextEncoding::Utf8`: the only supported text encoding in this version;
-- `Utf8Bom::{Absent, Present}`: whether future file loading observed a BOM;
+- `Utf8Bom::{Absent, Present}`: whether strict file loading observed a BOM;
   the BOM marker is not stored as an added U+FEFF in the rope; and
 - `preferred_line_ending`: which of LF, CRLF, or CR a future edit should insert,
   not a claim that the whole document uses one ending.
 
-Step 4D will decode file bytes, strip an actual leading UTF-8 BOM, detect a
-preferred line ending, and construct this metadata. Step 4B constructors do
-not reinterpret or normalize supplied `&str` content.
+Step 4D strictly decodes file bytes, strips only an actual leading UTF-8 BOM,
+detects a preferred line ending, and constructs this metadata. Buffer
+constructors do not reinterpret or normalize supplied `&str` content.
 
 ## Transaction mutation boundary
 
@@ -157,9 +160,9 @@ with a document-bound `DocumentSavePoint`, not a boolean or revision number.
 save candidate, then closes transaction grouping before background I/O begins.
 After durable persistence, `acknowledge_saved()` marks only that captured state:
 later edits remain dirty, Undo can return to the persisted state, and a save
-point issued by another document is rejected. `mark_saved()` remains a
-synchronous convenience for callers that have already persisted the current
-committed state.
+point issued by another document is rejected. There is deliberately no API
+that marks whichever state happens to be current: only the candidate paired
+with the bytes actually persisted can be acknowledged.
 
 Input-method composition is the only public transient mutation path.
 `begin_composition()` and `update_composition()` install marked text without
@@ -168,14 +171,13 @@ idle. An unmark signal reports an ambiguous state instead of guessing commit
 versus cancel. `commit_composition()` records at most one original-to-final
 history transaction, while `cancel_composition()` restores the exact original
 fragment and selection without adding history or clearing Redo. During
-composition, ordinary transactions, Undo/Redo, `mark_saved()`,
-`snapshot_for_save()`, and `committed_snapshot()` are rejected.
+composition, ordinary transactions, Undo/Redo, `snapshot_for_save()`, and
+`committed_snapshot()` are rejected.
 Transient/cancel outcomes keep Markdown parse and autosave gates closed; only
 committed outcomes open them.
 
-The full integration contract, complexity notes, and examples are in
-`docs/TRANSACTIONS_AND_UNDO.md`. Step 4D remains responsible for file byte
-decoding, BOM handling, line-ending detection, atomic save, external-change
-handling, and recovery. It must persist the immutable snapshot returned by
-`snapshot_for_save()` and acknowledge that exact candidate only after durable
-persistence succeeds.
+The transaction contract is in `docs/TRANSACTIONS_AND_UNDO.md`. Step 4D's
+strict decoding, BOM handling, physical-byte revisions, atomic save, and
+Recovery contracts are in `docs/FILE_IO_AND_RECOVERY.md`. File persistence
+streams the immutable snapshot returned by `snapshot_for_save()` and
+acknowledges that exact candidate only after durable persistence succeeds.

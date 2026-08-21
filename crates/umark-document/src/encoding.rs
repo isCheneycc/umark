@@ -2,8 +2,8 @@ use crate::line_ending::LineEnding;
 
 /// A text encoding supported by the document core.
 ///
-/// Step 4B formally supports UTF-8 only. File decoding and encoding detection
-/// are deferred to Step 4D.
+/// Step 4D strictly decodes UTF-8 at the file boundary. Other encodings remain
+/// an explicit future extension rather than a lossy fallback.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub enum TextEncoding {
     /// Unicode encoded as UTF-8.
@@ -14,7 +14,7 @@ pub enum TextEncoding {
 /// Whether UTF-8 source bytes contained a leading byte-order mark.
 ///
 /// The BOM is metadata, not a `U+FEFF` scalar stored in the text rope. File I/O
-/// will strip and restore the byte marker at its explicit boundary in Step 4D.
+/// strips and restores only the three-byte marker at physical byte offset zero.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub enum Utf8Bom {
     /// The source bytes did not start with a UTF-8 BOM.

@@ -7,13 +7,13 @@ pub mod anchor;
 pub mod buffer;
 /// Text encoding, BOM, and document metadata value types.
 pub mod encoding;
-/// File lifecycle support reserved for Step 4D.
+/// Strict UTF-8 loading, content revisions, and atomic persistence.
 pub mod file_io;
 /// Preferred line-ending metadata.
 pub mod line_ending;
 /// Typed positions and document position errors.
 pub mod offset;
-/// Recovery support reserved for Step 4D.
+/// Versioned, integrity-checked document Recovery storage.
 pub mod recovery;
 /// Direction-preserving selection values.
 pub mod selection;
@@ -27,8 +27,17 @@ pub mod undo;
 pub use anchor::{AnchorBias, AnchorTransform, AnchorTransformError, TextAnchor};
 pub use buffer::{DocumentBuffer, DocumentRevision, DocumentSnapshot};
 pub use encoding::{DocumentMetadata, TextEncoding, Utf8Bom};
+pub use file_io::{
+    AtomicSaveOutcome, FileContentHash, FileIoError, FileRevision, LoadedDocument,
+    MAX_UTF8_FILE_BYTES, SavePrecondition, load_utf8_file_blocking, read_file_revision_blocking,
+    save_snapshot_atomic_blocking,
+};
 pub use line_ending::LineEnding;
 pub use offset::{CharOffset, DocumentError, LineIndex, OffsetEncoding, Utf8Offset, Utf16Offset};
+pub use recovery::{
+    MAX_RECOVERY_PAYLOAD_BYTES, RecoveredDocument, RecoveryError, RecoveryId,
+    RecoveryRemovalOutcome, RecoveryRevision, RecoveryStore,
+};
 pub use selection::Selection;
 pub use span::SourceSpan;
 pub use transaction::{

@@ -150,6 +150,12 @@ impl UndoHistory {
         Ok(allocated)
     }
 
+    pub(crate) fn mark_current_state_unsaved(&mut self) -> Result<(), TransactionError> {
+        self.current_state = self.allocate_state()?;
+        self.grouping_barrier = true;
+        Ok(())
+    }
+
     pub(crate) fn save_point(&self) -> DocumentSavePoint {
         DocumentSavePoint::at(&self.document_identity, self.current_state)
     }

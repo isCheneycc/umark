@@ -135,9 +135,10 @@ Background persistence captures `(DocumentSnapshot, DocumentSavePoint)` with
 `snapshot_for_save()`, which immediately creates a grouping barrier. The exact
 candidate is later passed to `acknowledge_saved()`. A save of state A therefore
 cannot mark later state B clean, and Undo can still return to A. Cross-document
-acknowledgement is rejected. `mark_saved()` remains a synchronous convenience;
-capture/direct marking is rejected during composition so transient bytes
-cannot become a persisted save point.
+acknowledgement is rejected. Step 4D deliberately removed direct current-state
+marking: only the candidate paired with bytes that actually reached durable
+storage can be acknowledged. Snapshot capture is rejected during composition
+so transient bytes cannot become a persisted save point.
 
 ## Composition transactions and downstream gating
 
@@ -159,7 +160,7 @@ or cancel; explicit resolution remains required.
 
 Returning to the original bytes is a committed-content no-op and preserves
 history. While composition is active, committed edits, Undo/Redo,
-`mark_saved`, `snapshot_for_save`, and `committed_snapshot` are rejected.
+`snapshot_for_save`, and `committed_snapshot` are rejected.
 Transient update and cancel outcomes report `should_parse() == false` and
 `should_autosave() == false`; only a committed history result opens those
 downstream gates. Parse callers should use `committed_snapshot()`; save callers

@@ -2,24 +2,25 @@
 
 ## Current milestone
 
-M0 — Step 4C: transactions, anchors, and unified Undo/Redo — **accepted**
+M0 — Step 4D: safe UTF-8 file I/O and Recovery — **accepted**
 
 ## Outcome
 
-> **Step 4C now implements one revision-guarded transaction path over the
-> private Rope document core, checked anchor migration, document-owned unified
-> Undo/Redo, branch-unique save points, and transient composition. The complete
-> locked quality gate and FFI F1 rerun passed.**
+> **Step 4D now implements strict UTF-8/BOM loading, physical-byte SHA-256 file
+> revisions, explicit external-change preconditions, same-directory atomic
+> replacement, and versioned integrity-checked Recovery. The complete locked
+> quality gate and Rust/Swift FFI F1 regression passed.**
 
-The implementation keeps Ropey out of every public signature and keeps the raw
-replacement primitive crate-private. `DocumentBuffer::apply_transaction` is
-the sole public committed forward mutation path for all editor surfaces.
-Composition has an explicit transient path whose outcomes gate Markdown parse
-and autosave. The exact Step 4C test counts and acceptance results are recorded
-in `docs/STEP_4C_HANDOFF.md`.
+The disk layer accepts immutable `DocumentSnapshot` values and never receives
+a mutable buffer, Ropey value, or save point. Normal saves use the Step 4C
+snapshot/candidate acknowledgement lifecycle; Recovery consumes only a
+committed snapshot and never marks content saved. Every disk API is explicitly
+blocking and documented for background execution.
 
 The prior milestone results remain accepted:
 
+- Step 4C provides revision-guarded transactions, checked anchor migration,
+  unified Undo/Redo, branch-unique save points, and transient composition.
 - Step 4B provides the private Ropey-backed UTF-8 core, typed positions,
   exact-boundary conversions, immutable snapshots, and tested 1 MiB/10 MiB
   behavior.
@@ -32,6 +33,9 @@ The prior milestone results remain accepted:
 
 ## Baseline and locked environment
 
+- Step 4D baseline: `9b16b1ae081946f142d82e5a0a5c88838e0e0b61`.
+- Baseline subject:
+  `feat(document): add transactions anchors and unified undo`.
 - Step 4C baseline: `1ef3e02b6e6505c88ef720f2233d6680ec136515`.
 - Baseline subject: `feat(document): add rope-backed document buffer`.
 - Step 4B baseline: `0c379469c26ccf6bd4acf92078b504510bdcd91a`.
@@ -51,14 +55,15 @@ Release-sensitive builds continue to use the official rustup toolchain. The
 Homebrew Rust installation remains present but is not used to produce Umark
 release artifacts.
 
-## Accepted Step 4B document core
+## Accepted document core and current dependencies
 
-`umark-document` has exactly two external dependencies and no internal Umark
-dependency:
+`umark-document` has exactly three production dependencies and no internal
+Umark dependency:
 
 ```text
 umark-document
 ├── ropey = 1.6.1 (default features off; simd + cr_lines)
+├── sha2 = 0.10.9
 └── thiserror = 2.0.20
 ```
 
@@ -154,37 +159,78 @@ maximum 2048 generated attempts, size 24, and fixed seeds ending in `4331`,
 `4332`, and `4333` for reproducibility. It does not enter the production graph
 or FFI archive.
 
+## Step 4D file and Recovery implementation
+
+`load_utf8_file_blocking` accepts only regular, non-symlink UTF-8 files. It
+strips only a physical leading UTF-8 BOM, reports invalid UTF-8 at the exact
+absolute disk offset, and preserves all decoded text bytes. Preferred line
+ending is detected by CRLF/LF/CR majority with first-occurrence tie-breaking;
+no text is normalized, trimmed, or formatted.
+
+`FileRevision` combines the physical byte length with a SHA-256
+`FileContentHash` over every disk byte, including BOM. It is a deterministic
+content observation rather than a timestamp or monotonic counter. Save callers
+must explicitly choose `Missing`, `Unmodified(revision)`, or `Any` rather than
+receive an implicit overwrite policy.
+
+`save_snapshot_atomic_blocking` streams BOM metadata and Rope snapshot chunks
+to a same-directory `create_new` temporary file, copies existing permissions,
+flushes and syncs data, rechecks the precondition, atomically renames, and
+syncs the directory. Every rename-before failure explicitly cleans the temp;
+cleanup failure retains both errors. A rename-after directory-sync error says
+the new revision was committed but durability is uncertain.
+
+Load and save are bounded to 64 MiB of physical bytes, with save-side BOM bytes
+included before any disk mutation. File and Recovery writers also reject a
+Snapshot carrying transient input-method provenance. Direct current-state
+`mark_saved` was removed; only the `DocumentSavePoint` paired with the bytes
+actually persisted can be acknowledged.
+
+`RecoveryStore` maps a SHA-256 `RecoveryId` to one fixed filename. Version 1
+authenticates magic/version, the embedded identifier, document metadata and
+revision, optional source revision and raw Unix path, bounded UTF-8 payload,
+and the whole-record checksum. Reading rejects all ambiguity and returns an
+explicit candidate; the blocking read prebuilds its revision-zero, dirty Rope
+buffer, and `into_document` moves it without a second full copy. Recovery
+payloads are bounded to 64 MiB; contiguous `text()` is a lazy O(n) cache.
+Writes return `RecoveryRevision`, and `remove_if_current_blocking` preserves a
+superseding record while treating absence idempotently. Store clones serialize
+operations; Workspace must share one handle per root because independent
+handles and processes are outside that compare/unlink lock.
+
 ## Dependency and FFI regression
 
-The Step 4A internal dependency graph remains exact and acyclic; only the
-external `ropey` and `thiserror` leaves were added beneath `umark-document`.
-The locked GPUI revisions did not move.
+The Step 4A internal dependency graph remains exact and acyclic. Step 4D adds
+only exact `sha2 = 0.10.9` beneath `umark-document`; the locked GPUI revisions
+did not move.
 
-The Step 4C FFI rebuild returned exactly `F1`: arm64 static library and Swift
-Probe, platform macOS, minos 14.0. The runtime chain remains
-`umark-ffi -> umark-markdown -> umark-document`; QuickCheck is dev-only and is
-absent from that production link graph.
+The Step 4D FFI rebuild returned exactly `F1`: arm64 static library and Swift
+Probe, platform macOS, minos 14.0. SHA-2 is therefore verified in the complete
+`umark-ffi -> umark-markdown -> umark-document` release linkage chain.
 
-## Accepted Step 4C quality gate
+## Last accepted quality gate
 
 | Validation | Result |
 |---|---|
 | GPUI revision check | Locked revisions unchanged |
 | Exact internal dependency graph check | 15-package graph passed |
 | Locked Cargo metadata | Passed |
-| `cargo tree -p umark-document --locked` | Only Ropey 1.6.1 and thiserror 2.0.20 trees |
+| `cargo tree -p umark-document --locked` | Ropey 1.6.1, SHA-2 0.10.9, and thiserror 2.0.20 trees |
 | `cargo tree -p umark-ffi --locked` | Passed; document dependency visible through Markdown |
 | Workspace check | Passed |
 | Rustfmt check | Passed |
 | Workspace Clippy with `-D warnings` | Passed |
-| `cargo test -p umark-document --locked` | 69 passed, 0 failed, including property and 1 MiB/10 MiB cases |
-| Workspace tests | 129 passed, 0 failed: 69 document + 17 FFI + 43 source-editor |
+| `cargo test -p umark-document --locked` | 96 passed, 0 failed, including property, 1 MiB/10 MiB, file, and Recovery cases |
+| Workspace tests | 156 passed, 0 failed: 96 document + 17 FFI + 43 source-editor |
 | `cargo doc -p umark-document --no-deps` with `RUSTDOCFLAGS=-D warnings` | Passed |
 | FFI Spike test | Rebuilt and returned exactly `F1` |
 | `git diff --check` | Passed |
 
 ## Documentation
 
+- File and Recovery contract: `docs/FILE_IO_AND_RECOVERY.md`.
+- File architecture decision: `docs/adr/009-safe-file-io-and-recovery.md`.
+- Step 4D continuation record: `docs/STEP_4D_HANDOFF.md`.
 - Document core contract: `docs/DOCUMENT_BUFFER.md`.
 - Transaction and integration contract: `docs/TRANSACTIONS_AND_UNDO.md`.
 - Transaction architecture decision:
@@ -199,16 +245,14 @@ absent from that production link graph.
 
 ## Remaining scope boundary
 
-Step 4C does not implement file loading/saving, UTF-8 BOM byte handling,
-preferred-ending detection, atomic replacement, external-change conflicts,
-recovery, Markdown parsing, GPUI integration, or either formal editor view.
-The reserved `file_io.rs` and `recovery.rs` modules remain empty ownership
-boundaries rather than false implementations.
+Step 4D does not implement non-UTF-8 conversion, GPUI task scheduling, file
+watching, coordinated file access, conflict UI, autosave timing, Recovery
+retention/launch UI, Apple `F_FULLFSYNC`, sandbox bookmarks, Markdown parsing,
+or rendering. The documented POSIX hash-check-to-rename race remains for the
+later watcher and conflict layer. Recovery compare/unlink serialization covers
+clones of one shared store handle only; independent handles and processes need
+the later coordinated-access layer.
 
-After the accepted Step 4C implementation is committed, the next plan step is
-**Step 4D: file loading, atomic save, external-change handling, and recovery**.
-It must use `committed_snapshot`, existing metadata,
-transaction mutation, and save-point identity rather than introduce a second
-text core, dirty boolean, or mutation path. File saves must use
-`snapshot_for_save` plus `acknowledge_saved` so background persistence cannot
-mark newer edits as saved.
+After the independent Step 4D commit, the next plan step is **Step 5A:
+renderer-neutral Render Model**. It must not move file persistence, Recovery,
+Ropey, or editor state into `umark-render-model`.

@@ -65,12 +65,13 @@ The selected longbridge workspace also enables `runtime_shaders`, `x11`, and `wa
 
 ## Document Core Dependencies
 
-Step 4B gives `umark-document` exactly two direct external dependencies and no
-internal Umark dependency:
+Step 4D gives `umark-document` exactly three direct production dependencies
+and no internal Umark dependency:
 
 ```text
 umark-document
 ├── ropey = 1.6.1 (default features disabled; simd, cr_lines)
+├── sha2 = 0.10.9
 └── thiserror = 2.0.20
 ```
 
@@ -86,6 +87,12 @@ enter the document model accidentally. The enabled features are:
 therefore remain ordinary document content rather than Markdown line endings.
 `thiserror` is used only to define the library's typed public errors;
 `umark-document` does not use `anyhow`.
+
+Step 4D pins `sha2` exactly at `0.10.9` and uses SHA-256 for content-addressed
+file revisions and Recovery integrity checks. A file hash covers the complete
+physical byte stream, including a leading UTF-8 BOM. Umark exposes only its
+own fixed-size `FileContentHash`; no RustCrypto type crosses the public API.
+The implementation does not enable the optional assembly feature.
 
 `Cargo.lock` also contains `ropey` 2.0.0-beta.1 because the pinned upstream
 GPUI graph already uses it. The two packages have distinct Cargo identities:
@@ -111,6 +118,7 @@ The accepted dependency boundaries are therefore:
 ```text
 umark-document normal/build dependencies
 ├── ropey = 1.6.1
+├── sha2 = 0.10.9
 └── thiserror = 2.0.20
 
 umark-document test-only dependencies
@@ -133,6 +141,12 @@ umark-document test-only dependencies
 For a `thiserror` update, also verify its matching `thiserror-impl` version,
 license metadata, minimum supported Rust version, generated public errors, and
 the same Workspace and FFI checks.
+
+For a SHA-2 update, keep the exact pin, audit feature and transitive dependency
+changes, rerun file hash and Recovery corruption fixtures, confirm the public
+hash representation remains algorithm-explicit, and rebuild the complete FFI
+F1 probe because `umark-ffi -> umark-markdown -> umark-document` links the
+production hash implementation.
 
 For a QuickCheck update, keep it test-only, review its feature and transitive
 dependency changes, run the complete document property suite, and confirm with

@@ -31,6 +31,7 @@ gpui-component = { git = "https://github.com/longbridge/gpui-component.git", rev
 gpui_platform = { git = "https://github.com/zed-industries/zed", features = ["font-kit"] }
 quickcheck = { version = "=1.1.0", default-features = false }
 ropey = { version = "=1.6.1", default-features = false, features = ["simd", "cr_lines"] }
+sha2 = "=0.10.9"
 thiserror = "=2.0.20"
 umark-assets = { path = "crates/umark-assets" }
 umark-document = { path = "crates/umark-document" }

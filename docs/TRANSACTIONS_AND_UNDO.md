@@ -174,10 +174,10 @@ document remains dirty. Closing the group at capture also guarantees that Undo
 can return to the exact saved state.
 
 Save points carry private document identity; acknowledging a candidate issued
-by another buffer returns `SavePointDocumentMismatch`. `mark_saved()` remains
-a synchronous convenience for a caller that has already durably written the
-current state. Snapshot capture and direct marking fail while composition is
-active, so transient marked text cannot become durable content.
+by another buffer returns `SavePointDocumentMismatch`. There is no direct
+current-state marking shortcut: only a candidate captured alongside the bytes
+actually persisted may be acknowledged. Snapshot capture fails while
+composition is active, so transient marked text cannot become durable content.
 
 ## Input-method composition
 
@@ -201,9 +201,8 @@ machine: it cancels an active composition and is an ignored no-op while idle.
 the ambiguous state.
 
 Use `composition()` to inspect the active original/current fragment state.
-Ordinary committed transactions, Undo, Redo, `mark_saved`,
-`snapshot_for_save`, and `committed_snapshot` are rejected while composition
-is active.
+Ordinary committed transactions, Undo, Redo, `snapshot_for_save`, and
+`committed_snapshot` are rejected while composition is active.
 
 Always drive downstream work from outcome gates:
 
@@ -254,11 +253,13 @@ inserts in the middle, snapshots it, and verifies history retained-byte
 accounting against the affected fragment rather than document size. It uses no
 machine-sensitive wall-clock threshold and commits no large fixture.
 
-## Step 4D boundary
+## Step 4D integration
 
-Step 4C does not load or save files, strip/restore BOMs, detect preferred line
-endings, perform atomic replacement, coordinate external changes, or implement
-recovery. Those are Step 4D responsibilities. The file lifecycle must use
-`snapshot_for_save()` for bytes plus the exact content-state candidate and call
-`acknowledge_saved()` only after a durable save succeeds. It must not mutate
-through another text path or turn dirty state back into a boolean.
+Step 4D implements strict UTF-8/BOM loading, preferred-ending detection,
+physical-byte file revisions, explicit save preconditions, same-directory
+atomic replacement, and versioned Recovery. The normal file lifecycle uses
+`snapshot_for_save()` for bytes plus the exact content-state candidate and
+calls `acknowledge_saved()` only after a durable save succeeds. Recovery uses
+`committed_snapshot()` instead: it must not close transaction grouping or mark
+the document saved. Neither path mutates through another text engine or turns
+dirty state back into a boolean. See `docs/FILE_IO_AND_RECOVERY.md`.

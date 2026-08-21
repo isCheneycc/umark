@@ -11,6 +11,10 @@ Step 4C adds `quickcheck` 1.1.0 only as a development dependency of
 `umark-document`, with default features disabled. It is used by tests and is
 not shipped in Umark product binaries or linked through the FFI release path.
 
+Step 4D adds `sha2` 0.10.9 as a production dependency of `umark-document` for
+SHA-256 file revisions and Recovery integrity checks. Optional assembly is not
+enabled.
+
 The separately resolved `ropey` 2.0.0-beta.1 package is an existing upstream
 GPUI dependency. Step 4B does not select it for Umark's document model and
 does not change its version or source.
@@ -77,6 +81,52 @@ their `MIT OR Apache-2.0` license expression. Their complete `LICENSE-MIT`
 text follows:
 
 ```text
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+```
+
+## SHA-2 0.10.9
+
+- Package: `sha2`
+- Version: `0.10.9`
+- Role: SHA-256 file revisions and Recovery integrity checks
+- Source: `https://crates.io/crates/sha2/0.10.9`
+- Repository: `https://github.com/RustCrypto/hashes`
+- Authors: RustCrypto Developers
+- SPDX license expression: `MIT OR Apache-2.0`
+- Selected license: `MIT`
+- Optional assembly feature: disabled
+- Cargo checksum: `a7507d819769d01a365ab707794a4084392c824f54a7a6a7862f8c3d0892b283`
+
+Umark distributes SHA-2 0.10.9 under the MIT option of its
+`MIT OR Apache-2.0` license expression. Its complete `LICENSE-MIT` text follows:
+
+```text
+Copyright (c) 2006-2009 Graydon Hoare
+Copyright (c) 2009-2013 Mozilla Foundation
+Copyright (c) 2016 Artyom Pavlov
+
 Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated
 documentation files (the "Software"), to deal in the
