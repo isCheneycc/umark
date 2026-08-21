@@ -2,23 +2,23 @@
 
 ## Current milestone
 
-M0 — Step 4D: safe UTF-8 file I/O and Recovery — **accepted**
+M0 — Step 5A: renderer-neutral Render Model — **accepted**
 
 ## Outcome
 
-> **Step 4D now implements strict UTF-8/BOM loading, physical-byte SHA-256 file
-> revisions, explicit external-change preconditions, same-directory atomic
-> replacement, and versioned integrity-checked Recovery. The complete locked
-> quality gate and Rust/Swift FFI F1 regression passed.**
+> **Step 5A now defines the zero-dependency, renderer-neutral, fully owned
+> semantic model shared by Preview, Quick Look, and future exporters. The
+> complete locked quality gate and Rust/Swift FFI F1 regression passed.**
 
-The disk layer accepts immutable `DocumentSnapshot` values and never receives
-a mutable buffer, Ropey value, or save point. Normal saves use the Step 4C
-snapshot/candidate acknowledgement lifecycle; Recovery consumes only a
-committed snapshot and never marks content saved. Every disk API is explicitly
-blocking and documented for background execution.
+Render Model carries semantic block/inline content and snapshot-local IDs, but
+no source spans, document storage, parser arena, revision, editor state,
+filesystem state, renderer state, or platform object. Every value is owned and
+the core document/block/inline types are `Send + Sync + 'static`.
 
 The prior milestone results remain accepted:
 
+- Step 4D provides strict UTF-8/BOM loading, physical-byte SHA-256 revisions,
+  atomic replacement, and versioned integrity-checked Recovery.
 - Step 4C provides revision-guarded transactions, checked anchor migration,
   unified Undo/Redo, branch-unique save points, and transient composition.
 - Step 4B provides the private Ropey-backed UTF-8 core, typed positions,
@@ -33,6 +33,8 @@ The prior milestone results remain accepted:
 
 ## Baseline and locked environment
 
+- Step 5A baseline: `c2013872c38ce40d30b1977295ebc6fb59e8be25`.
+- Baseline subject: `feat(document): add safe file IO and recovery primitives`.
 - Step 4D baseline: `9b16b1ae081946f142d82e5a0a5c88838e0e0b61`.
 - Baseline subject:
   `feat(document): add transactions anchors and unified undo`.
@@ -54,6 +56,29 @@ The prior milestone results remain accepted:
 Release-sensitive builds continue to use the official rustup toolchain. The
 Homebrew Rust installation remains present but is not used to produce Umark
 release artifacts.
+
+## Step 5A renderer-neutral semantic model
+
+`umark-render-model` remains a zero-dependency leaf. It exposes owned semantic
+paragraph, H1–H6 heading, quote, bullet/ordered/task list, code, table,
+thematic-break, raw block, text/formatting, link, image, break, and raw inline
+types. Unicode, combining sequences, Emoji, NUL, code info strings, and inert
+raw source are preserved without a source-buffer borrow.
+
+`RenderNodeId` is a non-zero snapshot-local identity. One document-wide
+namespace covers blocks, inlines, list items, table rows, and table cells;
+cross-revision reconciliation is explicitly deferred. Whole-document
+validation rejects duplicate identities and heading anchors, invalid ordered
+starts, malformed tables, and inconsistent code-language caches.
+
+Source geometry remains separate: Step 5B will join the same IDs to typed
+`umark-document::SourceSpan` values in `umark-markdown::SourceMap`. No Ropey,
+Comrak, document, parser, editor, filesystem, GPUI, AppKit, or Swift type enters
+the renderer-facing crate.
+
+Plain-text extraction requires an explicit break and raw-source policy. It
+uses semantic link labels and image alternative content, never destinations,
+and never executes raw input.
 
 ## Accepted document core and current dependencies
 
@@ -200,13 +225,12 @@ handles and processes are outside that compare/unlink lock.
 
 ## Dependency and FFI regression
 
-The Step 4A internal dependency graph remains exact and acyclic. Step 4D adds
-only exact `sha2 = 0.10.9` beneath `umark-document`; the locked GPUI revisions
-did not move.
+The Step 4A internal dependency graph remains exact and acyclic. Step 5A adds
+no dependency and leaves `Cargo.lock` unchanged; the locked GPUI revisions did
+not move.
 
-The Step 4D FFI rebuild returned exactly `F1`: arm64 static library and Swift
-Probe, platform macOS, minos 14.0. SHA-2 is therefore verified in the complete
-`umark-ffi -> umark-markdown -> umark-document` release linkage chain.
+The Step 5A FFI rebuild returned exactly `F1`: arm64 static library and Swift
+Probe, platform macOS, minos 14.0.
 
 ## Last accepted quality gate
 
@@ -215,19 +239,23 @@ Probe, platform macOS, minos 14.0. SHA-2 is therefore verified in the complete
 | GPUI revision check | Locked revisions unchanged |
 | Exact internal dependency graph check | 15-package graph passed |
 | Locked Cargo metadata | Passed |
-| `cargo tree -p umark-document --locked` | Ropey 1.6.1, SHA-2 0.10.9, and thiserror 2.0.20 trees |
+| `cargo tree -p umark-render-model --locked` | Crate itself only; zero dependencies |
 | `cargo tree -p umark-ffi --locked` | Passed; document dependency visible through Markdown |
 | Workspace check | Passed |
 | Rustfmt check | Passed |
 | Workspace Clippy with `-D warnings` | Passed |
-| `cargo test -p umark-document --locked` | 96 passed, 0 failed, including property, 1 MiB/10 MiB, file, and Recovery cases |
-| Workspace tests | 156 passed, 0 failed: 96 document + 17 FFI + 43 source-editor |
-| `cargo doc -p umark-document --no-deps` with `RUSTDOCFLAGS=-D warnings` | Passed |
+| `cargo test -p umark-render-model --locked` | 13 passed, 0 failed |
+| Workspace tests | 169 passed, 0 failed: 96 document + 17 FFI + 43 source-editor + 13 render-model |
+| `cargo doc -p umark-render-model --no-deps` with `RUSTDOCFLAGS=-D warnings` | Passed |
 | FFI Spike test | Rebuilt and returned exactly `F1` |
 | `git diff --check` | Passed |
 
 ## Documentation
 
+- Render Model contract: `docs/RENDER_MODEL.md`.
+- Render Model architecture decision:
+  `docs/adr/010-render-model-boundary.md`.
+- Step 5A continuation record: `docs/STEP_5A_HANDOFF.md`.
 - File and Recovery contract: `docs/FILE_IO_AND_RECOVERY.md`.
 - File architecture decision: `docs/adr/009-safe-file-io-and-recovery.md`.
 - Step 4D continuation record: `docs/STEP_4D_HANDOFF.md`.
@@ -245,14 +273,11 @@ Probe, platform macOS, minos 14.0. SHA-2 is therefore verified in the complete
 
 ## Remaining scope boundary
 
-Step 4D does not implement non-UTF-8 conversion, GPUI task scheduling, file
-watching, coordinated file access, conflict UI, autosave timing, Recovery
-retention/launch UI, Apple `F_FULLFSYNC`, sandbox bookmarks, Markdown parsing,
-or rendering. The documented POSIX hash-check-to-rename race remains for the
-later watcher and conflict layer. Recovery compare/unlink serialization covers
-clones of one shared store handle only; independent handles and processes need
-the later coordinated-access layer.
+Step 5A does not implement Markdown parsing, source/marker maps, heading anchor
+generation, outline, diagnostics, node reconciliation, parse scheduling,
+rendering, URL safety, image loading, styling, themes, or UI. The document and
+disk limitations recorded by Steps 4B–4D remain.
 
-After the independent Step 4D commit, the next plan step is **Step 5A:
-renderer-neutral Render Model**. It must not move file persistence, Recovery,
-Ropey, or editor state into `umark-render-model`.
+After the independent Step 5A commit, the next plan step is **Step 5B:
+Markdown Core, SourceMap, MarkerMap, and Outline**. Comrak must remain private;
+all returned results must be owned, typed, and renderer-neutral.
