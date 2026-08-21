@@ -1,0 +1,282 @@
+//! Semantic theme system tests.
+
+use std::collections::HashSet;
+use std::thread;
+
+use crate::{
+    FontRole, TextMetrics, TextWeight, ThemeAppearance, ThemeId, ThemeValidationError, UmarkTheme,
+    builtin_theme, builtin_themes, catppuccin_macchiato, umark_light,
+};
+
+fn assert_valid(theme: &UmarkTheme) {
+    match theme.validate() {
+        Ok(()) => {}
+        Err(error) => panic!("theme {} must validate: {error}", theme.id),
+    }
+}
+
+#[test]
+fn umark_light_validates() {
+    let theme = umark_light();
+    assert_eq!(theme.id.as_str(), "umark.light");
+    assert_eq!(theme.appearance, ThemeAppearance::Light);
+    assert_valid(&theme);
+}
+
+#[test]
+fn catppuccin_macchiato_validates() {
+    let theme = catppuccin_macchiato();
+    assert_eq!(theme.id.as_str(), "catppuccin.macchiato");
+    assert_eq!(theme.appearance, ThemeAppearance::Dark);
+    assert_valid(&theme);
+}
+
+#[test]
+fn builtin_id_lookup_resolves_both_themes_and_rejects_unknown_ids() {
+    for theme in builtin_themes() {
+        let resolved = builtin_theme(&theme.id);
+        assert_eq!(resolved.map(|found| found.id), Some(theme.id));
+    }
+    let unknown = ThemeId::new(String::from("does.not.exist"));
+    assert!(builtin_theme(&unknown).is_none());
+    assert!(builtin_theme(&ThemeId::from_static("")).is_none());
+}
+
+#[test]
+fn builtin_theme_ids_are_unique() {
+    let mut seen = HashSet::new();
+    for theme in builtin_themes() {
+        assert!(seen.insert(theme.id.as_str().to_string()), "duplicate id");
+    }
+    assert_eq!(seen.len(), 2);
+}
+
+#[test]
+fn builtin_themes_are_freshly_constructed_values() {
+    let first = umark_light();
+    let mut second = umark_light();
+    second.name.push_str(" mutated");
+    assert_ne!(first.name, second.name);
+    assert_eq!(umark_light().name, "Umark Light");
+}
+
+#[test]
+fn heading_scale_is_monotonic_in_both_builtins() {
+    for theme in builtin_themes() {
+        let markdown = &theme.typography.markdown;
+        let sizes = [
+            markdown.heading_1.size_points,
+            markdown.heading_2.size_points,
+            markdown.heading_3.size_points,
+            markdown.heading_4.size_points,
+            markdown.heading_5.size_points,
+            markdown.heading_6.size_points,
+        ];
+        for window in sizes.windows(2) {
+            assert!(
+                window[0] >= window[1],
+                "heading scale increases in {}: {sizes:?}",
+                theme.id
+            );
+        }
+    }
+}
+
+#[test]
+fn syntax_tokens_are_present_and_opaque() {
+    for theme in builtin_themes() {
+        let count = theme.syntax.colors().count();
+        assert_eq!(count, crate::syntax::SyntaxTheme::TOKEN_NAMES.len());
+        for (name, color) in crate::syntax::SyntaxTheme::TOKEN_NAMES
+            .iter()
+            .zip(theme.syntax.colors())
+        {
+            assert!(color.is_opaque(), "syntax token {name} is not opaque");
+        }
+    }
+}
+
+#[test]
+fn quicklook_tokens_are_present_and_opaque() {
+    for theme in builtin_themes() {
+        let count = theme.quicklook.colors().count();
+        assert_eq!(count, crate::quicklook::QuickLookTheme::TOKEN_NAMES.len());
+        for (name, color) in crate::quicklook::QuickLookTheme::TOKEN_NAMES
+            .iter()
+            .zip(theme.quicklook.colors())
+        {
+            assert!(color.is_opaque(), "quicklook token {name} is not opaque");
+        }
+    }
+}
+
+#[test]
+fn light_body_text_meets_contrast_on_white() {
+    let theme = umark_light();
+    let body = theme.markdown.body_text;
+    let background = theme.editor.background;
+    assert!(body.contrast_ratio(background) >= crate::REQUIRED_BODY_CONTRAST_RATIO);
+}
+
+#[test]
+fn macchiato_body_text_meets_contrast_on_base() {
+    let theme = catppuccin_macchiato();
+    let body = theme.markdown.body_text;
+    let background = theme.editor.background;
+    assert!(body.contrast_ratio(background) >= crate::REQUIRED_BODY_CONTRAST_RATIO);
+}
+
+#[test]
+fn empty_theme_id_fails_validation() {
+    let mut theme = umark_light();
+    theme.id = ThemeId::from_static("");
+    assert_eq!(theme.validate(), Err(ThemeValidationError::EmptyThemeId));
+}
+
+#[test]
+fn transparent_essential_color_fails_validation() {
+    let mut theme = umark_light();
+    theme.editor.background = theme.editor.background.with_alpha(0x80);
+    assert_eq!(
+        theme.validate(),
+        Err(ThemeValidationError::OpaqueColorRequired {
+            token: "editor.background"
+        })
+    );
+}
+
+#[test]
+fn zero_tab_width_fails_validation() {
+    let mut theme = umark_light();
+    theme.typography.editor.tab_width = 0;
+    assert_eq!(
+        theme.validate(),
+        Err(ThemeValidationError::InvalidTabWidth { tab_width: 0 })
+    );
+}
+
+#[test]
+fn tab_width_above_maximum_fails_validation() {
+    let mut theme = umark_light();
+    theme.typography.editor.tab_width = 17;
+    assert_eq!(
+        theme.validate(),
+        Err(ThemeValidationError::InvalidTabWidth { tab_width: 17 })
+    );
+}
+
+#[test]
+fn increasing_heading_scale_fails_validation() {
+    let mut theme = umark_light();
+    theme.typography.markdown.heading_2.size_points =
+        theme.typography.markdown.heading_1.size_points + 1.0;
+    assert!(matches!(
+        theme.validate(),
+        Err(ThemeValidationError::HeadingScaleNotMonotonic { .. })
+    ));
+}
+
+#[test]
+fn insufficient_body_contrast_fails_validation() {
+    let mut theme = umark_light();
+    theme.markdown.body_text = crate::Color::rgb(0xB8, 0xB8, 0xBC);
+    assert!(matches!(
+        theme.validate(),
+        Err(ThemeValidationError::InsufficientBodyContrast { .. })
+    ));
+}
+
+#[test]
+fn non_finite_metric_fails_validation() {
+    let mut theme = umark_light();
+    theme.typography.markdown.paragraph.line_height = f32::NAN;
+    assert_eq!(
+        theme.validate(),
+        Err(ThemeValidationError::NonFiniteMetric {
+            metric: "markdown.paragraph.line_height"
+        })
+    );
+}
+
+#[test]
+fn line_height_below_font_size_fails_validation() {
+    let metrics = TextMetrics::system_ui(14.0, 12.0, TextWeight::Regular);
+    assert_eq!(
+        metrics.validate("a.size_points", "a.line_height"),
+        Err(ThemeValidationError::MetricBelowMinimum {
+            metric: "a.line_height",
+            value: 12.0,
+            minimum: 14.0,
+        })
+    );
+}
+
+#[test]
+fn font_size_below_minimum_fails_validation() {
+    let metrics = TextMetrics {
+        font: FontRole::SystemUi,
+        size_points: 2.0,
+        line_height: 4.0,
+        weight: TextWeight::Regular,
+    };
+    assert_eq!(
+        metrics.validate("a.size_points", "a.line_height"),
+        Err(ThemeValidationError::MetricBelowMinimum {
+            metric: "a.size_points",
+            value: 2.0,
+            minimum: crate::typography::MINIMUM_FONT_SIZE_POINTS,
+        })
+    );
+}
+
+#[test]
+fn negative_spacing_fails_validation() {
+    let mut theme = umark_light();
+    theme.typography.markdown.paragraph_spacing = -1.0;
+    assert_eq!(
+        theme.validate(),
+        Err(ThemeValidationError::NegativeMetric {
+            metric: "markdown.paragraph_spacing",
+            value: -1.0,
+        })
+    );
+}
+
+#[test]
+fn theme_is_send_and_sync() {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<UmarkTheme>();
+    assert_send_sync::<ThemeId>();
+
+    let theme = umark_light();
+    let handle = thread::spawn(move || theme.name.clone());
+    assert_eq!(handle.join().unwrap_or_default(), "Umark Light");
+}
+
+#[test]
+fn clone_does_not_share_mutable_state() {
+    let theme = umark_light();
+    let mut clone = theme.clone();
+    clone.name = String::from("Changed");
+    clone.chrome.accent = crate::Color::rgb(0, 0, 0);
+    assert_eq!(theme.name, "Umark Light");
+    assert_ne!(theme.chrome.accent, clone.chrome.accent);
+    assert_eq!(theme, umark_light());
+}
+
+#[test]
+fn theme_id_compares_by_value_across_static_and_owned() {
+    let owned = ThemeId::new(String::from("umark.light"));
+    let static_id = ThemeId::from_static("umark.light");
+    assert_eq!(owned, static_id);
+    assert_eq!(owned.as_str(), "umark.light");
+    assert_eq!(owned.to_string(), "umark.light");
+}
+
+#[test]
+fn text_weight_values_match_css_scale() {
+    assert_eq!(TextWeight::Regular.value(), 400);
+    assert_eq!(TextWeight::Medium.value(), 500);
+    assert_eq!(TextWeight::Semibold.value(), 600);
+    assert_eq!(TextWeight::Bold.value(), 700);
+}

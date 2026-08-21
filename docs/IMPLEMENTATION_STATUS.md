@@ -2,23 +2,27 @@
 
 ## Current milestone
 
-M0 — Step 5C: revision-aware Parse Service — **accepted**
+M0 — Step 6A: semantic theme system — **accepted**
 
 ## Outcome
 
-> **Step 5C now wraps committed-snapshot parsing in an executor-neutral,
-> revision/generation-aware job protocol. Foreign, regressed, stale, and
-> duplicate work cannot replace current state; the complete locked quality
-> gate and Rust/Swift FFI F1 regression passed.**
+> **Step 6A adds `umark-theme`, a zero-dependency, renderer-neutral semantic
+> theme system. Two validated built-in themes (Umark Light, Catppuccin
+> Macchiato), WCAG-checked body contrast, and complete chrome/editor/
+> Markdown/syntax/Quick Look token groups are ready for the Source Editor
+> adapter; the full locked quality gate and FFI F1 regression passed.**
 
-Production code does not choose a thread, executor, timer, GPUI task, or Tokio
-runtime. `ParseJob` owns an immutable committed snapshot and runs the existing
-synchronous parser wherever its caller schedules it. `ParseCompletion` and
-the fully owned parse result cross worker boundaries without a Comrak arena,
-source borrow, Ropey value, or temporary materialized source string.
+`umark-theme` has `#![forbid(unsafe_code)]`, no third-party dependencies, and
+no GPUI/AppKit/Comrak/Ropey/filesystem coupling. `UmarkTheme::validate()`
+enforces opacity of essential tokens, legal typography (finite metrics, line
+height ≥ font size, non-increasing H1–H6 scale, tab width 1–16), and WCAG
+contrast ≥ 4.5 for body text in both appearances. Renderer conversion happens
+only in adapters; the Source Editor adapter arrives with Step 6B.
 
 The prior milestone results remain accepted:
 
+- Step 5C wraps committed-snapshot parsing in an executor-neutral,
+  revision/generation-aware job protocol.
 - Step 5B provides the private Comrak adapter, CommonMark/GFM semantics, typed
   SourceMap, conservative MarkerMap/raw fallback, diagnostics, and outline.
 - Step 5A provides the zero-dependency, renderer-neutral, fully owned semantic
@@ -39,6 +43,8 @@ The prior milestone results remain accepted:
 
 ## Baseline and locked environment
 
+- Step 6A baseline: `133cfdae44b8d3cc1d420b807667da2cb0bd3fdd`.
+- Baseline subject: `feat(markdown): add revision-aware parse service`.
 - Step 5C baseline: `16c4b230b89804660029ef8114c37f626e38feff`.
 - Baseline subject:
   `feat(markdown): add CommonMark GFM parser and source maps`.
@@ -68,6 +74,26 @@ The prior milestone results remain accepted:
 Release-sensitive builds continue to use the official rustup toolchain. The
 Homebrew Rust installation remains present but is not used to produce Umark
 release artifacts.
+
+## Step 6A semantic theme system
+
+`umark-theme` is now a real crate: zero third-party dependencies,
+`#![forbid(unsafe_code)]`, and renderer-neutral semantic tokens only.
+`Color` provides WCAG luminance/contrast math; `ThemeId` compares by string
+value; `UmarkTheme` bundles chrome (21 tokens), editor (17), Markdown (22),
+syntax (20), Quick Look (15), and complete typography behind one identity.
+
+Two built-ins validate: `umark.light` (restrained monochrome light, `#007AFF`
+accent) and `catppuccin.macchiato` (canonical palette with blue accent and
+neutral chrome). The registry constructs fresh values on demand — no mutable
+globals and no runtime file loading. `UmarkTheme::validate()` enforces
+non-empty id/name, opacity of essential tokens, finite/minimum typography
+metrics, line height ≥ font size, non-increasing H1–H6 scale, tab width
+`1..=16`, and body-text contrast ≥ 4.5 in both appearances.
+
+GPUI conversion stays out of the crate; `umark-source-editor/src/theme.rs`
+becomes the first adapter in Step 6B. See `docs/THEME_SYSTEM.md`,
+`docs/adr/013-semantic-theme-system.md`, and `docs/STEP_6A_HANDOFF.md`.
 
 ## Step 5A renderer-neutral semantic model
 
@@ -311,12 +337,13 @@ handles and processes are outside that compare/unlink lock.
 
 ## Dependency and FFI regression
 
-The Step 4A internal dependency graph remains exact and acyclic. Step 5C adds
-no package or internal dependency edge. Comrak remains only through
-`umark-markdown`, `umark-render-model` remains a zero-dependency leaf, and the
-locked GPUI revisions did not move.
+The Step 4A internal dependency graph remains exact and acyclic. Step 6A adds
+no package and no internal dependency edge: `umark-theme` resolves to the
+standard library only. Comrak remains only through `umark-markdown`,
+`umark-render-model` remains a zero-dependency leaf, and the locked GPUI
+revisions did not move.
 
-The Step 5C FFI rebuild returned exactly `F1`: arm64 static library and Swift
+The Step 6A FFI rebuild returned exactly `F1`: arm64 static library and Swift
 Probe, platform macOS, minos 14.0.
 
 ## Last accepted quality gate
@@ -326,19 +353,23 @@ Probe, platform macOS, minos 14.0.
 | GPUI revision check | Locked revisions unchanged |
 | Exact internal dependency graph check | 15-package graph passed |
 | Locked Cargo metadata | Passed |
+| `cargo tree -p umark-theme --locked` | Root only; standard library exclusively |
 | `cargo tree -p umark-markdown --locked` | Comrak 0.54.0 with no resolved features; no prohibited dependencies |
 | `cargo tree -p umark-ffi --locked` | Passed; Markdown/Comrak chain present without GPUI/AppKit |
 | Workspace check | Passed |
 | Rustfmt check | Passed |
 | Workspace Clippy with `-D warnings` | Passed |
-| `cargo test -p umark-markdown --locked` | 52 passed, 0 failed: 36 Markdown core + 16 Parse Service, including dynamic 1 MiB/10 MiB cases |
-| Workspace tests | 221 passed, 0 failed: 96 document + 17 FFI + 52 Markdown + 13 render-model + 43 source-editor |
-| `cargo doc -p umark-markdown --no-deps` with `RUSTDOCFLAGS=-D warnings` | Passed |
+| `cargo test -p umark-theme --locked` | 32 passed, 0 failed + 1 doc-test |
+| Workspace tests | 254 passed, 0 failed: 96 document + 17 FFI + 52 Markdown + 13 render-model + 43 source-editor + 32 theme + 1 theme doc-test |
+| `cargo doc -p umark-theme --no-deps` with `RUSTDOCFLAGS=-D warnings` | Passed |
 | FFI Spike test | Rebuilt and returned exactly `F1` |
 | `git diff --check` | Passed |
 
 ## Documentation
 
+- Theme system contract: `docs/THEME_SYSTEM.md`.
+- Theme architecture decision: `docs/adr/013-semantic-theme-system.md`.
+- Step 6A completion record: `docs/STEP_6A_HANDOFF.md`.
 - Parse Service contract: `docs/PARSE_SERVICE.md`.
 - Parse Service architecture decision:
   `docs/adr/012-revision-aware-parse-service.md`.
@@ -369,13 +400,15 @@ Probe, platform macOS, minos 14.0.
 
 ## Remaining scope boundary
 
-Step 5C deliberately does not implement a timer or 40–80 ms debounce, hard or
-cooperative cancellation, a production executor/thread pool, incremental
-parsing, stable cross-revision node reconciliation, Workspace/GPUI lifecycle
-wiring, rendering, URL safety, image loading, HTML/diagram execution, styling,
-themes, or UI. The document and disk limitations recorded by Steps 4B–4D
-remain.
+Step 6A deliberately implements no runtime theme loading, user theme
+authoring, CSS export, system-appearance observation, Settings UI, or
+per-surface adapters beyond the contract itself. The Source Editor adapter
+lands with Step 6B; Preview, UI chrome, and Quick Look CSS adapters follow in
+their own steps.
 
-Execution stops after the independent Step 5C commit. **Step 6A Theme** is the
-next plan area but was not entered in this run; it requires a later execution
-request.
+Step 5C limitations (no parse debounce timer, no hard cancellation, no
+production executor, no incremental parsing) remain. The document and disk
+limitations recorded by Steps 4B–4D remain.
+
+Execution continues with **Step 6B: Document-backed formal Source Editor
+Core** in this run.
