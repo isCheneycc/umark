@@ -45,7 +45,7 @@ The authoritative direct **internal** dependency graph is:
 | `umark-rich-editor` | `umark-document`, `umark-markdown`, `umark-render-model`, `umark-theme` |
 | `umark-workspace` | `umark-assets`, `umark-document`, `umark-markdown` |
 | `umark-ffi` | `umark-markdown`, `umark-render-html` |
-| `umark-ui` | `umark-macos`, `umark-preview`, `umark-rich-editor`, `umark-source-editor`, `umark-theme`, `umark-workspace` |
+| `umark-ui` | `umark-document`, `umark-macos`, `umark-preview`, `umark-rich-editor`, `umark-source-editor`, `umark-theme`, `umark-workspace` |
 | `umark-app` | `umark-macos`, `umark-ui` |
 
 The graph can be read in topological layers:

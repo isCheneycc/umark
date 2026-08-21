@@ -1,0 +1,612 @@
+//! Step 6B acceptance tests: document-backed editing, composition rules,
+//! viewport planning, and production-path hygiene.
+
+//! Step 6B acceptance tests:
+
+/// Unwraps a result, panicking with context (test-only helper; workspace
+/// lints deny `expect`/`unwrap` everywhere).
+fn must<T, E: std::fmt::Display>(result: Result<T, E>, context: &str) -> T {
+    match result {
+        Ok(value) => value,
+        Err(error) => panic!("{context}: {error}"),
+    }
+}
+
+/// Unwraps an option, panicking with context.
+fn some<T>(option: Option<T>, context: &str) -> T {
+    match option {
+        Some(value) => value,
+        None => panic!("{context}"),
+    }
+}
+
+use std::ops::Range;
+
+use gpui::{point, px};
+
+use umark_document::{
+    AnchorBias, CompositionUnmarkOutcome, DocumentBuffer, DocumentRevision, DocumentSnapshot,
+    Selection, SourceSpan, TextAnchor, TextEdit, TransactionError, Utf8Offset,
+};
+
+use crate::buffer_bridge::{
+    self, BridgeError, MarkedFlow, apply_committed_replacement, apply_marked_update,
+    commit_active_composition, redo, undo, utf16_range_to_span,
+};
+use crate::layout::{OVERSCAN_LINES, clamp_scroll, plan_visible_lines};
+use crate::selection_geometry::hit_test;
+
+fn collapsed(offset: usize) -> Selection {
+    Selection::collapsed_at(Utf8Offset::new(offset), AnchorBias::After)
+}
+
+fn snapshot(buffer: &DocumentBuffer) -> DocumentSnapshot {
+    match buffer.committed_snapshot() {
+        Ok(snapshot) => snapshot,
+        Err(error) => panic!("test buffer must produce a committed snapshot: {error}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Ordinary committed input
+// ---------------------------------------------------------------------------
+
+#[test]
+fn ascii_insertion_goes_through_one_transaction_and_undo() {
+    let mut buffer = DocumentBuffer::from_text("");
+    let outcome = must(
+        apply_committed_replacement(&mut buffer, collapsed(0), None, "hello"),
+        "ascii insert",
+    );
+    assert_eq!(buffer.materialize_text(), "hello");
+    assert_eq!(outcome.revision_after.get(), 1);
+    assert!(outcome.committed_to_history);
+    assert!(buffer.can_undo());
+}
+
+#[test]
+fn chinese_insertion_preserves_utf16_lengths() {
+    let mut buffer = DocumentBuffer::from_text("");
+    must(
+        apply_committed_replacement(&mut buffer, collapsed(0), None, "中文输入"),
+        "insert",
+    );
+    assert_eq!(buffer.materialize_text(), "中文输入");
+    assert_eq!(buffer.len_utf16(), 4);
+    let range = must(utf16_range_to_span(&buffer, &(0..2)), "first two chars");
+    assert_eq!(range.start().get(), 0);
+    assert_eq!(range.end().get(), 6);
+}
+
+#[test]
+fn emoji_insertion_keeps_supplementary_pairs_addressable() {
+    let mut buffer = DocumentBuffer::from_text("a");
+    must(
+        apply_committed_replacement(&mut buffer, collapsed(1), None, "😀🇨🇳"),
+        "insert",
+    );
+    assert_eq!(buffer.materialize_text(), "a😀🇨🇳");
+    // a(1 byte + 1 unit), 😀(4 bytes + 2 units), flag (8 bytes + 4 units).
+    assert_eq!(buffer.len_bytes(), 13);
+    assert_eq!(buffer.len_utf16(), 7);
+    // UTF-16 offset 3 is the boundary between the emoji and the flag.
+    let span = must(utf16_range_to_span(&buffer, &(3..5)), "flag first RI");
+    assert_eq!(span.start().get(), 5);
+    assert_eq!(span.end().get(), 9);
+}
+
+#[test]
+fn selection_replacement_collapses_caret_after_inserted_text() {
+    let mut buffer = DocumentBuffer::from_text("one two three");
+    let selection = Selection::new(
+        TextAnchor::before(Utf8Offset::new(4)),
+        TextAnchor::after(Utf8Offset::new(7)),
+    );
+    let outcome = must(
+        apply_committed_replacement(&mut buffer, selection, Some(&(4..7)), "2"),
+        "replace",
+    );
+    assert_eq!(buffer.materialize_text(), "one 2 three");
+    assert_eq!(outcome.selection_after.head.offset.get(), 5);
+    assert_eq!(
+        outcome.selection_after.anchor.offset.get(),
+        outcome.selection_after.head.offset.get()
+    );
+}
+
+#[test]
+fn stale_revision_from_a_second_session_fails_atomically() {
+    // Two editors share one buffer. Session B edits after session A captured
+    // its revision; A's transaction must fail without touching the text.
+    let mut buffer = DocumentBuffer::from_text("shared");
+    let session_a_revision = buffer.revision();
+
+    must(
+        // Session B (the same underlying buffer through another handle).
+        apply_committed_replacement(&mut buffer, collapsed(6), None, "!"),
+        "session B edit",
+    );
+
+    let range = must(
+        SourceSpan::try_new(Utf8Offset::new(0), Utf8Offset::new(1)),
+        "span",
+    );
+    let transaction = must(
+        umark_document::EditTransaction::try_new(
+            [TextEdit::new(range, "S")],
+            collapsed(0),
+            collapsed(1),
+            umark_document::EditKind::Replace,
+            session_a_revision,
+        ),
+        "transaction builds",
+    );
+    let result = buffer.apply_transaction(transaction);
+    assert!(matches!(
+        result,
+        Err(TransactionError::StaleRevision { .. })
+    ));
+    assert_eq!(buffer.materialize_text(), "shared!");
+
+    // After re-reading the current revision the same logical edit succeeds.
+    let outcome = must(
+        apply_committed_replacement(&mut buffer, collapsed(0), Some(&(0..0)), "S"),
+        "retry",
+    );
+    assert_eq!(buffer.materialize_text(), "Sshared!");
+    assert_eq!(outcome.revision_after, buffer.revision());
+}
+
+#[test]
+fn two_sessions_observe_one_revision_stream() {
+    let mut buffer = DocumentBuffer::from_text("one");
+    let first_read = buffer.revision();
+    must(
+        apply_committed_replacement(&mut buffer, collapsed(3), None, "\ntwo"),
+        "edit",
+    );
+    let second_read = buffer.revision();
+    assert_eq!(first_read.get() + 1, second_read.get());
+    // Both "sessions" read identical state from the single buffer.
+    assert_eq!(snapshot(&buffer).revision(), second_read);
+    assert_eq!(snapshot(&buffer).len_lines(), 2);
+}
+
+// ---------------------------------------------------------------------------
+// IME composition rules
+// ---------------------------------------------------------------------------
+
+#[test]
+fn ime_escape_cancel_restores_original_fragment_without_history() {
+    let mut buffer = DocumentBuffer::from_text("English 中文 input test");
+    // Select "中文" (UTF-8 bytes 8..14 = UTF-16 units 8..10) and compose.
+    let selection = Selection::new(
+        TextAnchor::before(Utf8Offset::new(8)),
+        TextAnchor::after(Utf8Offset::new(14)),
+    );
+    must(
+        apply_marked_update(&mut buffer, selection, Some(&(8..10)), "pin", None),
+        "begin",
+    );
+    assert_eq!(buffer.materialize_text(), "English pin input test");
+    must(
+        apply_marked_update(&mut buffer, collapsed(11), None, "拼音", None),
+        "update",
+    );
+    assert_eq!(buffer.materialize_text(), "English 拼音 input test");
+
+    // Escape arrives as the empty marked update.
+    let flow = must(
+        apply_marked_update(&mut buffer, collapsed(13), None, "", None),
+        "cancel",
+    );
+    assert!(matches!(flow, MarkedFlow::Cancelled(_)));
+    assert_eq!(buffer.materialize_text(), "English 中文 input test");
+    assert!(!buffer.can_undo());
+    assert_eq!(buffer.composition(), None);
+}
+
+#[test]
+fn ime_commit_creates_exactly_one_history_entry_across_updates() {
+    let mut buffer = DocumentBuffer::from_text("");
+    must(
+        apply_marked_update(&mut buffer, collapsed(0), Some(&(0..0)), "n", None),
+        "begin",
+    );
+    must(
+        apply_marked_update(&mut buffer, collapsed(1), None, "ni", None),
+        "update 1",
+    );
+    must(
+        apply_marked_update(&mut buffer, collapsed(2), None, "你好", None),
+        "update 2",
+    );
+
+    let undo_units_before_commit = count_history(&buffer);
+    let outcome = must(
+        commit_active_composition(&mut buffer, None, "你好"),
+        "commit",
+    );
+    assert!(outcome.committed_to_history);
+    assert_eq!(count_history(&buffer), undo_units_before_commit + 1);
+
+    some(must(undo(&mut buffer), "undo"), "entry");
+    assert_eq!(buffer.materialize_text(), "");
+    assert!(!buffer.can_undo());
+}
+
+fn count_history(buffer: &DocumentBuffer) -> usize {
+    let history = buffer.undo_history();
+    history.undo_len() + history.redo_len()
+}
+
+#[test]
+fn ime_space_enter_and_digit_commits_are_replace_text_callbacks() {
+    // The platform delivers Space/Enter/candidate-number commits as
+    // replace_text_in_range; the bridge routes them identically to commit.
+    let mut buffer = DocumentBuffer::from_text("");
+    must(
+        apply_marked_update(&mut buffer, collapsed(0), Some(&(0..0)), "hao", None),
+        "begin",
+    );
+    let outcome = must(commit_active_composition(&mut buffer, None, "好"), "commit");
+    assert!(outcome.changed);
+    assert_eq!(buffer.materialize_text(), "好");
+    assert!(buffer.can_undo());
+}
+
+#[test]
+fn unmark_is_ambiguous_while_active_and_inactive_when_idle() {
+    let mut buffer = DocumentBuffer::from_text("");
+    assert_eq!(
+        must(buffer_bridge::unmark(&mut buffer), "unmark idle"),
+        CompositionUnmarkOutcome::Inactive
+    );
+    must(
+        apply_marked_update(&mut buffer, collapsed(0), Some(&(0..0)), "x", None),
+        "begin",
+    );
+    assert_eq!(
+        must(buffer_bridge::unmark(&mut buffer), "unmark active"),
+        CompositionUnmarkOutcome::Ambiguous
+    );
+    // The ambiguous signal must not have resolved anything.
+    assert!(buffer.composition().is_some());
+}
+
+#[test]
+fn marked_range_reports_utf16_geometry_of_the_active_span() {
+    let mut buffer = DocumentBuffer::from_text("base ");
+    must(
+        apply_marked_update(&mut buffer, collapsed(5), Some(&(5..5)), "😀中", None),
+        "begin with emoji",
+    );
+    let composition = some(buffer.composition(), "active");
+    let span = composition.current_range();
+    assert_eq!(span.start().get(), 5);
+    assert_eq!(span.end().get(), 5 + 4 + 3);
+    must(
+        // Cancel to leave a clean document for later assertions.
+        apply_marked_update(&mut buffer, collapsed(12), None, "", None),
+        "cancel",
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Undo / Redo selections
+// ---------------------------------------------------------------------------
+
+#[test]
+fn undo_redo_restore_recorded_selections_regardless_of_current_caret() {
+    let mut buffer = DocumentBuffer::from_text("");
+    must(
+        apply_committed_replacement(&mut buffer, collapsed(0), None, "alpha beta"),
+        "type",
+    );
+    // Move the caret somewhere unrelated, then select-and-replace "beta".
+    let selection = Selection::new(
+        TextAnchor::before(Utf8Offset::new(6)),
+        TextAnchor::after(Utf8Offset::new(10)),
+    );
+    let replace = must(
+        apply_committed_replacement(&mut buffer, selection, Some(&(6..10)), "b"),
+        "replace",
+    );
+    assert_eq!(buffer.materialize_text(), "alpha b");
+    assert_eq!(replace.selection_after.head.offset.get(), 7);
+
+    let undone = some(must(undo(&mut buffer), "undo"), "entry");
+    assert_eq!(buffer.materialize_text(), "alpha beta");
+    assert_eq!(undone.selection_after.head.offset.get(), 10);
+
+    let redone = some(must(redo(&mut buffer), "redo"), "entry");
+    assert_eq!(buffer.materialize_text(), "alpha b");
+    assert_eq!(redone.selection_after.head.offset.get(), 7);
+}
+
+#[test]
+fn failed_bridge_requests_leave_document_and_selection_unchanged() {
+    let mut buffer = DocumentBuffer::from_text("keep");
+    let before = buffer.revision();
+    let result = apply_committed_replacement(&mut buffer, collapsed(2), Some(&(1..99)), "x");
+    assert!(matches!(
+        result,
+        Err(BridgeError::Document(
+            umark_document::DocumentError::OffsetOutOfBounds { .. }
+        ))
+    ));
+    assert_eq!(buffer.materialize_text(), "keep");
+    assert_eq!(buffer.revision(), before);
+}
+
+#[test]
+fn mid_surrogate_request_never_mutates_the_document() {
+    let mut buffer = DocumentBuffer::from_text("a😀b");
+    let result = utf16_range_to_span(&buffer, &Range { start: 2, end: 3 });
+    assert!(result.is_err());
+    let result = apply_committed_replacement(&mut buffer, collapsed(0), Some(&(2..3)), "X");
+    assert!(result.is_err());
+    assert_eq!(buffer.materialize_text(), "a😀b");
+}
+
+// ---------------------------------------------------------------------------
+// Viewport planning and hit testing
+// ---------------------------------------------------------------------------
+
+#[test]
+fn ten_mib_document_only_plans_visible_lines() {
+    let line = "markdown line for the large-document planner\n";
+    let repeated = line.repeat((10 * 1024 * 1024) / line.len());
+    let buffer = DocumentBuffer::from_text(&repeated);
+    assert!(buffer.len_bytes() >= 10 * 1024 * 1024 - line.len());
+
+    let total_lines = buffer.len_lines();
+    let planned = plan_visible_lines(px(120_000.), px(400.), px(20.), total_lines);
+    // 20 visible lines plus bounded overscan — independent of 226k lines.
+    assert!(planned.len() <= 20 + 2 * OVERSCAN_LINES);
+    // The window sits where the scroll offset asked.
+    assert_eq!(planned.first, 6_000 - OVERSCAN_LINES);
+}
+
+#[test]
+fn visible_planner_handles_short_documents_and_zero_viewport() {
+    let empty = plan_visible_lines(px(0.), px(200.), px(20.), 1);
+    assert_eq!(empty.first, 0);
+    assert_eq!(empty.end, 1);
+    let degenerate = plan_visible_lines(px(0.), px(0.), px(20.), 100);
+    assert!(degenerate.is_empty());
+}
+
+#[test]
+fn scroll_clamping_stays_inside_content() {
+    assert_eq!(clamp_scroll(px(-10.), 50, px(20.), px(300.)), px(0.));
+    assert_eq!(clamp_scroll(px(10_000.), 50, px(20.), px(300.)), px(700.));
+}
+
+#[test]
+fn click_hit_test_maps_positions_through_laid_out_lines() {
+    use crate::editor_state::LaidOutLine;
+    use crate::layout::LayoutKey;
+
+    let laid_out_line = |index: usize, content_start: usize, content_end: usize| LaidOutLine {
+        key: LayoutKey::new(DocumentRevision::INITIAL, index, 13, 0),
+        line_index: index,
+        content_start_utf8: content_start,
+        content_end_utf8: content_end,
+        origin: point(px(0.), px(index as f32 * 20.)),
+        line_height: px(20.),
+        shaped: gpui::ShapedLine::default(),
+    };
+    let layouts = vec![
+        laid_out_line(0, 0, 5),
+        laid_out_line(1, 6, 12),
+        laid_out_line(2, 13, 13),
+    ];
+    let origin = point(px(0.), px(0.));
+
+    // The default ShapedLine measures every x as zero-width, so clicks land
+    // on each line's content start; the mapping path itself is what we lock.
+    assert_eq!(
+        some(
+            hit_test(
+                &layouts,
+                origin,
+                px(0.),
+                px(20.),
+                3,
+                point(px(30.), px(10.))
+            ),
+            "line 0"
+        )
+        .get(),
+        0
+    );
+    assert_eq!(
+        some(
+            hit_test(
+                &layouts,
+                origin,
+                px(0.),
+                px(20.),
+                3,
+                point(px(30.), px(25.))
+            ),
+            "line 1"
+        )
+        .get(),
+        6
+    );
+    // Clicking blank space below the last line clamps to the nearest line.
+    assert_eq!(
+        some(
+            hit_test(
+                &layouts,
+                origin,
+                px(0.),
+                px(20.),
+                3,
+                point(px(500.), px(999.))
+            ),
+            "nearest line"
+        )
+        .get(),
+        13
+    );
+    // No laid-out lines means no hit test result.
+    assert!(hit_test(&[], origin, px(0.), px(20.), 1, point(px(0.), px(0.))).is_none());
+}
+
+#[test]
+fn caret_bounds_share_frame_geometry() {
+    use crate::editor_state::LaidOutLine;
+    use crate::layout::LayoutKey;
+
+    let line = LaidOutLine {
+        key: LayoutKey::new(DocumentRevision::INITIAL, 0, 13, 0),
+        line_index: 0,
+        content_start_utf8: 10,
+        content_end_utf8: 20,
+        origin: point(px(0.), px(40.)),
+        line_height: px(20.),
+        shaped: gpui::ShapedLine::default(),
+    };
+    let bounds = some(
+        crate::selection_geometry::caret_bounds(std::slice::from_ref(&line), 15),
+        "caret",
+    );
+    assert_eq!(bounds.origin.y, px(40.));
+    assert_eq!(bounds.size.height, px(20.));
+    // Past-the-end offsets clamp into the line instead of disappearing.
+    let clamped = some(
+        crate::selection_geometry::caret_bounds(std::slice::from_ref(&line), 999),
+        "caret",
+    );
+    assert_eq!(clamped.origin.y, px(40.));
+}
+
+// ---------------------------------------------------------------------------
+// Production-path hygiene
+// ---------------------------------------------------------------------------
+
+const PRODUCTION_MODULES: [&str; 11] = [
+    "lib.rs",
+    "actions.rs",
+    "buffer_bridge.rs",
+    "editor.rs",
+    "editor_state.rs",
+    "element.rs",
+    "events.rs",
+    "input_handler.rs",
+    "layout.rs",
+    "selection_geometry.rs",
+    "theme.rs",
+];
+
+const SPIKE_ONLY_MODULES: [&str; 3] = [
+    "ime_spike.rs",
+    "input_handler_proof.rs",
+    "low_level_input_spike/mod.rs",
+];
+
+fn source_dir() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src")
+}
+
+fn read_source(file: &str) -> String {
+    match std::fs::read_to_string(source_dir().join(file)) {
+        Ok(content) => content,
+        Err(error) => panic!("production module {file} must be readable: {error}"),
+    }
+}
+
+/// Returns only the production portion of a source file: everything before
+/// the first embedded `#[cfg(test)]` module.
+fn read_production_source(file: &str) -> String {
+    let source = read_source(file);
+    source
+        .split("#[cfg(test)]")
+        .next()
+        .unwrap_or(&source)
+        .to_string()
+}
+
+#[test]
+fn production_modules_do_not_reference_spike_or_component_editor() {
+    for module in PRODUCTION_MODULES {
+        let source = read_production_source(module);
+        for forbidden in ["SpikeBuffer", "gpui_component::input::Editor"] {
+            assert!(
+                !source.contains(forbidden),
+                "{module} must not reference {forbidden}"
+            );
+        }
+        // lib.rs legitimately declares the preserved spike modules; no other
+        // production module may touch them.
+        if module != "lib.rs" && !SPIKE_ONLY_MODULES.contains(&module) {
+            assert!(
+                !source.contains("low_level_input_spike"),
+                "{module} must not reference low_level_input_spike"
+            );
+            assert!(
+                !source.contains("ime_spike"),
+                "{module} must not reference ime_spike"
+            );
+        }
+    }
+}
+
+#[test]
+fn production_modules_never_materialize_or_copy_the_document() {
+    for module in PRODUCTION_MODULES {
+        let source = read_production_source(module);
+        assert!(
+            !source.contains(".materialize_text("),
+            "{module} must not call materialize_text"
+        );
+        assert!(
+            !source.contains("ropey") || module == "lib.rs",
+            "{module} must not depend on ropey"
+        );
+        for rope_usage in ["ropey::", ": Rope", "RopeSlice", "use ropey"] {
+            assert!(
+                !source.contains(rope_usage),
+                "{module} must not reference Rope storage via {rope_usage}"
+            );
+        }
+    }
+}
+
+#[test]
+fn editor_state_holds_no_full_text_fields() {
+    let source = read_source("editor_state.rs");
+    // The state struct must not declare String or Vec<String> text buffers.
+    for field_marker in ["text: String", "value: String", "rope", "undo_stack"] {
+        assert!(
+            !source.contains(field_marker),
+            "SourceEditorState must not own {field_marker}"
+        );
+    }
+}
+
+#[test]
+fn spike_modules_remain_available_for_dev_access() {
+    for module in SPIKE_ONLY_MODULES {
+        let source = read_source(module);
+        assert!(!source.is_empty(), "{module} must remain compiled");
+    }
+}
+
+#[test]
+fn theme_values_flow_through_the_adapter_palette() {
+    let light = umark_theme::umark_light();
+    let palette = crate::theme::EditorPalette::new(&light);
+    assert!(palette.background.a == 1.0);
+    assert!(palette.caret.a == 1.0);
+
+    let dark = umark_theme::catppuccin_macchiato();
+    let dark_palette = crate::theme::EditorPalette::new(&dark);
+    assert!(
+        format!("{:?}", dark_palette.background) != format!("{:?}", palette.background),
+        "the two themes must derive distinct palettes"
+    );
+}

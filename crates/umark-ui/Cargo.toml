@@ -7,6 +7,7 @@ rust-version.workspace = true
 [dependencies]
 gpui.workspace = true
 gpui-component.workspace = true
+umark-document.workspace = true
 umark-macos.workspace = true
 umark-preview.workspace = true
 umark-rich-editor.workspace = true

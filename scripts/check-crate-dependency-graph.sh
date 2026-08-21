@@ -119,6 +119,7 @@ assert_internal_dependencies umark-source-editor \
 assert_internal_dependencies umark-test-support
 assert_internal_dependencies umark-theme
 assert_internal_dependencies umark-ui \
+  umark-document \
   umark-macos \
   umark-preview \
   umark-rich-editor \

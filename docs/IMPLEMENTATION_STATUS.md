@@ -2,24 +2,28 @@
 
 ## Current milestone
 
-M0 — Step 6A: semantic theme system — **accepted**
+M0 — Step 6B: document-backed formal Source Editor core — **accepted**
 
 ## Outcome
 
-> **Step 6A adds `umark-theme`, a zero-dependency, renderer-neutral semantic
-> theme system. Two validated built-in themes (Umark Light, Catppuccin
-> Macchiato), WCAG-checked body contrast, and complete chrome/editor/
-> Markdown/syntax/Quick Look token groups are ready for the Source Editor
-> adapter; the full locked quality gate and FFI F1 regression passed.**
+> **Step 6B ships the formal `SourceEditor`: one injected
+> `Entity<DocumentBuffer>` as the only text truth, checked UTF-16 bridging,
+> verified IME composition rules over the unified transaction/history layer,
+> a visible-lines-only GPUI viewport, Umark undo/redo actions, and the Step 6A
+> theme adapter as the default product page; the full locked quality gate and
+> FFI F1 regression passed (92 source-editor tests, 303 workspace tests).**
 
-`umark-theme` has `#![forbid(unsafe_code)]`, no third-party dependencies, and
-no GPUI/AppKit/Comrak/Ropey/filesystem coupling. `UmarkTheme::validate()`
-enforces opacity of essential tokens, legal typography (finite metrics, line
-height ≥ font size, non-increasing H1–H6 scale, tab width 1–16), and WCAG
-contrast ≥ 4.5 for body text in both appearances. Renderer conversion happens
-only in adapters; the Source Editor adapter arrives with Step 6B.
+The editor never owns text, history, or revisions. Production modules are
+statically tested to avoid `SpikeBuffer`, `gpui_component::input::Editor`,
+and `materialize_text()`. The default app page is the formal demo; the Step 3C
+IME spike remains available behind an explicit dev action with all 43 of its
+tests running. Real-system IME behavior is recorded as **pending manual
+verification** per the handoff.
 
 The prior milestone results remain accepted:
+
+- Step 6A provides the zero-dependency semantic theme crate consumed through
+  the new Source Editor adapter.
 
 - Step 5C wraps committed-snapshot parsing in an executor-neutral,
   revision/generation-aware job protocol.
@@ -43,6 +47,8 @@ The prior milestone results remain accepted:
 
 ## Baseline and locked environment
 
+- Step 6B baseline: `ddafec7fad8cf2de387d8e7a71721c84a6beaa23`.
+- Baseline subject: `feat(theme): add Umark semantic theme system`.
 - Step 6A baseline: `133cfdae44b8d3cc1d420b807667da2cb0bd3fdd`.
 - Baseline subject: `feat(markdown): add revision-aware parse service`.
 - Step 5C baseline: `16c4b230b89804660029ef8114c37f626e38feff`.
@@ -94,6 +100,25 @@ metrics, line height ≥ font size, non-increasing H1–H6 scale, tab width
 GPUI conversion stays out of the crate; `umark-source-editor/src/theme.rs`
 becomes the first adapter in Step 6B. See `docs/THEME_SYSTEM.md`,
 `docs/adr/013-semantic-theme-system.md`, and `docs/STEP_6A_HANDOFF.md`.
+
+## Step 6B formal source editor core
+
+`umark-source-editor` now contains the formal editor path: `editor.rs`
+(injection, edit entry points, actions, render), `buffer_bridge.rs` (headless
+UTF-16/transaction/composition bridge), `input_handler.rs` (locked-GPUI
+`EntityInputHandler`), `layout.rs` + `selection_geometry.rs` + `element.rs`
+(visible-lines-only viewport, shaped geometry shared by caret/selection/
+underline/candidate bounds), `editor_state.rs` (interactive state only),
+`events.rs`, `actions.rs`, and `theme.rs` (the sole `umark-theme → gpui`
+conversion point).
+
+Composition follows the verified Step 3C-2C machine exactly; committed input
+always becomes one revision-guarded transaction; Undo/Redo restore recorded
+selections regardless of the caret. The internal graph gained one documented
+edge (`umark-ui → umark-document`) so the demo page can create the shared
+buffer entity; ADR-006 and the executable check both reflect it. See
+`docs/SOURCE_EDITOR_CORE.md`, `docs/adr/014-document-backed-source-editor.md`,
+and `docs/STEP_6B_HANDOFF.md`.
 
 ## Step 5A renderer-neutral semantic model
 
@@ -343,7 +368,7 @@ standard library only. Comrak remains only through `umark-markdown`,
 `umark-render-model` remains a zero-dependency leaf, and the locked GPUI
 revisions did not move.
 
-The Step 6A FFI rebuild returned exactly `F1`: arm64 static library and Swift
+The Step 6B FFI rebuild returned exactly `F1`: arm64 static library and Swift
 Probe, platform macOS, minos 14.0.
 
 ## Last accepted quality gate
@@ -359,14 +384,19 @@ Probe, platform macOS, minos 14.0.
 | Workspace check | Passed |
 | Rustfmt check | Passed |
 | Workspace Clippy with `-D warnings` | Passed |
+| `cargo test -p umark-source-editor --locked` | 92 passed, 0 failed: 43 preserved spike + 49 formal-editor tests |
 | `cargo test -p umark-theme --locked` | 32 passed, 0 failed + 1 doc-test |
-| Workspace tests | 254 passed, 0 failed: 96 document + 17 FFI + 52 Markdown + 13 render-model + 43 source-editor + 32 theme + 1 theme doc-test |
+| Workspace tests | 303 passed, 0 failed + 1 theme doc-test |
 | `cargo doc -p umark-theme --no-deps` with `RUSTDOCFLAGS=-D warnings` | Passed |
 | FFI Spike test | Rebuilt and returned exactly `F1` |
 | `git diff --check` | Passed |
 
 ## Documentation
 
+- Source Editor core contract: `docs/SOURCE_EDITOR_CORE.md`.
+- Source Editor architecture decision:
+  `docs/adr/014-document-backed-source-editor.md`.
+- Step 6B completion record: `docs/STEP_6B_HANDOFF.md`.
 - Theme system contract: `docs/THEME_SYSTEM.md`.
 - Theme architecture decision: `docs/adr/013-semantic-theme-system.md`.
 - Step 6A completion record: `docs/STEP_6A_HANDOFF.md`.
@@ -400,15 +430,15 @@ Probe, platform macOS, minos 14.0.
 
 ## Remaining scope boundary
 
-Step 6A deliberately implements no runtime theme loading, user theme
-authoring, CSS export, system-appearance observation, Settings UI, or
-per-surface adapters beyond the contract itself. The Source Editor adapter
-lands with Step 6B; Preview, UI chrome, and Quick Look CSS adapters follow in
-their own steps.
+Step 6B deliberately defers keyboard navigation/editing, word movement,
+drag/multi-click selection, clipboard, typing coalescing, horizontal scroll,
+gutter, Find, syntax highlighting, soft wrap, and Page Up/Down to Steps 6C/6D.
+Real-system IME verification is pending manual confirmation. Step 6A limits
+(runtime themes, CSS export, Settings) remain.
 
 Step 5C limitations (no parse debounce timer, no hard cancellation, no
 production executor, no incremental parsing) remain. The document and disk
 limitations recorded by Steps 4B–4D remain.
 
-Execution continues with **Step 6B: Document-backed formal Source Editor
-Core** in this run.
+Execution continues with **Step 6C: Grapheme-safe editing, Selection, and
+Clipboard** in this run.
