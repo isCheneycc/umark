@@ -15,9 +15,100 @@ Step 4D adds `sha2` 0.10.9 as a production dependency of `umark-document` for
 SHA-256 file revisions and Recovery integrity checks. Optional assembly is not
 enabled.
 
+Step 5B adds `comrak` 0.54.0 as a production dependency of
+`umark-markdown`, with all Comrak default features disabled. The parser is
+licensed under BSD-2-Clause; its exact normal/build dependency inventory and
+license expressions are recorded below.
+
 The separately resolved `ropey` 2.0.0-beta.1 package is an existing upstream
 GPUI dependency. Step 4B does not select it for Umark's document model and
 does not change its version or source.
+
+## Comrak 0.54.0
+
+- Package: `comrak`
+- Version: `0.54.0`
+- Role: CommonMark 0.31.2 and GFM parsing inside `umark-markdown`
+- Default features: disabled
+- Source: `https://crates.io/crates/comrak/0.54.0`
+- Repository: `https://github.com/kivikakk/comrak`
+- Authors: Comrak contributors
+- SPDX license expression: `BSD-2-Clause`
+- Upstream license file: `COPYING`
+- Cargo checksum: `0d5910408554659ed848ff469e67ec83b30f179e72cec286cfdae64d1616f466`
+
+The BSD-2-Clause notice for Comrak follows:
+
+```text
+Copyright (c) 2017–2025, Comrak contributors
+
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+    * Redistributions of source code must retain the above copyright
+      notice, this list of conditions and the following disclaimer.
+
+    * Redistributions in binary form must reproduce the above
+      copyright notice, this list of conditions and the following
+      disclaimer in the documentation and/or other materials provided
+      with the distribution.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+```
+
+Comrak's distributed `COPYING` file additionally preserves notices for code
+derived from cmark-gfm, cmark, Houdini, utf8proc, CommonMark fixtures, and
+related upstream components. That upstream file remains authoritative for
+those embedded-source attributions.
+
+### Comrak normal/build transitive inventory
+
+This table is the exact subtree reported by:
+
+```bash
+cargo tree -p umark-markdown --locked --edges normal,build
+```
+
+“Build” means a Comrak build dependency; the remaining rows are normal parser
+dependencies. A package marked “existing” already had the same version in
+Umark's lockfile before Step 5B, but it is listed because Comrak now also
+reaches it.
+
+| Package | Version | Edge | SPDX/license expression | Lock effect |
+|---|---:|---|---|---|
+| `caseless` | 0.2.2 | normal | `MIT` | new |
+| `unicode-normalization` | 0.1.25 | normal | `MIT OR Apache-2.0` | new |
+| `tinyvec` | 1.12.0 | normal | `Zlib OR Apache-2.0 OR MIT` | existing |
+| `tinyvec_macros` | 0.1.1 | normal | `MIT OR Apache-2.0 OR Zlib` | existing |
+| `finl_unicode` | 1.4.0 | normal | `(MIT OR Apache-2.0) AND Unicode-DFS-2016` | new |
+| `jetscii` | 0.5.3 | normal | `MIT OR Apache-2.0` | new |
+| `phf` | 0.13.1 | normal | `MIT` | existing |
+| `phf_shared` | 0.13.1 | normal/build | `MIT` | existing |
+| `siphasher` | 1.0.3 | normal/build | `MIT OR Apache-2.0` | existing |
+| `rustc-hash` | 2.1.3 | normal | `Apache-2.0 OR MIT` | existing |
+| `smallvec` | 1.15.2 | normal | `MIT OR Apache-2.0` | existing |
+| `typed-arena` | 2.0.2 | normal | `MIT` | new |
+| `entities` | 1.0.1 | build | `MIT` | new |
+| `phf_codegen` | 0.13.1 | build | `MIT` | new |
+| `phf_generator` | 0.13.1 | build | `MIT` | existing |
+| `fastrand` | 2.5.0 | build | `Apache-2.0 OR MIT` | existing |
+
+`Cargo.lock` is authoritative for registry checksums and the complete
+Workspace graph. Comrak's disabled default feature family means the Markdown
+core does not select `cli`, `clap`, `bon`, `syntect`, Oniguruma, `xdg`, or any
+async-runtime dependency.
 
 ## Ropey 1.6.1
 

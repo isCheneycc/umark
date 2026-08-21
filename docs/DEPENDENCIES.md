@@ -153,6 +153,82 @@ dependency changes, run the complete document property suite, and confirm with
 Cargo's normal-edge tree that neither `umark-document` production artifacts
 nor the FFI graph acquire the test framework.
 
+## Markdown Core Dependencies
+
+Step 5B gives `umark-markdown` exactly four direct normal dependencies and no
+crate-local build or development dependencies:
+
+```text
+umark-markdown
+├── comrak = 0.54.0 (default features disabled)
+├── thiserror = 2.0.20
+├── umark-document
+└── umark-render-model
+```
+
+The root Workspace manifest pins Comrak exactly at `0.54.0`. Its default
+feature set is deliberately disabled. In particular, Umark does not enable
+Comrak's `default`, `cli`, `clap`, `bon`, `syntect`, `syntect-onig`,
+`syntect-fancy`, `xdg`, `shortcodes`, `phoenix_heex`, or `attributes` feature
+paths. This keeps the Markdown core independent of a command-line interface,
+syntax-highlighting engines, native Oniguruma, async runtimes, and platform
+configuration directories. `thiserror` defines typed library errors; `anyhow`
+is not a Markdown-core dependency.
+
+The actual Comrak normal/build subtree selected by Cargo is:
+
+```text
+comrak 0.54.0
+├── caseless 0.2.2
+│   └── unicode-normalization 0.1.25
+│       └── tinyvec 1.12.0
+│           └── tinyvec_macros 0.1.1
+├── finl_unicode 1.4.0
+├── jetscii 0.5.3
+├── phf 0.13.1
+│   └── phf_shared 0.13.1
+│       └── siphasher 1.0.3
+├── rustc-hash 2.1.3
+├── smallvec 1.15.2
+├── typed-arena 2.0.2
+└── build dependencies
+    ├── entities 1.0.1
+    └── phf_codegen 0.13.1
+        └── phf_generator 0.13.1
+            ├── fastrand 2.5.0
+            └── phf_shared 0.13.1
+```
+
+Adding this subtree introduces eight new lockfile package identities:
+`comrak`, `caseless`, `unicode-normalization`, `finl_unicode`, `jetscii`,
+`typed-arena`, `entities`, and `phf_codegen`. The other exact package
+identities shown above were already present in the locked Workspace graph and
+are now also reachable from Comrak. Cargo's normal/build and feature trees
+contain no GPUI package, AppKit binding, CLI framework, syntax highlighter,
+Oniguruma binding, async runtime, or file-system configuration helper below
+`umark-markdown`.
+
+Comrak and its arena-backed AST remain an implementation detail of
+`umark-markdown`: no Comrak type crosses an Umark public API. The owned parsed
+document and renderer-neutral model are the stable crate boundary.
+
+### Markdown dependency upgrade procedure
+
+1. Review Comrak's release notes, MSRV, source-position behavior, Cargo
+   features, license file, and normal/build dependency tree.
+2. Keep an exact Workspace version pin and `default-features = false`; enable a
+   named feature only with an explicit product requirement and ADR update.
+3. Update only Comrak and newly required transitive lock entries; do not update
+   GPUI or unrelated packages.
+4. Re-run CommonMark/GFM fixtures, UTF-8 and CRLF source-map tests, marker-map
+   fixtures, 1 MB/10 MB correctness tests, and public rustdoc checks.
+5. Confirm no Comrak type appears in public rustdoc and no prohibited feature
+   or dependency enters the normal/build graph.
+6. Re-run the complete Rust/Swift FFI F1 probe because
+   `umark-ffi -> umark-markdown -> umark-document` links this dependency path.
+7. Update ADR 011, this document, `Cargo.lock`, and third-party notices in the
+   same commit.
+
 ## GPUI Upgrade Procedure
 
 1. Select one exact longbridge commit that contains both `gpui-component` and `gpui-base`.

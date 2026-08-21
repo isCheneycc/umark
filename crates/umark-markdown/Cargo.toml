@@ -5,6 +5,8 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+comrak.workspace = true
+thiserror.workspace = true
 umark-document.workspace = true
 umark-render-model.workspace = true
 

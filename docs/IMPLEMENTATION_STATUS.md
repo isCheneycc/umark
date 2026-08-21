@@ -2,21 +2,24 @@
 
 ## Current milestone
 
-M0 — Step 5A: renderer-neutral Render Model — **accepted**
+M0 — Step 5B: Markdown Core, source maps, and outline — **accepted**
 
 ## Outcome
 
-> **Step 5A now defines the zero-dependency, renderer-neutral, fully owned
-> semantic model shared by Preview, Quick Look, and future exporters. The
-> complete locked quality gate and Rust/Swift FFI F1 regression passed.**
+> **Step 5B now parses committed snapshots into a fully owned CommonMark/GFM
+> model with typed source geometry, conservative original-source markers, raw
+> fallback, diagnostics, and outline. The complete locked quality gate and
+> Rust/Swift FFI F1 regression passed.**
 
-Render Model carries semantic block/inline content and snapshot-local IDs, but
-no source spans, document storage, parser arena, revision, editor state,
-filesystem state, renderer state, or platform object. Every value is owned and
-the core document/block/inline types are `Send + Sync + 'static`.
+Comrak remains private to one synchronous adapter. No parser arena, AST node,
+borrow, options type, or Ropey value crosses the public API. `ParsedDocument`
+owns its render tree, parsed block/inline tree, source and marker maps,
+diagnostics, outline, and exact snapshot revision and is `Send + Sync`.
 
 The prior milestone results remain accepted:
 
+- Step 5A provides the zero-dependency, renderer-neutral, fully owned semantic
+  model shared by Preview, Quick Look, and future exporters.
 - Step 4D provides strict UTF-8/BOM loading, physical-byte SHA-256 revisions,
   atomic replacement, and versioned integrity-checked Recovery.
 - Step 4C provides revision-guarded transactions, checked anchor migration,
@@ -33,6 +36,9 @@ The prior milestone results remain accepted:
 
 ## Baseline and locked environment
 
+- Step 5B baseline: `eb1721576dca916721727a07e4aa36da21694213`.
+- Baseline subject:
+  `feat(render-model): define renderer-neutral document model`.
 - Step 5A baseline: `c2013872c38ce40d30b1977295ebc6fb59e8be25`.
 - Baseline subject: `feat(document): add safe file IO and recovery primitives`.
 - Step 4D baseline: `9b16b1ae081946f142d82e5a0a5c88838e0e0b61`.
@@ -79,6 +85,42 @@ the renderer-facing crate.
 Plain-text extraction requires an explicit break and raw-source policy. It
 uses semantic link labels and image alternative content, never destinations,
 and never executes raw input.
+
+## Step 5B Markdown core
+
+`umark-markdown::parse_snapshot` consumes an immutable committed
+`DocumentSnapshot` plus owned `MarkdownOptions` and returns an owned
+`ParsedDocument`. It intentionally materializes the source exactly once at the
+background whole-document parse boundary, creates a local Comrak arena, and
+drops both before returning. Parsing never mutates the snapshot or buffer.
+
+The Workspace pins `comrak = 0.54.0` exactly with default features disabled.
+The resolved Comrak feature set is empty; its dependency tree contains no CLI,
+Clap, Syntect, Oniguruma, XDG integration, async runtime, GPUI, or AppKit.
+Defaults implement CommonMark 0.31.2 with GFM tables, tasks, strikethrough,
+autolinks, and tag filtering plus exact front matter and escaped-character
+spans. Unsupported extensions remain explicitly disabled.
+
+One checked, snapshot-local non-zero ID namespace covers every block, inline,
+list item, table row, and table cell. The renderer model, parsed tree,
+`SourceMap`, `MarkerMap`, and outline reuse these IDs; they deliberately make
+no cross-revision identity promise.
+
+Comrak's one-based inclusive UTF-8 byte positions are converted into exact
+zero-based half-open `SourceSpan` values using authoritative snapshot line
+APIs and boundary round trips. LF, CRLF, lone CR, mixed endings, CJK, Emoji,
+and combining text are covered. CRLF remains one line break while mapped spans
+retain both bytes. A narrowly observed Comrak 0.54 later-line, column-zero
+container end sentinel is accepted only when it is provably an exclusive
+later line start; every other zero or invalid coordinate fails.
+
+`MarkerMap` stores only delimiters proven from validated original source for
+headings, emphasis/strong/strike, inline code, links/images, lists/tasks,
+quotes, fences, thematic breaks, and table delimiters. Missing or ambiguous
+markers produce stable diagnostics and `ReadOnlyStructured`/`RawFallback`
+rather than guessed punctuation. HTML, exact front matter, and unsupported
+diagram fences remain inert exact raw slices. Outline generation reuses parsed
+headings and creates unique Unicode-safe anchors without reparsing.
 
 ## Accepted document core and current dependencies
 
@@ -225,11 +267,11 @@ handles and processes are outside that compare/unlink lock.
 
 ## Dependency and FFI regression
 
-The Step 4A internal dependency graph remains exact and acyclic. Step 5A adds
-no dependency and leaves `Cargo.lock` unchanged; the locked GPUI revisions did
-not move.
+The Step 4A internal dependency graph remains exact and acyclic. Step 5B adds
+Comrak only through `umark-markdown`; `umark-render-model` remains a
+zero-dependency leaf and the locked GPUI revisions did not move.
 
-The Step 5A FFI rebuild returned exactly `F1`: arm64 static library and Swift
+The Step 5B FFI rebuild returned exactly `F1`: arm64 static library and Swift
 Probe, platform macOS, minos 14.0.
 
 ## Last accepted quality gate
@@ -239,19 +281,24 @@ Probe, platform macOS, minos 14.0.
 | GPUI revision check | Locked revisions unchanged |
 | Exact internal dependency graph check | 15-package graph passed |
 | Locked Cargo metadata | Passed |
-| `cargo tree -p umark-render-model --locked` | Crate itself only; zero dependencies |
-| `cargo tree -p umark-ffi --locked` | Passed; document dependency visible through Markdown |
+| `cargo tree -p umark-markdown --locked` | Comrak 0.54.0 with no resolved features; no prohibited dependencies |
+| `cargo tree -p umark-ffi --locked` | Passed; Markdown/Comrak chain present without GPUI/AppKit |
 | Workspace check | Passed |
 | Rustfmt check | Passed |
 | Workspace Clippy with `-D warnings` | Passed |
-| `cargo test -p umark-render-model --locked` | 13 passed, 0 failed |
-| Workspace tests | 169 passed, 0 failed: 96 document + 17 FFI + 43 source-editor + 13 render-model |
-| `cargo doc -p umark-render-model --no-deps` with `RUSTDOCFLAGS=-D warnings` | Passed |
+| `cargo test -p umark-markdown --locked` | 36 passed, 0 failed, including dynamic 1 MiB/10 MiB cases |
+| Workspace tests | 205 passed, 0 failed: 96 document + 17 FFI + 43 source-editor + 13 render-model + 36 Markdown |
+| `cargo doc -p umark-markdown --no-deps` with `RUSTDOCFLAGS=-D warnings` | Passed |
 | FFI Spike test | Rebuilt and returned exactly `F1` |
 | `git diff --check` | Passed |
 
 ## Documentation
 
+- Markdown core contract: `docs/MARKDOWN_CORE.md`.
+- Syntax support matrix: `docs/MARKDOWN_SUPPORT.md`.
+- Markdown architecture decision:
+  `docs/adr/011-comrak-parser-and-source-mapping.md`.
+- Step 5B continuation record: `docs/STEP_5B_HANDOFF.md`.
 - Render Model contract: `docs/RENDER_MODEL.md`.
 - Render Model architecture decision:
   `docs/adr/010-render-model-boundary.md`.
@@ -273,11 +320,13 @@ Probe, platform macOS, minos 14.0.
 
 ## Remaining scope boundary
 
-Step 5A does not implement Markdown parsing, source/marker maps, heading anchor
-generation, outline, diagnostics, node reconciliation, parse scheduling,
-rendering, URL safety, image loading, styling, themes, or UI. The document and
-disk limitations recorded by Steps 4B–4D remain.
+Step 5B deliberately remains a synchronous whole-snapshot parser. It does not
+implement parse scheduling, stale-completion rejection, incremental parsing,
+cross-revision node reconciliation, rendering, URL safety, image loading,
+HTML/diagram execution, styling, themes, or UI. The document and disk
+limitations recorded by Steps 4B–4D remain.
 
-After the independent Step 5A commit, the next plan step is **Step 5B:
-Markdown Core, SourceMap, MarkerMap, and Outline**. Comrak must remain private;
-all returned results must be owned, typed, and renderer-neutral.
+After the independent Step 5B commit, the next plan step is **Step 5C:
+revision-aware Parse Service**. It must schedule only committed snapshots,
+remain executor-neutral, and reject stale or duplicate completions without
+retaining a mutable `DocumentBuffer` or a fully materialized source string.
