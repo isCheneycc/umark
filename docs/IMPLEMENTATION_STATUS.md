@@ -2,19 +2,20 @@
 
 ## Current Milestone
 
-M0 — Step 3C-2C: Evidence-backed composition termination policy
+M0 — Step 3C-2D: Candidate-window B1 acceptance
 
 ## Outcome
 
-Step 3C-2C is complete with the narrow result:
+Step 3C-2D is complete with the result:
 
-> **C2C-P1 — the evidence-backed cancellation policy and its real macOS
-> regressions passed.**
+> **B1 — under the currently locked GPUI revisions, current macOS, and the
+> Simplified Pinyin environment, low-level GPUI input, Umark-owned
+> Buffer/Selection/Undo, Composition, and the candidate-window coordinate
+> path are verified.**
 
-The broader low-level Source Editor feasibility result remains:
-
-> **B2 — public low-level input and Umark-owned Undo are feasible, but the five
-> system candidate-window positions still need user visual acceptance.**
+The user visually verified the ordinary first-line, multiline-middle,
+moved-window, resized-window, and scrolled-bottom candidate positions. The
+Step 3C-2C cancellation result remains **C2C-P1**.
 
 The default page remains a short-`String` technical Spike:
 
@@ -30,7 +31,7 @@ It does not use `gpui_component::input::Editor` or its private Buffer/Undo.
 
 ## Preserved baseline
 
-- Baseline commit: `e222ea0869f8b657bc6e0cee1c08608d8e8e2c8e`.
+- Baseline commit: `13b14f05f920bfbbcfbecd2ebb728ad8d9f06367`.
 - Workspace: existing 15 Cargo packages, unchanged.
 - Rust: 1.97.1.
 - Target: `aarch64-apple-darwin`.
@@ -124,52 +125,42 @@ macOS traces.
 
 ## Candidate-window acceptance
 
-The red marker and `bounds_for_range` share one geometry source. App-scoped
-capture cannot visually accept the system-owned candidate panel, so all five
-remain **Needs user manual verification**:
+The red marker and `bounds_for_range` share one geometry source. Because the
+candidate panel is system-owned, the Step 3C-2D result comes from direct user
+visual inspection rather than app-scoped capture:
 
-1. ordinary first line;
-2. multiline middle;
-3. after moving the window;
-4. after resizing the window; and
-5. lines 25–30 with the caret at the visible bottom after scrolling.
+| Scenario | Result |
+|---|---|
+| Ordinary first line | Passed |
+| Multiline middle | Passed |
+| After moving the window | Passed |
+| After resizing the window | Passed |
+| Lines 25–30 with the caret at the visible bottom after scrolling | Passed |
+
+This acceptance is scoped to the locked GPUI revisions, current macOS, and
+verified Simplified Pinyin environment. Any of those changing requires a new
+callback and candidate-position verification pass.
 
 ## Validation
 
 | Command | Result |
 |---|---|
-| `./scripts/check-gpui-revision.sh` | Passed; component/base pins match and only one Zed GPUI source resolves |
-| `cargo metadata --format-version 1 --locked` | Passed, exit 0 |
-| `cargo tree -i gpui` | Passed; one `gpui 0.2.2` source at Zed `e0931d5a…` |
-| `cargo check --workspace --locked` | Passed, exit 0 |
-| `cargo fmt --all --check` | Passed, exit 0 |
-| `cargo clippy --workspace --all-targets --locked -- -D warnings` | Passed, exit 0 |
 | `cargo test -p umark-source-editor --locked` | Passed: 43 passed, 0 failed |
-| `cargo test --workspace --locked` | Passed: 43 passed, 0 failed across the Workspace |
-| `cargo run -p umark-app --locked` | Built and launched the native application; the final validation process was stopped with `Ctrl-C` after launch, while real IME verification used the same built binary in isolated processes |
+| `git diff --check` | Passed |
 
-## Step 3C-2C modified files
+The full Step 3C-2C quality-gate results remain recorded in
+`docs/STEP_3C_2C_HANDOFF.md`; Step 3C-2D changes documentation only.
 
-Rust/UI:
-
-- `crates/umark-source-editor/src/low_level_input_spike/buffer.rs`
-- `crates/umark-source-editor/src/low_level_input_spike/composition.rs`
-- `crates/umark-source-editor/src/low_level_input_spike/input_handler.rs`
-- `crates/umark-source-editor/src/low_level_input_spike/mod.rs`
-- `crates/umark-ui/src/shell.rs` (test-page milestone label only)
-
-Documents/evidence:
+## Step 3C-2D modified files
 
 - `docs/MACOS_IME_CALLBACKS.md`
 - `docs/LOW_LEVEL_INPUT_SPIKE.md`
 - `docs/SOURCE_EDITOR_FEASIBILITY.md`
 - `docs/adr/004-source-editor-adapter.md`
 - `docs/IMPLEMENTATION_STATUS.md`
-- `docs/STEP_3C_2C_HANDOFF.md`
-- `docs/ime-traces/step-3c-2c/INDEX.md`
-- seven real JSON traces under `docs/ime-traces/step-3c-2c/`
+- `docs/STEP_3C_2D_HANDOFF.md`
 
-No Cargo manifest or lockfile changed.
+No Rust/UI code, Cargo manifest, lockfile, dependency pin, or trace changed.
 
 ## Known limitations
 
@@ -178,7 +169,8 @@ No Cargo manifest or lockfile changed.
   revalidation.
 - `unmark_text` remains unobserved and deliberately Ambiguous.
 - The public GPUI API cannot reset a retained native IME context.
-- Candidate-panel position still needs the five user visual checks.
+- Candidate-panel acceptance is environment-specific and must be repeated after
+  a GPUI, macOS, or supported input-method change.
 - The Proof is a short `String` with a controlled 30-line non-virtualized
   viewport; it makes no Rope, 10 MB, or formal-editor claim.
 - Grapheme-safe navigation/deletion remains deferred.
@@ -193,6 +185,6 @@ upgrade, or 10 MB benchmark was implemented.
 
 ## Stop statement
 
-Step 3C-2C is complete. No candidate-window fix, Grapheme work,
-`DocumentBuffer`, formal Source Editor, Markdown, Swift/FFI, or Quick Look step
-was started.
+Step 3C-2D is complete. No candidate-window code fix, Grapheme work,
+`DocumentBuffer`, formal Source Editor, Markdown, Swift/FFI, or Quick Look work
+was included in this step.

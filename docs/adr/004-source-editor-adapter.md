@@ -3,10 +3,11 @@
 ## Status
 
 Accepted for the M0 Step 3B feasibility decision on 2026-08-20. Reaffirmed by
-Steps 3C-1, 3C-2A, 3C-2B, and 3C-2C. The public low-level path and Umark-owned
-Undo are feasible. Step 3C-2C implements the narrow evidence-backed Escape
-cancellation policy with a **C2C-P1** result. The overall result remains B2
-only because candidate positioning still requires user visual acceptance.
+Steps 3C-1, 3C-2A, 3C-2B, 3C-2C, and 3C-2D. The public low-level path and
+Umark-owned Undo are feasible. Step 3C-2C implements the narrow
+evidence-backed Escape cancellation policy with a **C2C-P1** result. Step
+3C-2D records user visual acceptance of all five required candidate-window
+positions, so the overall result is **B1** for the locked environment.
 
 ## Context
 
@@ -90,9 +91,14 @@ editing and Undo internals.
 - Native Edit-menu Undo/Redo restored the same transaction and Selection as
   shortcuts. New ordinary input after Undo cleared Redo.
 - No accepted real trace emitted `unmark_text`.
+- The user visually verified that the system candidate panel stays anchored to
+  the shared shaped-caret marker on the ordinary first line, at a multiline
+  middle position, after moving and resizing the window, and at the visible
+  bottom around lines 25–30 after scrolling.
 
-Detailed source locations, runtime observations, and the manual matrix are in
-`docs/SOURCE_EDITOR_FEASIBILITY.md`.
+Detailed source locations and runtime observations are in
+`docs/SOURCE_EDITOR_FEASIBILITY.md`; the callback and candidate-window matrices
+are in `docs/MACOS_IME_CALLBACKS.md`.
 
 ## Decision
 
@@ -179,9 +185,10 @@ or tested input method changes.
 - The work is materially larger than wrapping gpui-component Editor, but it
   avoids a known impossible synchronization architecture.
 - The current GPUI dependency pins remain unchanged.
-- B1 is not approved. Escape restoration now passes, but ordinary, multiline,
-  move, resize, and scrolled-bottom candidate placement still needs user visual
-  acceptance.
+- The overall feasibility classification advances to B1 for the locked GPUI
+  revisions, current macOS, and verified Simplified Pinyin environment. This
+  does not change this ADR's Option B label and is not a claim that the formal
+  Source Editor, Rope, 10 MB behavior, or grapheme-safe editing is complete.
 - `Reset Scenario` cannot discard a native marked session because the locked
   public GPUI API exposes no platform input-context reset. Evidence capture
   used a fresh GPUI process after any non-terminating focus scenario.
@@ -208,11 +215,12 @@ is insufficient. No upstream code was copied or modified in Step 3B.
 
 Before any formal Source Editor implementation:
 
-1. Have the user visually accept the five candidate-panel positions listed in
-   `docs/MACOS_IME_CALLBACKS.md` by comparing the system overlay with the red
-   marker.
-2. Revalidate the Step 3C-2C callback fingerprint before changing the locked
-   GPUI revisions, macOS target behavior, or supported input-method matrix.
+1. If the locked GPUI revisions, macOS target behavior, or supported
+   input-method matrix changes, revalidate both the Step 3C-2C callback
+   fingerprint and the Step 3C-2D candidate-window positions before relying on
+   B1 or proceeding with the changed environment.
+2. Before changing the locked environment, preserve the current B1 evidence
+   as the comparison baseline rather than assuming the result carries forward.
 3. Design the future Buffer's indexed UTF-8/UTF-16/line mapping and benchmark
    it against a 10 MB fixture.
 4. Define grapheme-safe cursor/selection/delete semantics.

@@ -2,7 +2,8 @@
 
 ## Scope and status
 
-This report includes the real evidence gathered in M0 Steps 3C-2B and 3C-2C.
+This report includes the real evidence gathered in M0 Steps 3C-2B and 3C-2C
+and the Step 3C-2D user acceptance of all five candidate-window positions.
 Step 3C-2C applies the narrowly scoped cancellation rule justified by the
 3C-2B matrix and verifies it with fresh real macOS Simplified Pinyin runs. It
 describes a short-String technical Proof built on public GPUI low-level input
@@ -23,12 +24,13 @@ fixed-policy/regression traces are indexed in
 [`ime-traces/step-3c-2c/INDEX.md`](ime-traces/step-3c-2c/INDEX.md). They were
 captured on 2026-08-20 with real macOS Simplified Pinyin and user-authorized
 per-key control. Candidate overlays are system UI and are not visible in
-app-scoped captures, so their final position remains **Needs user manual
-verification**.
+app-scoped captures; on 2026-08-21 the user completed the required visual
+checks and reported all five positions as **Passed**.
 
 Step 3C-2B remains classified **E1**. Step 3C-2C is classified **C2C-P1**:
-the policy and real Escape/commit regressions passed. The architectural result
-remains **B2** only because candidate placement is not yet visually accepted.
+the policy and real Escape/commit regressions passed. With the Step 3C-2D
+candidate-position acceptance, the architectural result is **B1** for the
+locked environment.
 
 ## 1. Public low-level input path
 
@@ -267,19 +269,21 @@ Codex confirmed that the red marker:
 - appears beside line 30 at the visible bottom; and
 - is recomputed after native window zoom/resize.
 
-Those app-local observations do not validate the macOS candidate overlay.
+Those app-local observations alone do not validate the macOS candidate
+overlay. Step 3C-2D records the user's direct visual verification of the
+system-owned panel.
 
 | Candidate scenario | Current result |
 |---|---|
-| Ordinary first line | Needs user manual verification |
-| Multiline middle | Needs user manual verification |
-| After moving the window | Needs user manual verification |
-| After resizing the window | Needs user manual verification |
-| Lines 25–30 with caret at visible bottom after vertical scroll | Needs user manual verification |
+| Ordinary first line | Passed — user visual verification |
+| Multiline middle | Passed — user visual verification |
+| After moving the window | Passed — user visual verification |
+| After resizing the window | Passed — user visual verification |
+| Lines 25–30 with caret at visible bottom after vertical scroll | Passed — user visual verification |
 
-Pass only when the system candidate panel is anchored near the red dashed
-marker and follows move, resize, and scroll. An app-scoped screenshot that
-cannot see the system overlay is not a pass.
+The user confirmed that the system candidate panel is anchored near the red
+dashed marker and follows move, resize, and scroll. The result is based on
+direct visual inspection, not an app-scoped screenshot.
 
 ## 9. Automatic tests
 
@@ -296,10 +300,12 @@ presented as a universal macOS callback specification.
 Both real Escape cases restore exact owned state with zero history delta, and
 Space, Enter, candidate-number, editor-click, and control-focus regressions
 retain their observed callback semantics. `unmark_text` remains Ambiguous.
-Overall status remains:
+Overall status is now:
 
-> **B2 — input and Umark-owned Undo are feasible, but candidate-position
-> acceptance remains incomplete.**
+> **B1 — under the currently locked GPUI revisions, current macOS, and the
+> Simplified Pinyin environment, low-level GPUI input, Umark-owned
+> Buffer/Selection/Undo, Composition, and the candidate-window coordinate
+> path are verified.**
 
 ## 11. Known limitations
 
@@ -309,12 +315,14 @@ Overall status remains:
 - `unmark_text` remains unobserved.
 - Umark Reset cannot clear a retained native IME context through the locked
   public GPUI API; evidence capture used fresh processes where required.
-- Candidate positioning has not received user visual acceptance.
+- Candidate positioning must be revalidated after a GPUI revision, macOS, or
+  supported input-method change; Step 3C-2D does not generalize beyond the
+  locked environment.
 - This remains a short-`String`, non-virtualized, 30-line test painter.
 - UTF-16 mapping is not the future indexed 10 MB strategy.
 - Grapheme-safe movement/deletion remains deferred.
 - The locked `block v0.1.6` future-incompatibility warning remains recorded;
   no dependency was changed to suppress it.
 
-No formal editor, DocumentBuffer, Rope, Markdown, Grapheme implementation, or
-Swift/FFI work was added in Step 3C-2C.
+Step 3C-2D is documentation-only. No formal editor, DocumentBuffer, Rope,
+Markdown, Grapheme implementation, or Swift/FFI work was added.

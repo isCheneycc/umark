@@ -3,9 +3,10 @@
 ## Scope
 
 This report originated in M0 Step 3C-1 and now includes the Step 3C-2A
-observability work, the real Step 3C-2B evidence matrix, and the narrowly
-scoped Step 3C-2C composition-termination policy. The implementation is
-technical validation code backed by a short `String`; it is not
+observability work, the real Step 3C-2B evidence matrix, the narrowly scoped
+Step 3C-2C composition-termination policy, and the Step 3C-2D user acceptance
+of all five candidate-window positions. The implementation is technical
+validation code backed by a short `String`; it is not
 `DocumentBuffer`, a Rope, or a product Source Editor. It does not implement
 Markdown, a Rich Editor, Swift/FFI, Quick Look, grapheme-safe editing, or a
 10 MB benchmark.
@@ -208,9 +209,12 @@ origin, and vertical scroll offset rather than a hard-coded point.
 
 The callback and geometry path compile and the native application launches.
 Codex confirmed that the shared red caret marker follows the first, middle, and
-last visible line and is recomputed after native resize. Candidate-window
-accuracy cannot be asserted from an app-scoped screenshot and remains
-`Needs user manual verification`.
+last visible line and is recomputed after native resize. In Step 3C-2D, the
+user visually verified that the system candidate panel stays anchored to that
+marker in all five required scenarios: the ordinary first line, a multiline
+middle position, after moving the window, after resizing the window, and at
+the visible bottom around lines 25–30 after scrolling. Candidate positioning
+is therefore `Passed` for the locked environment.
 
 ## 8. Diagnostics and Observability
 
@@ -286,7 +290,11 @@ Simplified Pinyin service for the Step 3C-2A/2B rows. These results do
 | Focus another GPUI control | Captured; `focus_lost` only, composition remains marked |
 | Native window focus loss | Captured; no handler termination callback, composition remains marked |
 | Input-source switch | Passed as explicit raw-Pinyin commit |
-| Candidate window follows caret after move/resize | Needs user manual verification |
+| Candidate window on the ordinary first line | Passed by user visual verification |
+| Candidate window at a multiline middle position | Passed by user visual verification |
+| Candidate window after moving the window | Passed by user visual verification |
+| Candidate window after resizing the window | Passed by user visual verification |
+| Candidate window at the visible bottom around lines 25–30 after scrolling | Passed by user visual verification |
 
 The passed Undo/Redo checks establish that Button, shortcut, and Umark-owned
 Actions reach the same `SpikeBuffer` transaction history. Each transaction
@@ -297,9 +305,9 @@ Editor: its private Undo/Selection behavior remains excluded by ADR 004.
 The Step 3C-2B callback matrix was classified E1 because all requested
 termination scenarios were captured without a conflicting public Fingerprint.
 Step 3C-2C is classified **C2C-P1**: the narrow policy is implemented and its
-real Escape and explicit-commit regressions pass. The architectural result
-stays B2 only because the five system candidate-window positions still require
-user visual acceptance.
+real Escape and explicit-commit regressions pass. Step 3C-2D records the
+user's visual acceptance of all five system candidate-window positions. The
+architectural result is therefore **B1** for the locked environment.
 
 ## 11. Required Questions
 
@@ -323,7 +331,9 @@ user visual acceptance.
    empty update without an active composition is a no-op; `unmark_text` remains
    ambiguous.
 7. **Candidate positioning:** the public bounds callback accepts Umark's shaped
-   caret geometry; real placement remains manual.
+   caret geometry, and user visual verification passed for the ordinary first
+   line, multiline middle, moved window, resized window, and scrolled-bottom
+   scenarios.
 8. **Undo independence from caret:** yes in the state model and automated test.
 9. **Selection restoration:** exact before/after Selection is restored in
    automated transaction and composition tests. The real Space commit
@@ -339,14 +349,15 @@ user visual acceptance.
 
 ## 12. Decision
 
-> **B2. Input and Umark-owned Undo are feasible, but IME/caret behavior still
-> has explicit risks.**
+> **B1 — under the currently locked GPUI revisions, current macOS, and the
+> Simplified Pinyin environment, low-level GPUI input, Umark-owned
+> Buffer/Selection/Undo, Composition, and the candidate-window coordinate
+> path are verified.**
 
 The public callbacks and pure transaction model establish the required
-ownership boundary without gpui-component Editor. Escape restoration is now
-verified for insertion and Selection replacement. B1 is not selected because
-candidate-window placement after ordinary, multiline, move, resize, and scroll
-scenarios has not been visually verified.
+ownership boundary without gpui-component Editor. Escape restoration is
+verified for insertion and Selection replacement, and the five required
+candidate-window positions passed user visual verification.
 
 ## 13. Known Limitations
 
@@ -366,6 +377,9 @@ scenarios has not been visually verified.
 - The empty-marked cancellation policy is scoped to the locked GPUI revisions,
   macOS, and the verified Simplified Pinyin callback matrix. It must be
   revalidated when any part of that environment changes.
+- Candidate-window acceptance is likewise scoped to the locked GPUI revisions,
+  current macOS, and the verified Simplified Pinyin environment; it is not a
+  permanent guarantee across platform or dependency changes.
 - `Reset Scenario` clears Umark state but cannot discard a retained native IME
   context through the locked public GPUI API. Fresh application processes were
   used to isolate scenarios after a non-terminating focus transition.
@@ -385,6 +399,6 @@ scenarios has not been visually verified.
 | `cargo test --workspace --locked` | Passed: 43 passed, 0 failed; all 43 tests are in `umark-source-editor` |
 | `cargo run -p umark-app --locked` | Built and launched; final command was stopped after launch, while real IME scenarios ran against the same built binary in isolated processes |
 
-Step 3C-2C changed only the evidence-backed empty-marked cancellation policy
-and its diagnostics/tests. No Grapheme, formal editor, document-core, or Swift
-FFI work was executed.
+Step 3C-2D changes documentation only and records the user's five passed
+candidate-window checks. It does not modify the Spike or add Grapheme, formal
+editor, document-core, Rope, 10 MB, or Swift FFI work.

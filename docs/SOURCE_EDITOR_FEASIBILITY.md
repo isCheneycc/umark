@@ -40,15 +40,15 @@ candidates. Its private Undo will not be patched, wrapped, or mirrored. ADR 004
 remains Decision B.
 
 This file remains the Step 3B investigation record. The successor modular
-low-level Proof and its current manual checklist are documented in
+low-level Proof and its completed acceptance results are documented in
 `docs/LOW_LEVEL_INPUT_SPIKE.md`; that Proof is now the default application
 page.
 
-## Successor Evidence Update — Step 3C-2C
+## Successor Evidence Update — Step 3C-2D
 
-Step 3C-2C does not change the Step 3B rejection of
-`gpui_component::input::Editor` or ADR 004 Decision B. It strengthens the
-selected low-level direction:
+Steps 3C-2C and 3C-2D do not change the Step 3B rejection of
+`gpui_component::input::Editor` or ADR 004 Decision B. Together they
+strengthen the selected low-level direction:
 
 - active composition plus an empty marked replacement is now treated as
   cancellation in the locked macOS Simplified Pinyin environment, based on the
@@ -62,9 +62,13 @@ selected low-level direction:
 - `unmark_text` remains ambiguous because it was not emitted by any accepted
   trace and carries no public intent flag.
 
-The Step 3C-2C policy is classified **C2C-P1**. The overall low-level Spike
-remains **B2**, now only because the five system candidate-window positions
-still need user visual acceptance. No physical-key or timer inference is used.
+The Step 3C-2C policy is classified **C2C-P1**. In Step 3C-2D, the user
+visually verified the system candidate panel in all five required positions:
+the ordinary first line, a multiline middle position, after moving the window,
+after resizing the window, and at the visible bottom around lines 25–30 after
+scrolling. The overall low-level Spike result is therefore **B1** for the
+locked GPUI, current macOS, and Simplified Pinyin environment. No physical-key
+or timer inference is used.
 
 ## Executive Result
 
@@ -398,13 +402,16 @@ Verified:
   public trait.
 - The proof creates no second Undo history.
 
-Needs user manual verification:
+Superseded by the modular Step 3C proof:
 
-- Simplified Pinyin must exercise `replace_and_mark_text_in_range`, candidate
-  bounds, and final `replace_text_in_range` in the proof using a real active
-  input source.
+- Real Simplified Pinyin exercised `replace_and_mark_text_in_range`, candidate
+  bounds, and final `replace_text_in_range` using the active system input
+  source.
+- Step 3C-2D user visual verification passed all five candidate-window
+  positions in the multiline proof.
 
-The proof is intentionally single-line and short-string only. It does not
+The original Step 3B proof was intentionally single-line and short-string
+only. It does not
 implement keyboard movement, deletion, scrolling, wrapping, multi-line layout,
 grapheme segmentation, Rope, syntax highlighting, or Undo. Extending it to
 those features would be writing the formal Source Editor and is outside Step
@@ -464,8 +471,8 @@ implemented in this Spike.
 
 This checklist predates the modular Step 3C low-level Spike. Its Pinyin and
 composition items have since been exercised through the real callback traces
-documented in `docs/MACOS_IME_CALLBACKS.md`; use the current five-item
-candidate-window checklist there instead of treating this section as current
+documented in `docs/MACOS_IME_CALLBACKS.md`; use the completed five-item
+candidate-window results there instead of treating this section as current
 status.
 
 Run the application, keep the diagnostics visible, and use a real macOS
@@ -515,11 +522,11 @@ Resolved in this Spike:
   the same internal operation; its Selection/caret restoration is unreliable.
 - A public lower-level GPUI input path exists without a fork.
 
-Still open after Step 3C-2C:
+Still open after Step 3C-2D:
 
-- The real Pinyin callback and owned-composition path is verified; only the
-  system candidate overlay still needs visual acceptance in the five ordinary,
-  multiline, moved, resized, and scrolled-bottom scenarios.
+- The real Pinyin callback, owned-composition path, and five candidate-window
+  positions are verified for the locked environment. They must be revalidated
+  after a GPUI revision, macOS, or supported input-method change.
 - A formal Umark Source Editor must supply substantial layout/navigation/
   accessibility behavior; Decision B is an architecture direction, not a
   completed editor.
