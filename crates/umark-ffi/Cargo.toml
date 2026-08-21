@@ -9,7 +9,7 @@ umark-markdown.workspace = true
 umark-render-html.workspace = true
 
 [lib]
-crate-type = ["staticlib"]
+crate-type = ["rlib", "staticlib"]
 
 [lints]
 workspace = true

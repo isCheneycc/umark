@@ -4,10 +4,22 @@ This document is the source of truth for revisions that affect GPUI type identit
 
 ## Toolchain and Target
 
-- Rust: `1.97.1`
+- Rust: official rustup-managed `1.97.1`
 - Edition: `2024`
 - Cargo resolver: `3`
 - Target: `aarch64-apple-darwin`
+- Minimum macOS: `14.0`
+
+`rust-toolchain.toml` pins the release, components, profile, and target. Put
+`$HOME/.cargo/bin` before Homebrew on `PATH`, and run release-sensitive builds
+through the official rustup toolchain. Homebrew Rust may remain installed but
+must not build the Rust/Swift static library, Quick Look extension, `.app`,
+DMG, or release CI artifacts.
+
+Those builds explicitly set `MACOSX_DEPLOYMENT_TARGET=14.0`, use a real macOS
+`SDKROOT`, and use a clean toolchain-specific Cargo target directory. See
+[`TOOLCHAIN.md`](TOOLCHAIN.md) for setup, path verification, deployment audits,
+and revalidation triggers.
 
 ## Locked GPUI Revisions
 

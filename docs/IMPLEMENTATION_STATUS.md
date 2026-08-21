@@ -1,190 +1,143 @@
 # Umark Implementation Status
 
-## Current Milestone
+## Current milestone
 
-M0 — Step 3C-2D: Candidate-window B1 acceptance
+M0 — Step 3D: Rust staticlib ↔ Swift FFI Probe — **F1 accepted**
 
 ## Outcome
 
-Step 3C-2D is complete with the result:
+> **F1 — official rustup Rust 1.97.1 produced an arm64 static library that
+> links into Swift with a strict macOS 14 target and passes the complete ABI
+> Probe.**
 
-> **B1 — under the currently locked GPUI revisions, current macOS, and the
-> Simplified Pinyin environment, low-level GPUI input, Umark-owned
-> Buffer/Selection/Undo, Composition, and the candidate-window coordinate
-> path are verified.**
+The original Homebrew-toolchain blocker is resolved without uninstalling
+Homebrew Rust, changing Rust versions, moving the locked GPUI revisions,
+raising the deployment target, using nightly/build-std, weakening the strict
+link, or suppressing symbol-inspection failures.
 
-The user visually verified the ordinary first-line, multiline-middle,
-moved-window, resized-window, and scrolled-bottom candidate positions. The
-Step 3C-2C cancellation result remains **C2C-P1**.
+The completed Step 3C-2D result remains:
 
-The default page remains a short-`String` technical Spike:
+> **B1 — under the locked GPUI revisions, macOS 26.6.2, and the verified
+> Simplified Pinyin environment, the low-level input foundation passed.**
 
-```text
-GPUI EntityInputHandler / ElementInputHandler
-  -> Umark-owned SpikeBuffer and Selection
-  -> Umark-owned composition snapshot
-  -> Umark-owned fragment transaction Undo/Redo
-  -> GPUI shaped text, controlled scroll, and caret bounds
-```
+Step 4A is the next plan step after the Step 3D commit. It was not part of the
+FFI acceptance documented here.
 
-It does not use `gpui_component::input::Editor` or its private Buffer/Undo.
+## Baseline and locked environment
 
-## Preserved baseline
-
-- Baseline commit: `13b14f05f920bfbbcfbecd2ebb728ad8d9f06367`.
-- Workspace: existing 15 Cargo packages, unchanged.
-- Rust: 1.97.1.
-- Target: `aarch64-apple-darwin`.
+- Step 3D baseline: `7026e64cf5ac052e0b4097c0f54161e2f23a18b5`.
+- Workspace: 15 Cargo packages.
+- Rust: official rustup 1.97.1.
+- Rust commit:
+  `8bab26f4f68e0e26f0bb7960be334d5b520ea452`.
+- Rust host / target: `aarch64-apple-darwin`.
+- Rust default deployment target: 11.0.
+- Umark build deployment target: 14.0.
+- Host: macOS 26.6.2 (build 25G83), arm64.
+- Xcode: 26.6 (build 17F113).
+- Swift: 6.3.3, driver 1.148.6.
 - `gpui-component` / `gpui-base`:
   `5e5a1a304b2a5a3d725c03b8759e9ba2b4ad58b3`.
 - Zed GPUI: `e0931d5a9dbf4f781b336fdf448739e74a2ac0b5`.
-- Cargo manifests, `Cargo.lock`, dependency revisions, and upstream sources:
-  unchanged.
 - The known transitive `block v0.1.6` future-incompatibility notice remains;
   no dependency was moved to suppress it.
 
-## Step 3C-1 user verification retained
+Homebrew Rust remains installed at `/opt/homebrew/bin/rustc`, with its old
+sysroot at `/opt/homebrew/Cellar/rust/1.97.1`. Release-sensitive Umark builds
+resolve instead through `/Users/cheney/.cargo/bin/rustc` to:
 
-These passed results apply only to Umark's low-level Proof:
+```text
+/Users/cheney/.rustup/toolchains/1.97.1-aarch64-apple-darwin/bin/rustc
+```
+
+## Implemented Step 3D boundary
+
+The accepted implementation provides:
+
+- `rlib` plus `staticlib` output;
+- ABI version 1;
+- `#[repr(C)] UmarkBuffer` pointer/length layout;
+- exact `umark_ffi_version`, `umark_ffi_probe_roundtrip`, and
+  `umark_buffer_free` exports;
+- UTF-8 validation and byte-exact ASCII/Chinese/Emoji/NUL roundtrip;
+- stable null, length, UTF-8, output, alias, and panic statuses;
+- Rust allocation and Rust free, including clear-on-free and repeat-free;
+- explicit input/output non-overlap and empty-output initialization contracts;
+- fail-fast abort for dirty output slots, shape-invalid free buffers, or an
+  internal free-path unwind;
+- a `catch_unwind` boundary for the status-returning Probe;
+- success-with-empty-error and failure-with-empty-payload invariants;
+- C header, Clang module map, Swift 6 wrapper, and build/test scripts; and
+- 17 Rust ABI tests plus eight Swift runtime cases.
+
+`umark-ffi` adds no external crate and has no dependency on GPUI,
+gpui-component, gpui-base, umark-ui, umark-source-editor, or AppKit.
+
+## Toolchain and artifact evidence
 
 | Check | Result |
 |---|---|
-| Undo | Passed |
-| Redo | Passed |
-| Clear | Passed |
-| `cmd-z` | Passed |
-| `cmd-shift-z` | Passed |
+| Homebrew staticlib before | Failed strict macOS 14 link; 390 sysroot objects were minos 26.0 |
+| rustup staticlib after | Passed; 390 sysroot objects minos 11.0 and 42 Umark objects minos 14.0 |
+| Isolated target | `target/ffi-rustup-1.97.1` |
+| Static library | arm64; 433 archive entries / 432 Mach-O objects |
+| Homebrew path contamination | None found in the accepted archive |
+| Apple `xcrun nm -gU` diagnostic | Exit 1: LLVM 21 reader cannot decode LLVM 22 attribute 105 |
+| Native archive export audit | `xcrun nm --no-llvm-bc -gU`: exit 0, empty stderr, 3,299 output lines |
+| Exact archive symbols | All three `_umark_*` exports present exactly once |
+| Strict Swift link | Passed with `-target arm64-apple-macosx14.0` and deployment mismatches as errors |
+| Final Probe | `/tmp/umark-ffi-spike`: arm64, platform macOS, minos 14.0 |
+| Final binary symbol audit | `xcrun nm -gU`: exit 0, empty stderr; all three exports present |
+| Swift runtime | Eight cases passed; output exactly `F1` |
+| Rust ABI suite | 17 passed, 0 failed |
 
-Umark Undo uses saved transaction ranges and Selection, so it does not depend
-on the caret at execution time. This does not rehabilitate the excluded
-`gpui_component::input::Editor`.
+The build saves and classifies the raw Apple `nm` status and complete stderr;
+it is not hidden with `|| true` or a downstream `grep`. The accepted native
+command disables only the incompatible embedded-bitcode reader, requires
+status 0 and empty stderr while enumerating native globally-defined symbols
+across the archive, and does not claim to validate embedded bitcode. The linked
+executable is checked independently.
 
-## Step 3C-2C policy
+## Final quality gate
 
-```text
-active composition + empty replace_and_mark_text
--> validate the current temporary fragment
--> reuse cancel_composition()
--> restore original text and exact selection_before
--> clear marked/composition state
--> Cancelled, with no transaction or history mutation
+Every final command below ran through the official rustup toolchain where
+applicable and returned exit code 0. No result is inferred from the earlier
+Homebrew run.
 
-no active composition + empty replace_and_mark_text
--> explicit no-op
-
-active composition + replace_text
--> explicit CompositionCommit, one transaction
-
-active composition + unmark_text
--> AmbiguousTermination
-```
-
-The rule uses no physical-key name, timer, replacement-content, input-source,
-focus-loss, or candidate-visibility inference. A consistency mismatch returns
-an error before mutation rather than partially restoring state.
-
-## Real macOS verification
-
-Simplified Pinyin was entered one physical key at a time with the
-user-authorized OpenAI bundled Computer Use integration; kimi-cu was not used.
-For Space commit, the Pinyin keys were entered first and Space was then pressed
-to commit the Chinese candidate.
-
-| Scenario | Result |
+| Command | Final result |
 |---|---|
-| Escape over selected `English` | Passed: original text and Selection `12..19` UTF-8 / `10..17` UTF-16 restored; history stayed 0/0 |
-| Escape at insertion caret | Passed: temporary text removed, caret restored to `0..0`, history stayed 0/0 |
-| Space commit after per-key `zhongwen` | Passed: explicit `replace_text("中文")`, one transaction, keyboard Undo/Redo restored `0..0 <-> 6..6` UTF-8 |
-| Enter commit after per-key `zhongwen` | Passed: explicit raw-Pinyin `replace_text`, no newline, one transaction |
-| Candidate number 2 after per-key `shi` | Passed: explicit `replace_text("时")`, one transaction |
-| Click another editor point | Passed: explicit commit occurred before the independent Selection move |
-| Focus another GPUI control | Passed as an observation: `focus_lost` only; mark stayed active and history did not change |
+| `rustup run 1.97.1 rustc --version --verbose` | Passed, exit 0; pinned release/commit/host confirmed |
+| `rustup run 1.97.1 cargo --version` | Passed, exit 0; Cargo 1.97.1 |
+| `./scripts/check-gpui-revision.sh` | Passed, exit 0; locked revisions unchanged |
+| `rustup run 1.97.1 cargo metadata --format-version 1 --locked` | Passed, exit 0 |
+| `rustup run 1.97.1 cargo tree -p umark-ffi --locked` | Passed, exit 0; renderer-neutral graph |
+| FFI forbidden-dependency assertion | Passed, exit 0; no GPUI/UI/source-editor/AppKit boundary violation |
+| `rustup run 1.97.1 cargo check --workspace --locked` | Passed, exit 0 |
+| `rustup run 1.97.1 cargo fmt --all --check` | Passed, exit 0 |
+| `rustup run 1.97.1 cargo clippy --workspace --all-targets --locked -- -D warnings` | Passed, exit 0 |
+| `rustup run 1.97.1 cargo test -p umark-ffi --locked` | Passed, exit 0: 17 passed, 0 failed |
+| `rustup run 1.97.1 cargo test --workspace --locked` | Passed, exit 0: 60 unit tests passed, 0 failed; doc tests passed with 0 tests |
+| `./scripts/build-ffi-spike.sh` | Passed, exit 0; isolated archive and strict Swift link verified |
+| `./scripts/test-ffi-spike.sh` | Passed, exit 0; output exactly `F1` |
+| `xcodebuild` | Not applicable; Step 3D contains no Xcode project or scheme |
 
-Fresh application processes isolated critical scenarios because the locked
-public GPUI API cannot discard a retained native `NSTextInputContext` session.
+The 60 workspace unit tests are 17 `umark-ffi` tests plus 43
+`umark-source-editor` tests; the remaining crates and doc-test targets report
+zero tests. Cargo check, Clippy, and test still report the known locked
+`block v0.1.6` future-incompatibility notice. The dependency was not moved to
+hide that warning.
 
-Real trace index:
-[`docs/ime-traces/step-3c-2c/INDEX.md`](ime-traces/step-3c-2c/INDEX.md).
+## Documentation
 
-## Automatic-test coverage
+- Toolchain source of truth: `docs/TOOLCHAIN.md`.
+- ABI contract and Probe: `docs/FFI_SPIKE.md`.
+- Accepted decision: `docs/adr/005-rust-swift-ffi-boundary.md`.
+- Resolved failure history: `docs/BLOCKED_3D.md`.
+- Compact continuation record: `docs/STEP_3D_HANDOFF.md`.
 
-`umark-source-editor` has 43 tests. Step 3C-2C adds focused coverage for:
+## Remaining scope boundary
 
-- selected-text and insertion-point Escape cancellation;
-- incremental marked updates and reversed Selection restoration;
-- pre-existing Undo/Redo/last-transaction preservation;
-- ordinary input and Undo/Redo after cancellation;
-- no-active empty-update no-op and atomic mismatch failure;
-- explicit Chinese, raw-Pinyin, and Selection-replacement commit regressions;
-  and
-- Trace order, zero history delta, bounded privacy, and unchanged
-  `umark-ime-trace-v1` schema.
-
-All 43 tests pass. Evidence-derived replay tests are not mislabeled as real
-macOS traces.
-
-## Candidate-window acceptance
-
-The red marker and `bounds_for_range` share one geometry source. Because the
-candidate panel is system-owned, the Step 3C-2D result comes from direct user
-visual inspection rather than app-scoped capture:
-
-| Scenario | Result |
-|---|---|
-| Ordinary first line | Passed |
-| Multiline middle | Passed |
-| After moving the window | Passed |
-| After resizing the window | Passed |
-| Lines 25–30 with the caret at the visible bottom after scrolling | Passed |
-
-This acceptance is scoped to the locked GPUI revisions, current macOS, and
-verified Simplified Pinyin environment. Any of those changing requires a new
-callback and candidate-position verification pass.
-
-## Validation
-
-| Command | Result |
-|---|---|
-| `cargo test -p umark-source-editor --locked` | Passed: 43 passed, 0 failed |
-| `git diff --check` | Passed |
-
-The full Step 3C-2C quality-gate results remain recorded in
-`docs/STEP_3C_2C_HANDOFF.md`; Step 3C-2D changes documentation only.
-
-## Step 3C-2D modified files
-
-- `docs/MACOS_IME_CALLBACKS.md`
-- `docs/LOW_LEVEL_INPUT_SPIKE.md`
-- `docs/SOURCE_EDITOR_FEASIBILITY.md`
-- `docs/adr/004-source-editor-adapter.md`
-- `docs/IMPLEMENTATION_STATUS.md`
-- `docs/STEP_3C_2D_HANDOFF.md`
-
-No Rust/UI code, Cargo manifest, lockfile, dependency pin, or trace changed.
-
-## Known limitations
-
-- The cancellation rule is evidence-backed only for the locked GPUI revisions,
-  current macOS behavior, and tested Simplified Pinyin path; changes require
-  revalidation.
-- `unmark_text` remains unobserved and deliberately Ambiguous.
-- The public GPUI API cannot reset a retained native IME context.
-- Candidate-panel acceptance is environment-specific and must be repeated after
-  a GPUI, macOS, or supported input-method change.
-- The Proof is a short `String` with a controlled 30-line non-virtualized
-  viewport; it makes no Rope, 10 MB, or formal-editor claim.
-- Grapheme-safe navigation/deletion remains deferred.
-- The app remains a Cargo binary rather than a packaged product application.
-
-## Explicitly not implemented
-
-No formal `DocumentBuffer`, Rope, formal Source Editor API, grapheme editor,
-Markdown, syntax highlighting, Rich Editor, Preview, file/workspace UI, Swift,
-Rust FFI, Quick Look, AppKit `NSTextView`, WebView, upstream fork, dependency
-upgrade, or 10 MB benchmark was implemented.
-
-## Stop statement
-
-Step 3C-2D is complete. No candidate-window code fix, Grapheme work,
-`DocumentBuffer`, formal Source Editor, Markdown, Swift/FFI, or Quick Look work
-was included in this step.
+F1 validates ABI mechanics and macOS 14 link compatibility. It does not yet
+implement Quick Look HTML rendering, extension lifecycle, sandbox attachment
+mapping, signing, app packaging, DMG creation, or a macOS 14 runtime device
+matrix. Those remain in later plan steps.

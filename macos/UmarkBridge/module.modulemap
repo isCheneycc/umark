@@ -1,0 +1,4 @@
+module UmarkBridge {
+  header "../../crates/umark-ffi/include/umark_ffi.h"
+  export *
+}
