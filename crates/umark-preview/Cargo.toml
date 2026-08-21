@@ -7,7 +7,6 @@ rust-version.workspace = true
 [dependencies]
 umark-render-model.workspace = true
 umark-theme.workspace = true
-umark-workspace.workspace = true
 
 [lints]
 workspace = true

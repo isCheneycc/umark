@@ -2,30 +2,32 @@
 
 ## Current milestone
 
-M0 — Step 3D: Rust staticlib ↔ Swift FFI Probe — **F1 accepted**
+M0 — Step 4A: formal crate dependency graph normalization — **accepted**
 
 ## Outcome
+
+> **Step 4A passed: all 15 Workspace packages match the accepted direct
+> internal dependency graph, and the graph is acyclic.**
+
+The two Editor crates no longer depend on `umark-workspace`. Preview also no
+longer carries its obsolete Workspace edge. The change is limited to three
+manifests, their local dependency arrays in `Cargo.lock`, an executable graph
+check, and documentation. No Rust source or third-party dependency changed.
+
+The prior milestone results remain accepted:
+
+> **B1 — under the locked GPUI revisions, macOS 26.6.2, and the verified
+> Simplified Pinyin environment, the low-level input foundation passed.**
 
 > **F1 — official rustup Rust 1.97.1 produced an arm64 static library that
 > links into Swift with a strict macOS 14 target and passes the complete ABI
 > Probe.**
 
-The original Homebrew-toolchain blocker is resolved without uninstalling
-Homebrew Rust, changing Rust versions, moving the locked GPUI revisions,
-raising the deployment target, using nightly/build-std, weakening the strict
-link, or suppressing symbol-inspection failures.
-
-The completed Step 3C-2D result remains:
-
-> **B1 — under the locked GPUI revisions, macOS 26.6.2, and the verified
-> Simplified Pinyin environment, the low-level input foundation passed.**
-
-Step 4A is the next plan step after the Step 3D commit. It was not part of the
-FFI acceptance documented here.
-
 ## Baseline and locked environment
 
-- Step 3D baseline: `7026e64cf5ac052e0b4097c0f54161e2f23a18b5`.
+- Step 4A baseline: `a11b42ac164764da4fadabc06e6c5430f6057838`.
+- Step 3D completion / Step 4A baseline commit subject:
+  `feat(ffi): add Rust Swift staticlib probe`.
 - Workspace: 15 Cargo packages.
 - Rust: official rustup 1.97.1.
 - Rust commit:
@@ -50,7 +52,57 @@ resolve instead through `/Users/cheney/.cargo/bin/rustc` to:
 /Users/cheney/.rustup/toolchains/1.97.1-aarch64-apple-darwin/bin/rustc
 ```
 
-## Implemented Step 3D boundary
+## Normalized Step 4A internal graph
+
+| Package | Direct Umark dependencies |
+|---|---|
+| `umark-document` | None |
+| `umark-render-model` | None |
+| `umark-theme` | None |
+| `umark-assets` | None |
+| `umark-macos` | None |
+| `umark-test-support` | None |
+| `umark-markdown` | `umark-document`, `umark-render-model` |
+| `umark-source-editor` | `umark-document`, `umark-theme` |
+| `umark-preview` | `umark-render-model`, `umark-theme` |
+| `umark-render-html` | `umark-render-model`, `umark-theme` |
+| `umark-rich-editor` | `umark-document`, `umark-markdown`, `umark-render-model`, `umark-theme` |
+| `umark-workspace` | `umark-assets`, `umark-document`, `umark-markdown` |
+| `umark-ffi` | `umark-markdown`, `umark-render-html` |
+| `umark-ui` | `umark-macos`, `umark-preview`, `umark-rich-editor`, `umark-source-editor`, `umark-theme`, `umark-workspace` |
+| `umark-app` | `umark-macos`, `umark-ui` |
+
+External GPUI infrastructure is intentionally outside this internal business
+graph. `umark-source-editor` still depends on `gpui` and `gpui-component`; the
+locked revisions did not move.
+
+Step 4A made these manifest-only changes:
+
+- `umark-source-editor` replaced `umark-workspace` with `umark-document` and
+  `umark-theme`;
+- `umark-rich-editor` replaced `umark-workspace` with `umark-document`,
+  `umark-markdown`, `umark-render-model`, and `umark-theme`; and
+- `umark-preview` removed `umark-workspace`, retaining `umark-render-model` and
+  `umark-theme`.
+
+The other 12 package manifests already matched the final graph.
+`umark-test-support` remains independent with no internal dependency. All
+repository `.rs` files already contained no `umark_workspace` reference, so
+this step required no Rust source edit. `Cargo.lock` changed only the three
+affected packages' local dependency arrays.
+
+Future Editors will receive document capability through a constructor, narrow
+trait, or `Entity<DocumentBuffer>` rather than reading Workspace global state.
+This is an architectural constraint, not a claim that `DocumentBuffer`, Rope
+storage, or the formal Editors have been implemented.
+
+ADR 006 records the complete graph, topological layers, and ownership
+invariants. `scripts/check-crate-dependency-graph.sh` first resolves locked
+metadata and then enforces the exact Workspace member set and exact direct
+internal dependency set across all features and targets using the pinned
+rustup/Cargo toolchain and AWK.
+
+## Accepted prior Step 3D boundary
 
 The accepted implementation provides:
 
@@ -73,7 +125,7 @@ The accepted implementation provides:
 `umark-ffi` adds no external crate and has no dependency on GPUI,
 gpui-component, gpui-base, umark-ui, umark-source-editor, or AppKit.
 
-## Toolchain and artifact evidence
+## Step 3D toolchain and artifact evidence
 
 | Check | Result |
 |---|---|
@@ -100,26 +152,21 @@ executable is checked independently.
 
 ## Final quality gate
 
-Every final command below ran through the official rustup toolchain where
-applicable and returned exit code 0. No result is inferred from the earlier
-Homebrew run.
+Every Step 4A validation below ran through the official rustup toolchain where
+applicable and returned exit code 0.
 
 | Command | Final result |
 |---|---|
-| `rustup run 1.97.1 rustc --version --verbose` | Passed, exit 0; pinned release/commit/host confirmed |
-| `rustup run 1.97.1 cargo --version` | Passed, exit 0; Cargo 1.97.1 |
+| `bash -n scripts/check-crate-dependency-graph.sh` | Passed, exit 0 |
 | `./scripts/check-gpui-revision.sh` | Passed, exit 0; locked revisions unchanged |
 | `rustup run 1.97.1 cargo metadata --format-version 1 --locked` | Passed, exit 0 |
-| `rustup run 1.97.1 cargo tree -p umark-ffi --locked` | Passed, exit 0; renderer-neutral graph |
-| FFI forbidden-dependency assertion | Passed, exit 0; no GPUI/UI/source-editor/AppKit boundary violation |
+| Exact 15-package metadata/JQ direct-internal-graph assertion | Passed, exit 0 |
+| `./scripts/check-crate-dependency-graph.sh` | Passed, exit 0; `Umark internal dependency graph: passed` |
+| `rustup run 1.97.1 cargo tree --workspace` | Passed, exit 0; no cycle |
 | `rustup run 1.97.1 cargo check --workspace --locked` | Passed, exit 0 |
 | `rustup run 1.97.1 cargo fmt --all --check` | Passed, exit 0 |
 | `rustup run 1.97.1 cargo clippy --workspace --all-targets --locked -- -D warnings` | Passed, exit 0 |
-| `rustup run 1.97.1 cargo test -p umark-ffi --locked` | Passed, exit 0: 17 passed, 0 failed |
 | `rustup run 1.97.1 cargo test --workspace --locked` | Passed, exit 0: 60 unit tests passed, 0 failed; doc tests passed with 0 tests |
-| `./scripts/build-ffi-spike.sh` | Passed, exit 0; isolated archive and strict Swift link verified |
-| `./scripts/test-ffi-spike.sh` | Passed, exit 0; output exactly `F1` |
-| `xcodebuild` | Not applicable; Step 3D contains no Xcode project or scheme |
 
 The 60 workspace unit tests are 17 `umark-ffi` tests plus 43
 `umark-source-editor` tests; the remaining crates and doc-test targets report
@@ -129,15 +176,18 @@ hide that warning.
 
 ## Documentation
 
+- Dependency-graph decision: `docs/adr/006-crate-dependency-graph.md`.
+- Step 4A continuation record: `docs/STEP_4A_HANDOFF.md`.
 - Toolchain source of truth: `docs/TOOLCHAIN.md`.
-- ABI contract and Probe: `docs/FFI_SPIKE.md`.
-- Accepted decision: `docs/adr/005-rust-swift-ffi-boundary.md`.
-- Resolved failure history: `docs/BLOCKED_3D.md`.
-- Compact continuation record: `docs/STEP_3D_HANDOFF.md`.
+- FFI contract and accepted Probe: `docs/FFI_SPIKE.md`,
+  `docs/adr/005-rust-swift-ffi-boundary.md`, and
+  `docs/STEP_3D_HANDOFF.md`.
 
 ## Remaining scope boundary
 
-F1 validates ABI mechanics and macOS 14 link compatibility. It does not yet
-implement Quick Look HTML rendering, extension lifecycle, sandbox attachment
-mapping, signing, app packaging, DMG creation, or a macOS 14 runtime device
-matrix. Those remain in later plan steps.
+Step 4A normalizes manifests only. It does not implement `DocumentBuffer`, a
+Rope, indexed offsets, the formal Source/Rich Editors, Markdown rendering,
+Quick Look, packaging, or release validation.
+
+The next plan step is **Step 4B: Rope-backed `DocumentBuffer`** in
+`umark-document`.

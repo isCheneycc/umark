@@ -7084,7 +7084,6 @@ version = "0.1.0"
 dependencies = [
  "umark-render-model",
  "umark-theme",
- "umark-workspace",
 ]
 
 [[package]]
@@ -7103,8 +7102,10 @@ version = "0.1.0"
 name = "umark-rich-editor"
 version = "0.1.0"
 dependencies = [
+ "umark-document",
+ "umark-markdown",
+ "umark-render-model",
  "umark-theme",
- "umark-workspace",
 ]
 
 [[package]]
@@ -7113,7 +7114,8 @@ version = "0.1.0"
 dependencies = [
  "gpui",
  "gpui-component",
- "umark-workspace",
+ "umark-document",
+ "umark-theme",
 ]
 
 [[package]]

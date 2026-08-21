@@ -5,8 +5,10 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+umark-document.workspace = true
+umark-markdown.workspace = true
+umark-render-model.workspace = true
 umark-theme.workspace = true
-umark-workspace.workspace = true
 
 [lints]
 workspace = true
