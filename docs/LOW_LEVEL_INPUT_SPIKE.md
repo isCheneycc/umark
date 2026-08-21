@@ -3,12 +3,12 @@
 ## Scope
 
 This report originated in M0 Step 3C-1 and now includes the Step 3C-2A
-observability work plus the real Step 3C-2B evidence matrix. The implementation is technical validation code backed
-by a short `String`; it is not `DocumentBuffer`, a Rope, or a product Source
-Editor. It does not implement Markdown, a Rich Editor, Swift/FFI, Quick Look,
-grapheme-safe editing, or a 10 MB benchmark. Step 3C-2B changes only test
-observability: history actions are now represented in the bounded Trace. It
-does not change composition termination behavior.
+observability work, the real Step 3C-2B evidence matrix, and the narrowly
+scoped Step 3C-2C composition-termination policy. The implementation is
+technical validation code backed by a short `String`; it is not
+`DocumentBuffer`, a Rope, or a product Source Editor. It does not implement
+Markdown, a Rich Editor, Swift/FFI, Quick Look, grapheme-safe editing, or a
+10 MB benchmark.
 
 The dependency revisions remain unchanged:
 
@@ -170,22 +170,27 @@ Termination behavior:
 | Callback shape | Proof behavior | Certainty |
 |---|---|---|
 | `replace_text_in_range` while marked state is active | Replace current mark with final text and create one `CompositionCommit` transaction | Explicit committed-input callback |
-| empty `replace_and_mark_text_in_range` while active | Clear the temporary mark, retain the original composition snapshot, and add no history | Ambiguous until a real callback sequence proves cancel or commit |
+| empty `replace_and_mark_text_in_range` while active | Validate the live marked fragment, restore the composition snapshot and exact pre-composition Selection, clear marked/composition state, and add no history | Evidence-backed Escape cancellation for the locked macOS Simplified Pinyin environment |
+| empty `replace_and_mark_text_in_range` while no composition is active | Ignore as a no-op; preserve text, Selection, history, revision, and the last meaningful phase | No active composition exists to cancel |
 | `unmark_text` while active | Preserve temporary text, retain the original composition snapshot, and add no history | Ambiguous; the callback has no public intent flag |
 
-For both ambiguous cases the diagnostics display:
+Only the `unmark_text` case remains deliberately ambiguous, and diagnostics
+display:
 
 ```text
 Ambiguous composition termination
 ```
 
-No timer and no Escape/Space/Enter key guess is used.
+No timer, physical-key inference, replacement-content inference, input-source
+inference, or focus-loss inference is used.
 
 Automated modeled-sequence tests prove multiple marked updates create no
 intermediate history, one explicit commit creates one transaction, one Undo
 restores the pre-composition text and Selection, and a modeled explicit cancel
-creates no history. Empty marked updates and `unmark_text` are deliberately not
-classified as a real cancel or commit until user traces supply evidence.
+creates no history. Step 3C-2C applies that existing cancellation primitive to
+the real empty-marked Escape fingerprint. It reuses the original composition
+snapshot rather than reconstructing text from the current caret. A live-fragment
+mismatch is an explicit error and leaves all state unchanged.
 
 ## 7. Drawing and Candidate Bounds
 
@@ -240,8 +245,10 @@ Step 3C-1 adds 18 focused tests:
 
 Together with the 2 retained Step 3B proof tests and the Step 3C-2A trace,
 modeled-sequence, ambiguity, scroll, resize, Chinese/Emoji, and caret tests,
-`umark-source-editor` currently runs 34 tests. The Step 3C-2B addition verifies
-that resolved keyboard-source metadata is updated without reordering events.
+`umark-source-editor` currently runs 43 tests. Step 3C-2C adds focused coverage
+for exact Selection cancellation, insertion cancellation, incremental marked
+updates, reversed Selection, history preservation, cancellation atomicity,
+post-cancel Undo/Redo, explicit commit regressions, and Trace ordering/privacy.
 
 The tests establish pure state-machine behavior. They do not substitute for
 real macOS keyboard, input-source, native-menu, or candidate-window tests.
@@ -269,7 +276,8 @@ Simplified Pinyin service for the Step 3C-2A/2B rows. These results do
 | Simplified Pinyin marked updates | Passed for per-key `zhongwen` and `xianzai`; marked updates did not grow Undo |
 | Space Chinese commit creates one Undo transaction | Passed; final callback was `replace_text`, Undo `0 → 1` |
 | Chinese Undo/Redo restores Selection | Passed for Space commit: `0..0 ↔ 6..6` UTF-8 |
-| Escape cancel callback sequence | Captured, but Failed — empty marked update entered ambiguity and did not restore selected `English` or Selection |
+| Escape cancel over selected `English` | Passed in Step 3C-2C: empty marked update restored the exact original fragment and `12..19` UTF-8 / `10..17` UTF-16 Selection; history stayed `0/0` |
+| Escape cancel at insertion caret | Passed in Step 3C-2C: temporary marked text was removed, caret returned to `0..0`, and history stayed `0/0` |
 | Undo, new input, Redo disabled | Passed with U.S. input `A -> Undo -> B -> Redo`; text remained `B`, Redo 0 |
 | Chinese replacement of selected `English` | Passed; `English` / `12..19` and `现在` / `18..18` round-trip |
 | Enter commit | Passed; explicit `replace_text`, raw `zhongwen`, no newline |
@@ -286,10 +294,12 @@ stores its affected range and Selection before/after, so Undo does not consult
 the caret position at execution time. This does not rehabilitate the component
 Editor: its private Undo/Selection behavior remains excluded by ADR 004.
 
-The Step 3C-2B callback matrix is classified E1 because all requested
-termination scenarios are captured without a conflicting public Fingerprint.
-The architectural result stays B2: Escape restoration remains deliberately
-unfixed and the system candidate overlay still requires user visual acceptance.
+The Step 3C-2B callback matrix was classified E1 because all requested
+termination scenarios were captured without a conflicting public Fingerprint.
+Step 3C-2C is classified **C2C-P1**: the narrow policy is implemented and its
+real Escape and explicit-commit regressions pass. The architectural result
+stays B2 only because the five system candidate-window positions still require
+user visual acceptance.
 
 ## 11. Required Questions
 
@@ -308,16 +318,18 @@ unfixed and the system candidate overlay still requires user visual acceptance.
 6. **Cancel identification:** the complete Step 3C-2B matrix found the empty
    marked update only in the tested Escape path. Editor click and input-source
    switch used explicit `replace_text`; control focus and native window focus
-   loss retained marked composition. This is sufficient evidence to scope a
-   separate 3C-2C rule, but the current runtime still enters
-   `AmbiguousTermination` and fails restoration.
+   loss retained marked composition. Step 3C-2C therefore classifies an empty
+   marked update while active as cancellation in this locked environment. An
+   empty update without an active composition is a no-op; `unmark_text` remains
+   ambiguous.
 7. **Candidate positioning:** the public bounds callback accepts Umark's shaped
    caret geometry; real placement remains manual.
 8. **Undo independence from caret:** yes in the state model and automated test.
 9. **Selection restoration:** exact before/after Selection is restored in
    automated transaction and composition tests. The real Space commit
-   Undo/Redo round trip restored `0..0 ↔ 6..6` UTF-8, while the real Escape
-   path failed to restore the original `12..19` Selection.
+   Undo/Redo round trip restored `0..0 ↔ 6..6` UTF-8. The real Escape
+   selection-cancel path restored `12..19` UTF-8 / `10..17` UTF-16 exactly,
+   and insertion cancel restored `0..0`.
 10. **No full-text read/diff:** input application uses callback range/text and
     affected fragments only. Rendering and short-string offset conversion may
     inspect the owned Proof text, but no post-change whole-value diff exists.
@@ -331,9 +343,10 @@ unfixed and the system candidate overlay still requires user visual acceptance.
 > has explicit risks.**
 
 The public callbacks and pure transaction model establish the required
-ownership boundary without gpui-component Editor. B1 is not selected because
-Escape restoration is intentionally still unfixed and candidate-window
-placement after move, resize, and scroll has not been visually verified.
+ownership boundary without gpui-component Editor. Escape restoration is now
+verified for insertion and Selection replacement. B1 is not selected because
+candidate-window placement after ordinary, multiline, move, resize, and scroll
+scenarios has not been visually verified.
 
 ## 13. Known Limitations
 
@@ -347,9 +360,12 @@ placement after move, resize, and scroll has not been visually verified.
 - No full mouse selection, drag selection, word selection, clipboard command
   suite, syntax highlighting, line numbers, accessibility completion, or
   virtualized layout.
-- `unmark_text` was not emitted in any accepted real trace. The empty marked
-  update appeared only in the tested Escape path, but Step 3C-2B intentionally
-  does not promote it to Cancel. No transaction is silently created.
+- `unmark_text` was not emitted in any accepted real trace and remains
+  `AmbiguousTermination`; Step 3C-2C does not silently treat it as cancel or
+  commit.
+- The empty-marked cancellation policy is scoped to the locked GPUI revisions,
+  macOS, and the verified Simplified Pinyin callback matrix. It must be
+  revalidated when any part of that environment changes.
 - `Reset Scenario` clears Umark state but cannot discard a retained native IME
   context through the locked public GPUI API. Fresh application processes were
   used to isolate scenarios after a non-terminating focus transition.
@@ -366,9 +382,9 @@ placement after move, resize, and scroll has not been visually verified.
 | `cargo check --workspace --locked` | Passed |
 | `cargo fmt --all --check` | Passed |
 | `cargo clippy --workspace --all-targets --locked -- -D warnings` | Passed |
-| `cargo test --workspace --locked` | Passed: 34 passed, 0 failed; all 34 tests are in `umark-source-editor` |
-| `cargo run -p umark-app --locked` | Built and launched; native window close ended the process normally with exit 0 |
+| `cargo test --workspace --locked` | Passed: 43 passed, 0 failed; all 43 tests are in `umark-source-editor` |
+| `cargo run -p umark-app --locked` | Built and launched; final command was stopped after launch, while real IME scenarios ran against the same built binary in isolated processes |
 
-Step 3C-2B added real Trace evidence and minimal history-action observability
-only. It did not change composition termination policy. No Grapheme, formal
-editor, document-core, or Swift FFI work was executed.
+Step 3C-2C changed only the evidence-backed empty-marked cancellation policy
+and its diagnostics/tests. No Grapheme, formal editor, document-core, or Swift
+FFI work was executed.

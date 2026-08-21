@@ -12,6 +12,8 @@ use super::{
     transaction::SpikeEditKind,
 };
 
+const EVIDENCE_BACKED_CANCEL_NOTE: &str = "Evidence-backed composition cancellation: empty marked update while active composition; original fragment and Selection restored; no Undo transaction created";
+
 impl EntityInputHandler for LowLevelInputSpike {
     fn text_for_range(
         &mut self,
@@ -118,7 +120,11 @@ impl EntityInputHandler for LowLevelInputSpike {
                 payload.note = Some("No active composition".to_string());
                 self.last_error = None;
             }
-            Ok(Some(CompositionOutcome::Updated | CompositionOutcome::Cancelled)) => {
+            Ok(Some(
+                CompositionOutcome::Updated
+                | CompositionOutcome::Cancelled
+                | CompositionOutcome::IgnoredNoActiveComposition,
+            )) => {
                 let message = "unmark_text returned an impossible composition outcome".to_string();
                 eprintln!("Umark low-level input Spike error: {message}");
                 payload.note = Some(message.clone());
@@ -213,14 +219,21 @@ impl EntityInputHandler for LowLevelInputSpike {
             Ok(CompositionOutcome::Updated) => {
                 self.last_error = None;
             }
-            Ok(CompositionOutcome::AmbiguousTermination) => {
-                let message = "Ambiguous composition termination: an empty marked update has no explicit public commit/cancel intent; no Undo transaction was created"
-                    .to_string();
-                payload.note = Some(message.clone());
-                self.last_error = Some(message);
-            }
             Ok(CompositionOutcome::Cancelled) => {
-                let message = "marked callback returned a modeled-only cancel outcome".to_string();
+                payload.note = Some(EVIDENCE_BACKED_CANCEL_NOTE.to_string());
+                self.last_error = None;
+            }
+            Ok(CompositionOutcome::IgnoredNoActiveComposition) => {
+                payload.note = Some(
+                    "Ignored empty marked update: no active composition; text, Selection, and history unchanged"
+                        .to_string(),
+                );
+                self.last_error = None;
+            }
+            Ok(CompositionOutcome::AmbiguousTermination) => {
+                let message =
+                    "marked callback returned an impossible ambiguous composition outcome"
+                        .to_string();
                 eprintln!("Umark low-level input Spike error: {message}");
                 payload.note = Some(message.clone());
                 self.last_error = Some(message);
@@ -362,5 +375,70 @@ impl LowLevelInputSpike {
                 .or_else(|| self.buffer.composition_range())
                 .unwrap_or_else(|| self.buffer.selection().ordered_range())),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::low_level_input_spike::trace::{ImeTrace, ImeTraceSnapshot};
+
+    fn snapshot(
+        state: &str,
+        selection: &str,
+        marked: &str,
+        undo: usize,
+        redo: usize,
+    ) -> ImeTraceSnapshot {
+        ImeTraceSnapshot {
+            composition_state: state.to_string(),
+            selection_utf8: selection.to_string(),
+            selection_utf16: selection.to_string(),
+            marked_utf8: marked.to_string(),
+            marked_utf16: marked.to_string(),
+            undo_stack: undo,
+            redo_stack: redo,
+        }
+    }
+
+    #[test]
+    fn evidence_backed_cancel_trace_keeps_v1_order_state_and_privacy() {
+        let mut trace = ImeTrace::default();
+        trace.push(
+            ImeTraceEventKind::ReplaceAndMarkText,
+            snapshot("Marked", "20..20", "12..20", 2, 1),
+            snapshot("Cancelled", "12..19", "None", 2, 1),
+            ImeTracePayload {
+                note: Some(EVIDENCE_BACKED_CANCEL_NOTE.to_string()),
+                ..ImeTracePayload::default()
+            },
+        );
+        trace.push(
+            ImeTraceEventKind::MarkedRangeRequested,
+            snapshot("Cancelled", "12..19", "None", 2, 1),
+            snapshot("Cancelled", "12..19", "None", 2, 1),
+            ImeTracePayload::default(),
+        );
+
+        let json = trace.as_json();
+        assert!(json.contains("\"schema\": \"umark-ime-trace-v1\""));
+        assert!(json.contains("\"composition_before\": \"Marked\""));
+        assert!(json.contains("\"composition_after\": \"Cancelled\""));
+        assert!(json.contains("\"marked_before_utf8\": \"12..20\""));
+        assert!(json.contains("\"marked_after_utf8\": \"None\""));
+        assert!(json.contains("\"selection_after_utf8\": \"12..19\""));
+        assert!(json.contains("\"undo_before\": 2"));
+        assert!(json.contains("\"undo_after\": 2"));
+        assert!(json.contains("\"redo_before\": 1"));
+        assert!(json.contains("\"redo_after\": 1"));
+        assert!(json.contains(EVIDENCE_BACKED_CANCEL_NOTE));
+        assert!(!json.contains("modeled-only cancel"));
+        assert!(!json.contains("English 中文 input test"));
+        let cancel_index = json.find("replace_and_mark_text");
+        let request_index = json.find("marked_range_requested");
+        assert!(matches!(
+            (cancel_index, request_index),
+            (Some(cancel), Some(request)) if cancel < request
+        ));
     }
 }

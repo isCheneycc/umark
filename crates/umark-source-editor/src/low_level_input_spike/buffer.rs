@@ -225,7 +225,7 @@ impl SpikeBuffer {
         relative_selection: Option<Utf16Range>,
     ) -> Result<CompositionOutcome, SpikeBufferError> {
         if replacement.is_empty() {
-            return self.terminate_marked_update_ambiguously();
+            return self.cancel_composition();
         }
 
         let existing = self.composition.clone();
@@ -312,9 +312,7 @@ impl SpikeBuffer {
 
     pub fn cancel_composition(&mut self) -> Result<CompositionOutcome, SpikeBufferError> {
         let Some(composition) = self.composition.clone() else {
-            self.marked_range = None;
-            self.composition_phase = CompositionPhase::Cancelled;
-            return Ok(CompositionOutcome::Cancelled);
+            return Ok(CompositionOutcome::IgnoredNoActiveComposition);
         };
         self.ensure_text_matches(
             composition.current_range,
@@ -534,31 +532,6 @@ impl SpikeBuffer {
         self.history.push_new(transaction.clone());
         self.last_transaction_id = Some(transaction.id);
         Ok(transaction)
-    }
-
-    fn terminate_marked_update_ambiguously(
-        &mut self,
-    ) -> Result<CompositionOutcome, SpikeBufferError> {
-        let Some(mut composition) = self.composition.clone() else {
-            self.marked_range = None;
-            self.composition_phase = CompositionPhase::AmbiguousTermination;
-            return Ok(CompositionOutcome::AmbiguousTermination);
-        };
-        self.ensure_text_matches(
-            composition.current_range,
-            &composition.current_text,
-            0,
-            SpikeEditKind::CompositionCommit,
-        )?;
-        let start = composition.current_range.start;
-        self.replace_raw(composition.current_range, "")?;
-        composition.current_range = Utf8Range { start, end: start };
-        composition.current_text.clear();
-        self.selection = SpikeSelection::collapsed(start);
-        self.marked_range = None;
-        self.composition = Some(composition);
-        self.composition_phase = CompositionPhase::AmbiguousTermination;
-        Ok(CompositionOutcome::AmbiguousTermination)
     }
 
     fn composition_transaction(
@@ -1009,37 +982,249 @@ mod tests {
     }
 
     #[test]
-    fn empty_marked_update_stays_pending_until_an_explicit_commit() {
-        let mut buffer = SpikeBuffer::new("");
-        assert!(buffer.replace_and_mark(None, "zhong", None).is_ok());
-        assert!(matches!(
-            buffer.replace_and_mark(None, "", None),
-            Ok(CompositionOutcome::AmbiguousTermination)
-        ));
-        assert_eq!(buffer.text(), "");
+    fn real_escape_fingerprint_restores_original_selection_without_history() {
+        // Evidence-derived from the Step 3C-2A/2B real macOS trace. This is
+        // intentionally scoped to the locked GPUI/macOS Simplified Pinyin matrix.
+        let original = "Line 01 — English 中文 input test";
+        let original_selection = selection(12, 19);
+        let mut buffer = SpikeBuffer::new(original);
+        assert!(buffer.set_selection(original_selection).is_ok());
+
+        for marked in ["x", "xi", "xian", "xian z", "xian zai"] {
+            assert!(matches!(
+                buffer.replace_and_mark(None, marked, None),
+                Ok(CompositionOutcome::Updated)
+            ));
+        }
+        let last_transaction_before = buffer.last_transaction_id();
+        let result = buffer.replace_and_mark(None, "", None);
+
+        assert!(matches!(result, Ok(CompositionOutcome::Cancelled)));
+        assert_eq!(buffer.text(), original);
+        assert_eq!(buffer.selection(), original_selection);
+        assert_eq!(buffer.marked_range(), None);
+        assert!(!buffer.composition_active());
+        assert_eq!(buffer.composition_phase(), CompositionPhase::Cancelled);
         assert_eq!(buffer.undo_len(), 0);
-        assert!(buffer.composition_active());
-        assert!(buffer.replace_committed(None, "中").is_ok());
-        assert_eq!(buffer.text(), "中");
-        assert_eq!(buffer.undo_len(), 1);
+        assert_eq!(buffer.redo_len(), 0);
+        assert_eq!(buffer.last_transaction_id(), last_transaction_before);
     }
 
     #[test]
-    fn empty_marked_callback_without_composition_is_explicitly_ambiguous() {
-        let mut buffer = SpikeBuffer::new("English");
-        assert!(buffer.set_selection(selection(0, 7)).is_ok());
+    fn real_escape_fingerprint_restores_insertion_caret_without_history() {
+        // Evidence-derived from the same real empty-marked Escape Fingerprint,
+        // applied to an insertion rather than an existing Selection.
+        let original = "prefix suffix";
+        let original_selection = selection(7, 7);
+        let mut buffer = SpikeBuffer::new(original);
+        assert!(buffer.set_selection(original_selection).is_ok());
+
+        for marked in ["x", "xia", "xian", "xian zai"] {
+            assert!(buffer.replace_and_mark(None, marked, None).is_ok());
+        }
+        let result = buffer.replace_and_mark(None, "", None);
+
+        assert!(matches!(result, Ok(CompositionOutcome::Cancelled)));
+        assert_eq!(buffer.text(), original);
+        assert_eq!(buffer.selection(), original_selection);
+        assert_eq!(buffer.marked_range(), None);
+        assert!(!buffer.composition_active());
+        assert_eq!(buffer.composition_phase(), CompositionPhase::Cancelled);
+        assert_eq!(buffer.undo_len(), 0);
+    }
+
+    #[test]
+    fn repeated_marked_updates_cancel_once_without_residue() {
+        let mut buffer = SpikeBuffer::new_at_start("original");
+        for marked in ["z", "zh", "zho", "zhong"] {
+            assert!(buffer.replace_and_mark(None, marked, None).is_ok());
+            assert_eq!(buffer.undo_len(), 0);
+        }
+
         assert!(matches!(
             buffer.replace_and_mark(None, "", None),
-            Ok(CompositionOutcome::AmbiguousTermination)
+            Ok(CompositionOutcome::Cancelled)
+        ));
+        assert_eq!(buffer.text(), "original");
+        assert_eq!(buffer.selection(), selection(0, 0));
+        assert_eq!(buffer.undo_len(), 0);
+        assert_eq!(buffer.marked_range(), None);
+        assert!(!buffer.composition_active());
+    }
+
+    #[test]
+    fn empty_marked_cancel_restores_reversed_selection_direction() {
+        let original_selection = selection(7, 0);
+        let mut buffer = SpikeBuffer::new("English");
+        assert!(buffer.set_selection(original_selection).is_ok());
+        assert!(buffer.replace_and_mark(None, "xian zai", None).is_ok());
+
+        assert!(matches!(
+            buffer.replace_and_mark(None, "", None),
+            Ok(CompositionOutcome::Cancelled)
+        ));
+        assert_eq!(buffer.text(), "English");
+        assert_eq!(buffer.selection(), original_selection);
+        assert!(buffer.selection().is_reversed());
+    }
+
+    #[test]
+    fn empty_marked_cancel_preserves_existing_history_and_last_transaction() {
+        let mut buffer = SpikeBuffer::new("");
+        let first = replace(&mut buffer, "a");
+        let second = replace(&mut buffer, "b");
+        assert!(buffer.undo().is_ok());
+        assert_eq!(buffer.text(), "a");
+        assert_eq!(buffer.undo_len(), 1);
+        assert_eq!(buffer.redo_len(), 1);
+        let last_transaction_before = buffer.last_transaction_id();
+
+        assert!(buffer.replace_and_mark(None, "xian", None).is_ok());
+        assert!(matches!(
+            buffer.replace_and_mark(None, "", None),
+            Ok(CompositionOutcome::Cancelled)
+        ));
+        assert_eq!(buffer.text(), "a");
+        assert_eq!(buffer.undo_len(), 1);
+        assert_eq!(buffer.redo_len(), 1);
+        assert_eq!(buffer.last_transaction_id(), last_transaction_before);
+
+        assert_eq!(
+            buffer.undo().ok().flatten().map(|item| item.id),
+            Some(first.id)
+        );
+        assert_eq!(buffer.text(), "");
+        assert_eq!(
+            buffer.redo().ok().flatten().map(|item| item.id),
+            Some(first.id)
+        );
+        assert_eq!(buffer.text(), "a");
+        assert_eq!(
+            buffer.redo().ok().flatten().map(|item| item.id),
+            Some(second.id)
+        );
+        assert_eq!(buffer.text(), "ab");
+    }
+
+    #[test]
+    fn ordinary_input_and_history_work_after_empty_marked_cancel() {
+        let mut buffer = SpikeBuffer::new("base");
+        let original_selection = buffer.selection();
+        assert!(buffer.replace_and_mark(None, "xian", None).is_ok());
+        assert!(matches!(
+            buffer.replace_and_mark(None, "", None),
+            Ok(CompositionOutcome::Cancelled)
         ));
 
-        assert_eq!(buffer.text(), "English");
-        assert_eq!(buffer.selection(), selection(0, 7));
-        assert_eq!(buffer.undo_len(), 0);
+        let transaction = replace(&mut buffer, "X");
+        assert_eq!(buffer.text(), "baseX");
+        assert!(buffer.undo().is_ok());
+        assert_eq!(buffer.text(), "base");
+        assert_eq!(buffer.selection(), original_selection);
+        assert!(buffer.redo().is_ok());
+        assert_eq!(buffer.text(), "baseX");
+        assert_eq!(buffer.selection(), transaction.selection_after);
+    }
+
+    #[test]
+    fn empty_marked_callback_without_composition_is_explicit_no_op() {
+        let mut buffer = SpikeBuffer::new("English");
+        assert!(buffer.set_selection(selection(0, 7)).is_ok());
+        let transaction = replace(&mut buffer, "Now");
+        let selection_before = buffer.selection();
+        let phase_before = buffer.composition_phase();
+        assert!(matches!(
+            buffer.replace_and_mark(None, "", None),
+            Ok(CompositionOutcome::IgnoredNoActiveComposition)
+        ));
+
+        assert_eq!(buffer.text(), "Now");
+        assert_eq!(buffer.selection(), selection_before);
+        assert_eq!(buffer.undo_len(), 1);
+        assert_eq!(buffer.redo_len(), 0);
+        assert_eq!(buffer.last_transaction_id(), Some(transaction.id));
         assert!(!buffer.composition_active());
-        assert_eq!(
-            buffer.composition_phase(),
-            CompositionPhase::AmbiguousTermination
-        );
+        assert_eq!(buffer.composition_phase(), phase_before);
+    }
+
+    #[test]
+    fn no_active_empty_marked_update_preserves_committed_phase() {
+        let mut buffer = SpikeBuffer::new("");
+        assert!(buffer.replace_and_mark(None, "zhong", None).is_ok());
+        assert!(buffer.replace_committed(None, "中").is_ok());
+        let selection_before = buffer.selection();
+        let transaction_before = buffer.last_transaction_id();
+
+        assert!(matches!(
+            buffer.replace_and_mark(None, "", None),
+            Ok(CompositionOutcome::IgnoredNoActiveComposition)
+        ));
+        assert_eq!(buffer.text(), "中");
+        assert_eq!(buffer.selection(), selection_before);
+        assert_eq!(buffer.composition_phase(), CompositionPhase::Committed);
+        assert_eq!(buffer.undo_len(), 1);
+        assert_eq!(buffer.last_transaction_id(), transaction_before);
+    }
+
+    #[test]
+    fn failed_empty_marked_cancel_leaves_composition_and_history_unchanged() {
+        let mut buffer = SpikeBuffer::new_at_start("original");
+        assert!(buffer.replace_and_mark(None, "zhong", None).is_ok());
+        buffer.text.replace_range(0..5, "other");
+        let selection_before = buffer.selection();
+        let marked_before = buffer.marked_range();
+
+        let result = buffer.replace_and_mark(None, "", None);
+
+        assert!(matches!(
+            result,
+            Err(SpikeBufferError::HistoryTextMismatch { .. })
+        ));
+        assert_eq!(buffer.text(), "otheroriginal");
+        assert_eq!(buffer.selection(), selection_before);
+        assert_eq!(buffer.marked_range(), marked_before);
+        assert!(buffer.composition_active());
+        assert_eq!(buffer.composition_phase(), CompositionPhase::Marked);
+        assert_eq!(buffer.undo_len(), 0);
+        assert_eq!(buffer.redo_len(), 0);
+    }
+
+    #[test]
+    fn explicit_commit_fingerprints_remain_single_transactions() {
+        for (marked, committed) in [("zhongwen", "中文"), ("zhongwen", "zhongwen")] {
+            let mut buffer = SpikeBuffer::new("");
+            assert!(buffer.replace_and_mark(None, marked, None).is_ok());
+            let transaction = match buffer.replace_committed(None, committed) {
+                Ok(transaction) => transaction,
+                Err(error) => panic!("test composition commit failed: {error}"),
+            };
+            assert_eq!(transaction.kind, SpikeEditKind::CompositionCommit);
+            assert_eq!(buffer.composition_phase(), CompositionPhase::Committed);
+            assert_eq!(buffer.undo_len(), 1);
+            assert_eq!(buffer.redo_len(), 0);
+            assert!(buffer.undo().is_ok());
+            assert_eq!(buffer.text(), "");
+            assert_eq!(buffer.selection(), selection(0, 0));
+            assert!(buffer.redo().is_ok());
+            assert_eq!(buffer.text(), committed);
+            assert_eq!(buffer.selection(), transaction.selection_after);
+        }
+
+        let mut replacement = SpikeBuffer::new("English");
+        let original_selection = selection(0, 7);
+        assert!(replacement.set_selection(original_selection).is_ok());
+        assert!(replacement.replace_and_mark(None, "xian zai", None).is_ok());
+        let transaction = match replacement.replace_committed(None, "现在") {
+            Ok(transaction) => transaction,
+            Err(error) => panic!("test Selection composition commit failed: {error}"),
+        };
+        assert_eq!(replacement.composition_phase(), CompositionPhase::Committed);
+        assert_eq!(replacement.undo_len(), 1);
+        assert!(replacement.undo().is_ok());
+        assert_eq!(replacement.text(), "English");
+        assert_eq!(replacement.selection(), original_selection);
+        assert!(replacement.redo().is_ok());
+        assert_eq!(replacement.text(), "现在");
+        assert_eq!(replacement.selection(), transaction.selection_after);
     }
 }

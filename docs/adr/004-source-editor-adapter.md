@@ -3,11 +3,10 @@
 ## Status
 
 Accepted for the M0 Step 3B feasibility decision on 2026-08-20. Reaffirmed by
-Steps 3C-1, 3C-2A, and 3C-2B. The public low-level path and Umark-owned Undo are
-feasible. Step 3C-2B completed the requested termination-callback matrix with
-an E1 evidence result, while the overall result remains B2 because Escape
-restoration is not yet implemented and candidate positioning still requires
-user visual acceptance.
+Steps 3C-1, 3C-2A, 3C-2B, and 3C-2C. The public low-level path and Umark-owned
+Undo are feasible. Step 3C-2C implements the narrow evidence-backed Escape
+cancellation policy with a **C2C-P1** result. The overall result remains B2
+only because candidate positioning still requires user visual acceptance.
 
 ## Context
 
@@ -80,6 +79,14 @@ editing and Undo internals.
 - Escape alone ended in the tested empty marked update; editor click,
   control-focus, native focus-loss, and input-source-switch scenarios did not
   reuse that Fingerprint.
+- With the Step 3C-2C rule installed, real Escape cancellation over selected
+  `English` restored the exact original text and `12..19` UTF-8 / `10..17`
+  UTF-16 Selection with no history entry. Escape at an insertion caret removed
+  temporary marked text, restored `0..0`, and also added no history.
+- Real per-key Pinyin followed by Space still ended in explicit
+  `replace_text("中文")`, created one transaction, and round-tripped text and
+  Selection through keyboard Undo/Redo. Enter and candidate-number commit
+  regressions also remained explicit commits.
 - Native Edit-menu Undo/Redo restored the same transaction and Selection as
   shortcuts. New ordinary input after Undo cleared Redo.
 - No accepted real trace emitted `unmark_text`.
@@ -133,6 +140,33 @@ This is E1-quality evidence for a separately scoped Step 3C-2C policy change,
 but Step 3C-2B deliberately leaves the conservative
 `AmbiguousTermination` behavior unchanged.
 
+Step 3C-2C adopts only this evidence-backed policy for the locked revisions on
+macOS Simplified Pinyin:
+
+```text
+replace_text while composition is active
+-> explicit CompositionCommit transaction
+
+empty replace_and_mark_text while composition is active
+-> validate current marked fragment
+-> restore the original composition snapshot and exact Selection
+-> clear marked/composition state
+-> create no Undo transaction
+
+empty replace_and_mark_text with no active composition
+-> no-op
+
+unmark_text while composition is active
+-> AmbiguousTermination
+```
+
+Cancellation reuses the existing `cancel_composition()` snapshot restoration;
+it does not derive a range from the caret at termination time. A fragment
+mismatch is an explicit error and leaves state unchanged. The policy uses no
+physical-key, timer, replacement-content, input-source, or focus-loss
+inference. It must be revalidated if the locked GPUI revisions, macOS behavior,
+or tested input method changes.
+
 ## Consequences
 
 - Umark can make its future `DocumentBuffer` the sole mutable truth and can
@@ -145,9 +179,9 @@ but Step 3C-2B deliberately leaves the conservative
 - The work is materially larger than wrapping gpui-component Editor, but it
   avoids a known impossible synchronization architecture.
 - The current GPUI dependency pins remain unchanged.
-- B1 is not approved. Escape restoration still fails under the deliberately
-  unchanged policy, and move/resize/scroll candidate placement still needs
-  user visual acceptance.
+- B1 is not approved. Escape restoration now passes, but ordinary, multiline,
+  move, resize, and scrolled-bottom candidate placement still needs user visual
+  acceptance.
 - `Reset Scenario` cannot discard a native marked session because the locked
   public GPUI API exposes no platform input-context reset. Evidence capture
   used a fresh GPUI process after any non-terminating focus scenario.
@@ -174,12 +208,11 @@ is insufficient. No upstream code was copied or modified in Step 3B.
 
 Before any formal Source Editor implementation:
 
-1. If separately authorized, execute Step 3C-2C to implement only the
-   evidence-backed composition termination rule. Do not infer from keys or a
-   timer.
-2. Have the user visually accept the five candidate-panel positions listed in
+1. Have the user visually accept the five candidate-panel positions listed in
    `docs/MACOS_IME_CALLBACKS.md` by comparing the system overlay with the red
    marker.
+2. Revalidate the Step 3C-2C callback fingerprint before changing the locked
+   GPUI revisions, macOS target behavior, or supported input-method matrix.
 3. Design the future Buffer's indexed UTF-8/UTF-16/line mapping and benchmark
    it against a 10 MB fixture.
 4. Define grapheme-safe cursor/selection/delete semantics.

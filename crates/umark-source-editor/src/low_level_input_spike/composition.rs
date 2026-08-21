@@ -34,5 +34,6 @@ impl CompositionPhase {
 pub enum CompositionOutcome {
     Updated,
     Cancelled,
+    IgnoredNoActiveComposition,
     AmbiguousTermination,
 }

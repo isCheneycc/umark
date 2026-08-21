@@ -262,7 +262,7 @@ impl Render for UmarkRoot {
                         div()
                             .text_sm()
                             .text_color(cx.theme().muted_foreground)
-                            .child("Step 3C-2A technical validation only — String-backed, not DocumentBuffer or a product Source Editor"),
+                            .child("Step 3C-2C technical validation only — String-backed, not DocumentBuffer or a product Source Editor"),
                     ),
             )
             .child(render_scenario(self, &diagnostics, cx))

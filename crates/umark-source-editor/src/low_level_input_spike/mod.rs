@@ -1,4 +1,4 @@
-//! Technical validation code for M0 Steps 3C-1 through 3C-2B.
+//! Technical validation code for M0 Steps 3C-1 through 3C-2C.
 //!
 //! This is not the formal `DocumentBuffer` and not the formal Source Editor.
 

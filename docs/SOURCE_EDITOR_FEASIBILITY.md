@@ -44,6 +44,28 @@ low-level Proof and its current manual checklist are documented in
 `docs/LOW_LEVEL_INPUT_SPIKE.md`; that Proof is now the default application
 page.
 
+## Successor Evidence Update — Step 3C-2C
+
+Step 3C-2C does not change the Step 3B rejection of
+`gpui_component::input::Editor` or ADR 004 Decision B. It strengthens the
+selected low-level direction:
+
+- active composition plus an empty marked replacement is now treated as
+  cancellation in the locked macOS Simplified Pinyin environment, based on the
+  non-conflicting Step 3C-2B real callback matrix;
+- cancellation reuses the saved composition snapshot and restores exact text
+  and Selection without creating an Undo transaction;
+- real Escape cancellation passed for both selected-text replacement and an
+  insertion caret;
+- Space, Enter, and candidate-number regressions still reached explicit
+  `replace_text` commit callbacks and produced one transaction; and
+- `unmark_text` remains ambiguous because it was not emitted by any accepted
+  trace and carries no public intent flag.
+
+The Step 3C-2C policy is classified **C2C-P1**. The overall low-level Spike
+remains **B2**, now only because the five system candidate-window positions
+still need user visual acceptance. No physical-key or timer inference is used.
+
 ## Executive Result
 
 The locked component has the expected Action types and shortcut mappings, but
@@ -438,7 +460,13 @@ Umark's lower-level Source Editor can implement grapheme-safe behavior because
 it owns movement and deletion Actions. No Unicode grapheme algorithm was
 implemented in this Spike.
 
-## 8. Manual Verification Still Required
+## 8. Step 3B Manual Checklist (Historical)
+
+This checklist predates the modular Step 3C low-level Spike. Its Pinyin and
+composition items have since been exercised through the real callback traces
+documented in `docs/MACOS_IME_CALLBACKS.md`; use the current five-item
+candidate-window checklist there instead of treating this section as current
+status.
 
 Run the application, keep the diagnostics visible, and use a real macOS
 Simplified Pinyin input source.
@@ -487,10 +515,11 @@ Resolved in this Spike:
   the same internal operation; its Selection/caret restoration is unreliable.
 - A public lower-level GPUI input path exists without a fork.
 
-Still open:
+Still open after Step 3C-2C:
 
-- Real Pinyin callbacks and candidate geometry must be manually verified on the
-  low-level proof.
+- The real Pinyin callback and owned-composition path is verified; only the
+  system candidate overlay still needs visual acceptance in the five ordinary,
+  multiline, moved, resized, and scrolled-bottom scenarios.
 - A formal Umark Source Editor must supply substantial layout/navigation/
   accessibility behavior; Decision B is an architecture direction, not a
   completed editor.
