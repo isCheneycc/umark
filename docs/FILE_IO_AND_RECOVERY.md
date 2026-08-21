@@ -87,7 +87,9 @@ after background I/O could incorrectly mark unsaved edits clean. If edits
 occurred while the snapshot was written, acknowledging the old candidate
 correctly leaves those edits dirty.
 
-Persistence also validates crate-private Snapshot provenance. A general
+Persistence also validates Snapshot provenance. The provenance field cannot
+be forged; a read-only public query now lets other committed-only boundaries,
+including the Markdown Parse Service, enforce the same rule. A general
 `snapshot()` captured during input-method composition is rejected before any
 filesystem action even if a caller bypasses the preferred capture method.
 

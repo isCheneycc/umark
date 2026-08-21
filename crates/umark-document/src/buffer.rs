@@ -1,5 +1,8 @@
 //! Rope-backed document storage and immutable snapshots.
 
+use std::fmt;
+use std::sync::Arc;
+
 use ropey::{Rope, RopeSlice};
 
 use crate::anchor::AnchorTransform;
@@ -16,6 +19,34 @@ use crate::transaction::{
     TransactionError, TransactionOutcome, TransactionOutcomeParts, TransientEdit,
 };
 use crate::undo::{DocumentSavePoint, HistoryEntry, UndoHistory};
+
+/// Opaque process-local identity shared by snapshots of one document.
+///
+/// This identity distinguishes independent document sessions whose numeric
+/// revisions may coincide. It is neither persisted nor derived from document
+/// text, and callers cannot construct or inspect its underlying value.
+#[derive(Clone)]
+pub struct DocumentIdentity(Arc<()>);
+
+impl DocumentIdentity {
+    fn from_shared(identity: &Arc<()>) -> Self {
+        Self(Arc::clone(identity))
+    }
+}
+
+impl fmt::Debug for DocumentIdentity {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("DocumentIdentity(..)")
+    }
+}
+
+impl PartialEq for DocumentIdentity {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for DocumentIdentity {}
 
 /// A monotonically increasing version of a document's text.
 ///
@@ -257,6 +288,7 @@ impl DocumentBuffer {
             revision: self.revision,
             metadata: self.metadata,
             contains_only_committed_text: self.composition.is_none(),
+            document_identity: DocumentIdentity::from_shared(self.history.document_identity()),
         }
     }
 
@@ -1062,6 +1094,7 @@ pub struct DocumentSnapshot {
     revision: DocumentRevision,
     metadata: DocumentMetadata,
     contains_only_committed_text: bool,
+    document_identity: DocumentIdentity,
 }
 
 impl DocumentSnapshot {
@@ -1109,10 +1142,24 @@ impl DocumentSnapshot {
 
     /// Reports whether this snapshot excludes transient input-method text.
     ///
-    /// This provenance is intentionally crate-private: persistence boundaries
-    /// enforce it rather than asking callers to remember a convention.
-    pub(crate) const fn contains_only_committed_text(&self) -> bool {
+    /// Persistence and background-processing boundaries use this provenance
+    /// to reject a snapshot captured from ordinary [`DocumentBuffer::snapshot`]
+    /// while composition was active. Callers should normally obtain a
+    /// committed snapshot directly from [`DocumentBuffer::committed_snapshot`]
+    /// instead of inspecting this value themselves.
+    #[must_use]
+    pub const fn contains_only_committed_text(&self) -> bool {
         self.contains_only_committed_text
+    }
+
+    /// Returns the opaque identity of the document that produced this snapshot.
+    ///
+    /// Background coordinators use this value to reject a snapshot from a
+    /// different document even when both documents have the same numeric
+    /// revision. The identity is process-local and must not be persisted.
+    #[must_use]
+    pub const fn document_identity(&self) -> &DocumentIdentity {
+        &self.document_identity
     }
 
     /// Returns the preferred line ending captured by this snapshot.

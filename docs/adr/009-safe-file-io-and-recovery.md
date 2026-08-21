@@ -111,8 +111,10 @@ DocumentBuffer::acknowledge_saved(the captured point)
 If editing continues during I/O, acknowledging the older point leaves the
 newer state dirty. An active composition blocks snapshot capture. Disk
 functions never sample a mutable buffer and never acknowledge a save point.
-Every Snapshot carries private committed/transient provenance; both file and
-Recovery writers reject transient marked-text bytes before touching disk.
+Every Snapshot carries unforgeable committed/transient provenance. Its
+read-only query is public so downstream committed-only boundaries can enforce
+the same invariant; file and Recovery writers reject transient marked-text
+bytes before touching disk.
 There is deliberately no direct current-state `mark_saved` shortcut.
 
 ### Recovery store and format

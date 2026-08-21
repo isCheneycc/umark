@@ -2,22 +2,25 @@
 
 ## Current milestone
 
-M0 — Step 5B: Markdown Core, source maps, and outline — **accepted**
+M0 — Step 5C: revision-aware Parse Service — **accepted**
 
 ## Outcome
 
-> **Step 5B now parses committed snapshots into a fully owned CommonMark/GFM
-> model with typed source geometry, conservative original-source markers, raw
-> fallback, diagnostics, and outline. The complete locked quality gate and
-> Rust/Swift FFI F1 regression passed.**
+> **Step 5C now wraps committed-snapshot parsing in an executor-neutral,
+> revision/generation-aware job protocol. Foreign, regressed, stale, and
+> duplicate work cannot replace current state; the complete locked quality
+> gate and Rust/Swift FFI F1 regression passed.**
 
-Comrak remains private to one synchronous adapter. No parser arena, AST node,
-borrow, options type, or Ropey value crosses the public API. `ParsedDocument`
-owns its render tree, parsed block/inline tree, source and marker maps,
-diagnostics, outline, and exact snapshot revision and is `Send + Sync`.
+Production code does not choose a thread, executor, timer, GPUI task, or Tokio
+runtime. `ParseJob` owns an immutable committed snapshot and runs the existing
+synchronous parser wherever its caller schedules it. `ParseCompletion` and
+the fully owned parse result cross worker boundaries without a Comrak arena,
+source borrow, Ropey value, or temporary materialized source string.
 
 The prior milestone results remain accepted:
 
+- Step 5B provides the private Comrak adapter, CommonMark/GFM semantics, typed
+  SourceMap, conservative MarkerMap/raw fallback, diagnostics, and outline.
 - Step 5A provides the zero-dependency, renderer-neutral, fully owned semantic
   model shared by Preview, Quick Look, and future exporters.
 - Step 4D provides strict UTF-8/BOM loading, physical-byte SHA-256 revisions,
@@ -36,6 +39,9 @@ The prior milestone results remain accepted:
 
 ## Baseline and locked environment
 
+- Step 5C baseline: `16c4b230b89804660029ef8114c37f626e38feff`.
+- Baseline subject:
+  `feat(markdown): add CommonMark GFM parser and source maps`.
 - Step 5B baseline: `eb1721576dca916721727a07e4aa36da21694213`.
 - Baseline subject:
   `feat(render-model): define renderer-neutral document model`.
@@ -77,7 +83,7 @@ cross-revision reconciliation is explicitly deferred. Whole-document
 validation rejects duplicate identities and heading anchors, invalid ordered
 starts, malformed tables, and inconsistent code-language caches.
 
-Source geometry remains separate: Step 5B will join the same IDs to typed
+Source geometry remains separate: Step 5B joins the same IDs to typed
 `umark-document::SourceSpan` values in `umark-markdown::SourceMap`. No Ropey,
 Comrak, document, parser, editor, filesystem, GPUI, AppKit, or Swift type enters
 the renderer-facing crate.
@@ -122,6 +128,40 @@ rather than guessed punctuation. HTML, exact front matter, and unsupported
 diagram fences remain inert exact raw slices. Outline generation reuses parsed
 headings and creates unique Unicode-safe anchors without reparsing.
 
+## Step 5C revision-aware Parse Service
+
+`ParseCoordinator::prepare` accepts only a `DocumentSnapshot` whose provenance
+contains committed text. It binds permanently to the first snapshot's opaque
+process-local `DocumentIdentity`, rejects another document even when revisions
+coincide, and rejects a retained revision older than its latest request. These
+errors occur before coalescing, generation allocation, or state mutation.
+
+Each distinct valid request receives a checked `ParseGeneration`; exact latest
+revision plus exact `MarkdownOptions` coalesces without allocating or launching
+another job. Ticket-guarded invalidation prevents a stale lifecycle callback
+from invalidating newer work. Generation exhaustion is explicit and atomic;
+it never wraps.
+
+Tickets are also bound to an opaque coordinator identity. Completion
+classification distinguishes `ForeignCoordinator`, `StaleRevision`,
+`StaleGeneration`, `Duplicate`, and `Accepted` in deterministic order. Only
+the exact valid latest ticket can update coordinator state. A cheaply cloned,
+Arc-backed completion supports real duplicate delivery without deep-cloning a
+large parse tree.
+
+An accepted success becomes last-good and clears the latest accepted error.
+An accepted latest error advances the accepted revision and remains observable
+without erasing last-good; any foreign/stale/duplicate success or error is
+state-neutral. The coordinator retains neither `DocumentBuffer`, snapshot,
+Rope, Comrak state, source borrow, nor a complete parse-input `String`.
+
+The production module contains no executor, thread creation, timer, debounce,
+hard cancellation, filesystem access, document mutation, GPUI, or Tokio.
+Tests move jobs through `std::thread`, exercise revisions 1/2/3 completing
+2→1→3, 20 shuffled committed edits, composition invalidation and transient
+rejection, foreign document/session identity, revision regression, last-good
+error policy, duplicate delivery, and latest/stale 10 MiB worker completions.
+
 ## Accepted document core and current dependencies
 
 `umark-document` has exactly three production dependencies and no internal
@@ -139,7 +179,8 @@ logical line endings; CRLF is one break, while U+2028 remains ordinary text.
 
 The public model consists of:
 
-- `DocumentBuffer`, `DocumentSnapshot`, and `DocumentRevision`;
+- `DocumentBuffer`, `DocumentSnapshot`, `DocumentIdentity`, and
+  `DocumentRevision`;
 - `Utf8Offset`, `Utf16Offset`, `CharOffset`, and `LineIndex`;
 - `OffsetEncoding`, `DocumentError`, and `SourceSpan`;
 - `AnchorBias`, `TextAnchor`, and directional `Selection`; and
@@ -161,7 +202,10 @@ ending without normalizing stored text.
 
 `DocumentBuffer::snapshot` clones Ropey's shared structure without first
 materializing the text. A snapshot is immutable, `Send + Sync`, and retains
-its captured text, metadata, and revision after the source buffer changes.
+its captured text, metadata, revision, committed/transient provenance, and
+opaque document identity after the source buffer changes. The read-only
+identity distinguishes independent documents with coincident revisions
+without becoming a persisted file/content ID.
 
 The only mutation foundation is `replace_primitive`, which is `pub(crate)`.
 It validates before mutation, applies a replacement atomically through a
@@ -267,11 +311,12 @@ handles and processes are outside that compare/unlink lock.
 
 ## Dependency and FFI regression
 
-The Step 4A internal dependency graph remains exact and acyclic. Step 5B adds
-Comrak only through `umark-markdown`; `umark-render-model` remains a
-zero-dependency leaf and the locked GPUI revisions did not move.
+The Step 4A internal dependency graph remains exact and acyclic. Step 5C adds
+no package or internal dependency edge. Comrak remains only through
+`umark-markdown`, `umark-render-model` remains a zero-dependency leaf, and the
+locked GPUI revisions did not move.
 
-The Step 5B FFI rebuild returned exactly `F1`: arm64 static library and Swift
+The Step 5C FFI rebuild returned exactly `F1`: arm64 static library and Swift
 Probe, platform macOS, minos 14.0.
 
 ## Last accepted quality gate
@@ -286,14 +331,18 @@ Probe, platform macOS, minos 14.0.
 | Workspace check | Passed |
 | Rustfmt check | Passed |
 | Workspace Clippy with `-D warnings` | Passed |
-| `cargo test -p umark-markdown --locked` | 36 passed, 0 failed, including dynamic 1 MiB/10 MiB cases |
-| Workspace tests | 205 passed, 0 failed: 96 document + 17 FFI + 43 source-editor + 13 render-model + 36 Markdown |
+| `cargo test -p umark-markdown --locked` | 52 passed, 0 failed: 36 Markdown core + 16 Parse Service, including dynamic 1 MiB/10 MiB cases |
+| Workspace tests | 221 passed, 0 failed: 96 document + 17 FFI + 52 Markdown + 13 render-model + 43 source-editor |
 | `cargo doc -p umark-markdown --no-deps` with `RUSTDOCFLAGS=-D warnings` | Passed |
 | FFI Spike test | Rebuilt and returned exactly `F1` |
 | `git diff --check` | Passed |
 
 ## Documentation
 
+- Parse Service contract: `docs/PARSE_SERVICE.md`.
+- Parse Service architecture decision:
+  `docs/adr/012-revision-aware-parse-service.md`.
+- Step 5C completion record: `docs/STEP_5C_HANDOFF.md`.
 - Markdown core contract: `docs/MARKDOWN_CORE.md`.
 - Syntax support matrix: `docs/MARKDOWN_SUPPORT.md`.
 - Markdown architecture decision:
@@ -320,13 +369,13 @@ Probe, platform macOS, minos 14.0.
 
 ## Remaining scope boundary
 
-Step 5B deliberately remains a synchronous whole-snapshot parser. It does not
-implement parse scheduling, stale-completion rejection, incremental parsing,
-cross-revision node reconciliation, rendering, URL safety, image loading,
-HTML/diagram execution, styling, themes, or UI. The document and disk
-limitations recorded by Steps 4B–4D remain.
+Step 5C deliberately does not implement a timer or 40–80 ms debounce, hard or
+cooperative cancellation, a production executor/thread pool, incremental
+parsing, stable cross-revision node reconciliation, Workspace/GPUI lifecycle
+wiring, rendering, URL safety, image loading, HTML/diagram execution, styling,
+themes, or UI. The document and disk limitations recorded by Steps 4B–4D
+remain.
 
-After the independent Step 5B commit, the next plan step is **Step 5C:
-revision-aware Parse Service**. It must schedule only committed snapshots,
-remain executor-neutral, and reject stale or duplicate completions without
-retaining a mutable `DocumentBuffer` or a fully materialized source string.
+Execution stops after the independent Step 5C commit. **Step 6A Theme** is the
+next plan area but was not entered in this run; it requires a later execution
+request.

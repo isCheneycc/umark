@@ -70,6 +70,12 @@ snapshot's content or revision. A snapshot exposes the same necessary read,
 length, conversion, line, chunk, slice, and explicit materialization behavior
 without exposing Ropey.
 
+Each snapshot also carries an opaque, process-local `DocumentIdentity` shared
+by snapshots from the same buffer. Independent documents can both have
+revision zero, so background services use this unforgeable identity to reject
+cross-document coalescing or completion. It is not a file identifier, content
+hash, persisted value, or replacement for `DocumentRevision`.
+
 Snapshots are suitable for background parsing and rendering inputs. A caller
 must still compare revisions before applying derived results to a newer live
 buffer.
@@ -79,9 +85,10 @@ composition for an active view. Background Markdown parsing and Recovery use
 `committed_snapshot()`. Normal file persistence uses `snapshot_for_save()` so
 it receives both committed bytes and the exact save-point candidate. Both
 boundaries reject active composition, preventing transient input-method bytes
-from becoming parse, Recovery, or file content. Snapshot also retains private
-committed/transient provenance, so file and Recovery writers fail fast even if
-a caller passes a general snapshot captured during composition.
+from becoming parse, Recovery, or file content. Snapshot also retains
+unforgeable committed/transient provenance with a read-only query, so file,
+Recovery, and Markdown Parse Service boundaries fail fast even if a caller
+passes a general snapshot captured during composition.
 
 ## Lines and metadata
 

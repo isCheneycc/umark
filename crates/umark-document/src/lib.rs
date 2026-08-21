@@ -25,7 +25,7 @@ pub mod transaction;
 pub mod undo;
 
 pub use anchor::{AnchorBias, AnchorTransform, AnchorTransformError, TextAnchor};
-pub use buffer::{DocumentBuffer, DocumentRevision, DocumentSnapshot};
+pub use buffer::{DocumentBuffer, DocumentIdentity, DocumentRevision, DocumentSnapshot};
 pub use encoding::{DocumentMetadata, TextEncoding, Utf8Bom};
 pub use file_io::{
     AtomicSaveOutcome, FileContentHash, FileIoError, FileRevision, LoadedDocument,

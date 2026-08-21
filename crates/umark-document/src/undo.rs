@@ -160,6 +160,10 @@ impl UndoHistory {
         DocumentSavePoint::at(&self.document_identity, self.current_state)
     }
 
+    pub(crate) const fn document_identity(&self) -> &Arc<()> {
+        &self.document_identity
+    }
+
     pub(crate) fn validate_save_point(
         &self,
         save_point: &DocumentSavePoint,
