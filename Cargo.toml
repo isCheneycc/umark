@@ -29,6 +29,8 @@ gpui = { version = "0.2.2", git = "https://github.com/zed-industries/zed", featu
 gpui-base = { git = "https://github.com/longbridge/gpui-component.git", rev = "5e5a1a304b2a5a3d725c03b8759e9ba2b4ad58b3" }
 gpui-component = { git = "https://github.com/longbridge/gpui-component.git", rev = "5e5a1a304b2a5a3d725c03b8759e9ba2b4ad58b3" }
 gpui_platform = { git = "https://github.com/zed-industries/zed", features = ["font-kit"] }
+ropey = { version = "=1.6.1", default-features = false, features = ["simd", "cr_lines"] }
+thiserror = "=2.0.20"
 umark-assets = { path = "crates/umark-assets" }
 umark-document = { path = "crates/umark-document" }
 umark-ffi = { path = "crates/umark-ffi" }

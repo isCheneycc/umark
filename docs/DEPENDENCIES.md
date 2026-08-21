@@ -1,6 +1,7 @@
 # Umark Dependencies
 
-This document is the source of truth for revisions that affect GPUI type identity.
+This document is the source of truth for selected direct dependencies,
+document-core version policy, and revisions that affect GPUI type identity.
 
 ## Toolchain and Target
 
@@ -62,7 +63,59 @@ Umark directly requests:
 
 The selected longbridge workspace also enables `runtime_shaders`, `x11`, and `wayland` on its shared `gpui_platform` dependency. Cargo unifies those feature names, while the `aarch64-apple-darwin` target builds the macOS platform implementation. Umark does not enable gpui-component's Tree-sitter or inspector features and does not add WebView, `gpui-wry`, or a network client.
 
-## Upgrade Procedure
+## Document Core Dependencies
+
+Step 4B gives `umark-document` exactly two direct external dependencies and no
+internal Umark dependency:
+
+```text
+umark-document
+├── ropey = 1.6.1 (default features disabled; simd, cr_lines)
+└── thiserror = 2.0.20
+```
+
+The root Workspace manifest pins both versions exactly. `ropey` is configured
+with `default-features = false` so the default `unicode_lines` behavior cannot
+enter the document model accidentally. The enabled features are:
+
+- `simd`, for Ropey's accelerated string-index operations; and
+- `cr_lines`, so LF, CRLF, and a lone CR are line endings, with CRLF counted as
+  one break.
+
+`unicode_lines` is intentionally disabled. VT, FF, NEL, U+2028, and U+2029
+therefore remain ordinary document content rather than Markdown line endings.
+`thiserror` is used only to define the library's typed public errors;
+`umark-document` does not use `anyhow`.
+
+`Cargo.lock` also contains `ropey` 2.0.0-beta.1 because the pinned upstream
+GPUI graph already uses it. The two packages have distinct Cargo identities:
+
+- Umark's private `DocumentBuffer` backend is exactly `ropey` 1.6.1.
+- GPUI continues to resolve its pre-existing `ropey` 2.0.0-beta.1 dependency.
+
+No Ropey type crosses an Umark public API, so Editors, Markdown, Workspace,
+FFI, and future file services are not coupled to either Ropey package identity.
+Adding Ropey and thiserror to `umark-document` does not alter the direct
+internal dependency graph accepted in ADR 006.
+
+### Document dependency upgrade procedure
+
+1. Review a stable Ropey release; do not select a beta merely to gain an API.
+2. Audit its Cargo features and keep Markdown line-ending behavior explicit.
+3. Change the exact Workspace pin and the member lock entry without updating
+   GPUI or unrelated packages.
+4. Confirm no Ropey type appears in public rustdoc or another Umark manifest.
+5. Run all UTF-8, UTF-16, char, line, snapshot, primitive-edit, 1 MB, and 10 MB
+   correctness tests.
+6. Re-run the dependency graph check and the complete Rust/Swift FFI F1 probe.
+7. Update ADR 007, this document, the lockfile, and third-party notices in the
+   same commit.
+
+For a `thiserror` update, also verify its matching `thiserror-impl` version,
+license metadata, minimum supported Rust version, generated public errors, and
+the same Workspace and FFI checks.
+
+## GPUI Upgrade Procedure
 
 1. Select one exact longbridge commit that contains both `gpui-component` and `gpui-base`.
 2. Inspect that commit's root `Cargo.toml`, `Cargo.lock`, `crates/base/Cargo.toml`, and `crates/ui/Cargo.toml`.
