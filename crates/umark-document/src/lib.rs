@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 #![doc = "Umark's UTF-8 document model with typed positions and a private rope backend."]
 
-/// Stable anchor value types used by selections and future transactions.
+/// Stable anchor values and checked edit migration.
 pub mod anchor;
 /// Rope-backed document buffers and immutable snapshots.
 pub mod buffer;
@@ -19,15 +19,24 @@ pub mod recovery;
 pub mod selection;
 /// Ordered UTF-8 source spans.
 pub mod span;
-/// Transaction support reserved for Step 4C.
+/// Unified edit, composition, and transaction values.
 pub mod transaction;
-/// Undo support reserved for Step 4C.
+/// Document-owned undo history and save-point identity.
 pub mod undo;
 
-pub use anchor::{AnchorBias, TextAnchor};
+pub use anchor::{AnchorBias, AnchorTransform, AnchorTransformError, TextAnchor};
 pub use buffer::{DocumentBuffer, DocumentRevision, DocumentSnapshot};
 pub use encoding::{DocumentMetadata, TextEncoding, Utf8Bom};
 pub use line_ending::LineEnding;
 pub use offset::{CharOffset, DocumentError, LineIndex, OffsetEncoding, Utf8Offset, Utf16Offset};
 pub use selection::Selection;
 pub use span::SourceSpan;
+pub use transaction::{
+    CompositionTransaction, CompositionUnmarkOutcome, EditKind, EditTransaction, HistoryDirection,
+    HistoryOutcome, TextEdit, TransactionError, TransactionGroup, TransactionOutcome,
+    TransientEdit,
+};
+pub use undo::{DocumentSavePoint, UndoHistory};
+
+#[cfg(test)]
+mod property_tests;

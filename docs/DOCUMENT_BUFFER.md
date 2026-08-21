@@ -39,6 +39,12 @@ advances the revision exactly once using checked arithmetic; no-op edits do not
 advance it, and exhaustion returns `DocumentError::RevisionExhausted` rather
 than wrapping. A snapshot retains the revision it observed at creation.
 
+A revision identifies technical text mutation, not saved/dirty state. A
+multi-edit transaction advances once per changed primitive, and Undo, Redo,
+composition updates, or composition cancel can also advance it. Committed
+dirty state instead uses the branch-unique save-point identity described
+below.
+
 ## Reading text
 
 `chunks()` is the normal non-allocating way to traverse all text.
@@ -68,6 +74,12 @@ Snapshots are suitable for background parsing and rendering inputs. A caller
 must still compare revisions before applying derived results to a newer live
 buffer.
 
+`snapshot()` can intentionally capture the visible Rope during marked-text
+composition for an active view. Background Markdown parsing, autosave, and
+future file persistence must call `committed_snapshot()`, which rejects an
+active composition so transient input-method bytes cannot cross a committed
+document boundary.
+
 ## Lines and metadata
 
 With Ropey's `cr_lines` feature enabled and `unicode_lines` disabled, LF, CRLF,
@@ -91,16 +103,79 @@ Step 4D will decode file bytes, strip an actual leading UTF-8 BOM, detect a
 preferred line ending, and construct this metadata. Step 4B constructors do
 not reinterpret or normalize supplied `&str` content.
 
-## Mutation boundary
+## Transaction mutation boundary
 
-Step 4B contains one crate-private replacement primitive. It validates the
-complete UTF-8 byte span before mutation, performs exact byte-to-char mapping,
-and increments `DocumentRevision` exactly once for a changed replacement.
-Identical replacement text and empty-with-empty insertion are no-ops and keep
-the revision. Invalid edits leave both text and revision unchanged.
+Step 4C makes `DocumentBuffer::apply_transaction()` the only public entry for
+committed forward text mutation. Source Editor, Rich Editor, image commands,
+ordinary input, formatting, paste, and merge all submit the same
+revision-guarded `EditTransaction` value. Its `EditKind` describes intent but
+does not select another editing engine.
 
-The primitive is intentionally not public. Step 4C will layer validated
-transactions, anchor transformation, and unified undo/redo over it and become
-the public mutation path. Step 4B does not implement transactions, undo/redo,
-anchor migration, composition, dirty/save-point state, file I/O, recovery,
-Markdown parsing, or GPUI integration.
+All `TextEdit` ranges are exact UTF-8 spans in the same pre-transaction state.
+Overlap and any shared start coordinate are rejected. Application filters
+content-identical no-ops, builds a shared Rope candidate, applies changed edits
+from right to left, validates the requested post-edit directional selection,
+then publishes Rope, revision, committed content-state identity, and history
+together. Any error leaves text, revision, dirty state, Undo, and Redo
+unchanged. A content no-op does not advance revision, create history, or clear
+Redo.
+
+The Step 4B `replace_primitive` foundation remains crate-private. Ropey also
+remains private. No Editor, Markdown, Workspace, FFI, or UI caller can bypass
+the transaction/history/composition invariants or depend on the concrete Rope
+implementation.
+
+## Anchors, selections, and history
+
+`TextAnchor::transformed_by()` defines checked bias behavior for one
+replacement. At an insertion point, `Before` remains before inserted bytes and
+`After` follows them. For a non-empty replacement, a start/interior anchor
+resolves to the corresponding new edge according to bias, the old exclusive
+end maps to the new exclusive end, and later positions shift by the exact byte
+delta.
+
+`TransactionOutcome` and `HistoryOutcome` return an `AnchorTransform` built
+from actual changed edit geometry. It migrates anchors or both selection
+endpoints without losing anchor/head direction or bias. `DocumentBuffer` does
+not own an editor's current selection or a global anchor registry; callers
+submit full before/after selections and apply the returned transform to their
+durable anchors.
+
+The document owns one `UndoHistory`. Each entry retains only affected deleted
+and inserted UTF-8 fragments, geometry, selection values, kind, group, and
+logical state identity—not a materialized document or Rope snapshot. Undo and
+Redo verify the live fragments, replay atomically, and restore the recorded
+directional selection independently of the view's current caret. Adjacent
+transactions with the same explicit `TransactionGroup` form one stack unit.
+New changed input clears Redo; rejected and no-op input does not.
+
+## Dirty state and composition
+
+Dirty state compares an opaque, branch-unique committed content-state identity
+with a document-bound `DocumentSavePoint`, not a boolean or revision number.
+`snapshot_for_save()` atomically captures an immutable snapshot and its exact
+save candidate, then closes transaction grouping before background I/O begins.
+After durable persistence, `acknowledge_saved()` marks only that captured state:
+later edits remain dirty, Undo can return to the persisted state, and a save
+point issued by another document is rejected. `mark_saved()` remains a
+synchronous convenience for callers that have already persisted the current
+committed state.
+
+Input-method composition is the only public transient mutation path.
+`begin_composition()` and `update_composition()` install marked text without
+history. Empty marked text cancels an active composition and is ignored while
+idle. An unmark signal reports an ambiguous state instead of guessing commit
+versus cancel. `commit_composition()` records at most one original-to-final
+history transaction, while `cancel_composition()` restores the exact original
+fragment and selection without adding history or clearing Redo. During
+composition, ordinary transactions, Undo/Redo, `mark_saved()`,
+`snapshot_for_save()`, and `committed_snapshot()` are rejected.
+Transient/cancel outcomes keep Markdown parse and autosave gates closed; only
+committed outcomes open them.
+
+The full integration contract, complexity notes, and examples are in
+`docs/TRANSACTIONS_AND_UNDO.md`. Step 4D remains responsible for file byte
+decoding, BOM handling, line-ending detection, atomic save, external-change
+handling, and recovery. It must persist the immutable snapshot returned by
+`snapshot_for_save()` and acknowledge that exact candidate only after durable
+persistence succeeds.

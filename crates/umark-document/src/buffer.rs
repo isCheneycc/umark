@@ -2,12 +2,20 @@
 
 use ropey::{Rope, RopeSlice};
 
+use crate::anchor::AnchorTransform;
 use crate::encoding::DocumentMetadata;
 use crate::line_ending::LineEnding;
 use crate::offset::{
     CharOffset, DocumentError, LineIndex, OffsetEncoding, Utf8Offset, Utf16Offset,
 };
+use crate::selection::Selection;
 use crate::span::SourceSpan;
+use crate::transaction::{
+    AppliedEdit, AppliedTransaction, CompositionTransaction, CompositionUnmarkOutcome, EditKind,
+    EditTransaction, HistoryDirection, HistoryOutcome, HistoryOutcomeParts, TextEdit,
+    TransactionError, TransactionOutcome, TransactionOutcomeParts, TransientEdit,
+};
+use crate::undo::{DocumentSavePoint, HistoryEntry, UndoHistory};
 
 /// A monotonically increasing version of a document's text.
 ///
@@ -29,6 +37,13 @@ impl DocumentRevision {
     fn checked_next(self) -> Result<Self, DocumentError> {
         self.0
             .checked_add(1)
+            .map(Self)
+            .ok_or(DocumentError::RevisionExhausted { current: self.0 })
+    }
+
+    fn checked_advance(self, steps: u64) -> Result<Self, DocumentError> {
+        self.0
+            .checked_add(steps)
             .map(Self)
             .ok_or(DocumentError::RevisionExhausted { current: self.0 })
     }
@@ -91,6 +106,9 @@ pub struct DocumentBuffer {
     rope: Rope,
     revision: DocumentRevision,
     metadata: DocumentMetadata,
+    history: UndoHistory,
+    saved_state: DocumentSavePoint,
+    composition: Option<CompositionTransaction>,
 }
 
 impl Default for DocumentBuffer {
@@ -121,10 +139,15 @@ impl DocumentBuffer {
     /// not transform the text. File BOM stripping belongs to Step 4D.
     #[must_use]
     pub fn from_text_with_metadata(text: &str, metadata: DocumentMetadata) -> Self {
+        let history = UndoHistory::new();
+        let saved_state = history.save_point();
         Self {
             rope: Rope::from_str(text),
             revision: DocumentRevision::INITIAL,
             metadata,
+            history,
+            saved_state,
+            composition: None,
         }
     }
 
@@ -276,6 +299,726 @@ impl DocumentBuffer {
         line_content_span(&self.rope, line)
     }
 
+    /// Returns read-only undo/redo availability and stack-unit counts.
+    #[must_use]
+    pub const fn undo_history(&self) -> &UndoHistory {
+        &self.history
+    }
+
+    /// Reports whether a committed edit can be undone.
+    #[must_use]
+    pub fn can_undo(&self) -> bool {
+        self.history.can_undo()
+    }
+
+    /// Reports whether a reverted edit can be redone.
+    #[must_use]
+    pub fn can_redo(&self) -> bool {
+        self.history.can_redo()
+    }
+
+    /// Reports whether committed content differs from the current save point.
+    ///
+    /// Revision numbers are deliberately not used for this decision: replay
+    /// and cancelled composition can advance a revision while returning to
+    /// the exact saved content state.
+    #[must_use]
+    pub fn is_dirty(&self) -> bool {
+        self.history.is_dirty(&self.saved_state)
+    }
+
+    /// Marks the current committed content state as saved.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransactionError::CompositionInProgress`] while marked text
+    /// is active, because transient bytes must never become a save point.
+    pub fn mark_saved(&mut self) -> Result<DocumentSavePoint, TransactionError> {
+        self.ensure_no_composition("mark saved")?;
+        let point = self.history.save_point();
+        self.acknowledge_saved(&point)?;
+        Ok(point)
+    }
+
+    /// Returns the save point against which [`Self::is_dirty`] is evaluated.
+    #[must_use]
+    pub fn save_point(&self) -> DocumentSavePoint {
+        self.saved_state.clone()
+    }
+
+    /// Captures committed bytes and their exact save candidate together.
+    ///
+    /// A background writer must retain the returned candidate and pass it to
+    /// [`Self::acknowledge_saved`] only after those snapshot bytes are safely
+    /// stored. If editing continues during I/O, acknowledging the older point
+    /// leaves the newer document dirty. Capture immediately closes the current
+    /// transaction group so Undo can always return to the candidate state if
+    /// the write succeeds later.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransactionError::CompositionInProgress`] while marked text
+    /// is active, so transient bytes cannot enter a file write.
+    pub fn snapshot_for_save(
+        &mut self,
+    ) -> Result<(DocumentSnapshot, DocumentSavePoint), TransactionError> {
+        self.ensure_no_composition("capture save snapshot")?;
+        let snapshot = self.snapshot();
+        let point = self.history.save_point();
+        self.history.break_grouping();
+        Ok((snapshot, point))
+    }
+
+    /// Acknowledges that one previously captured save candidate reached
+    /// durable storage.
+    ///
+    /// This never samples the document's current state. A candidate captured
+    /// before later edits therefore cannot incorrectly mark those edits clean.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransactionError::SavePointDocumentMismatch`] when the point
+    /// came from another document.
+    pub fn acknowledge_saved(&mut self, point: &DocumentSavePoint) -> Result<(), TransactionError> {
+        self.history.validate_save_point(point)?;
+        self.saved_state = point.clone();
+        self.history.break_grouping();
+        Ok(())
+    }
+
+    /// Returns the active composition state, when marked text is present.
+    #[must_use]
+    pub const fn composition(&self) -> Option<&CompositionTransaction> {
+        self.composition.as_ref()
+    }
+
+    /// Records an unmark signal without guessing commit or cancellation.
+    ///
+    /// An active composition remains active and is reported as ambiguous.
+    /// Only [`Self::commit_composition`], [`Self::cancel_composition`], or an
+    /// empty marked-text update may resolve it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransactionError::StaleRevision`] when the platform signal
+    /// was prepared against older marked text.
+    pub fn unmark_composition(
+        &self,
+        expected_revision: DocumentRevision,
+    ) -> Result<CompositionUnmarkOutcome, TransactionError> {
+        self.ensure_revision(expected_revision)?;
+        Ok(if self.composition.is_some() {
+            CompositionUnmarkOutcome::Ambiguous
+        } else {
+            CompositionUnmarkOutcome::Inactive
+        })
+    }
+
+    /// Creates a snapshot only when the rope contains committed content.
+    ///
+    /// Background Markdown parsing and autosave should use this boundary, not
+    /// [`Self::snapshot`], so transient input-method text cannot be published
+    /// as a committed document state.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransactionError::CompositionInProgress`] while marked text
+    /// is active.
+    pub fn committed_snapshot(&self) -> Result<DocumentSnapshot, TransactionError> {
+        self.ensure_no_composition("create committed snapshot")?;
+        Ok(self.snapshot())
+    }
+
+    /// Begins an input-method composition with one transient marked-text edit.
+    ///
+    /// The affected original fragment and full directional selection are
+    /// retained without entering undo history. A changed update reserves
+    /// enough revision space for an explicit commit or cancel. An empty
+    /// no-active marked-text callback is an explicit ignored no-op.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an existing composition, a stale revision,
+    /// invalid UTF-8 range or selection, or insufficient revision space. No
+    /// error changes document state.
+    pub fn begin_composition(
+        &mut self,
+        edit: TransientEdit,
+        selection_before: Selection,
+    ) -> Result<TransactionOutcome, TransactionError> {
+        if self.composition.is_some() {
+            return Err(TransactionError::CompositionAlreadyActive);
+        }
+
+        let (edit, selection_after, expected_revision) = edit.into_parts();
+        self.ensure_revision(expected_revision)?;
+        validate_selection(&self.rope, selection_before)?;
+        if edit.replacement().is_empty() {
+            return Ok(TransactionOutcome::new(TransactionOutcomeParts {
+                changed: false,
+                committed_to_history: false,
+                changed_edit_count: 0,
+                revision_before: self.revision,
+                revision_after: self.revision,
+                selection_before,
+                selection_after: selection_before,
+                anchor_transform: AnchorTransform::identity(),
+            }));
+        }
+        let range = edit.range();
+        let original_text = slice_to_string(&self.rope, range)?;
+        let replacement_len = edit.replacement_len_bytes();
+        let current_end = range.start().get().checked_add(replacement_len).ok_or(
+            TransactionError::CoordinateOverflow {
+                range,
+                replacement_len_bytes: replacement_len,
+            },
+        )?;
+        let current_range = SourceSpan::try_new(range.start(), Utf8Offset::new(current_end))?;
+        if original_text != edit.replacement() {
+            self.revision.checked_advance(2)?;
+        }
+
+        let revision_before = self.revision;
+        let (_, current_text) = edit.into_parts();
+        let (candidate, outcome) =
+            replaced_rope_candidate(&self.rope, self.revision, range, &current_text)?;
+        validate_selection(&candidate, selection_after)?;
+        let revision_after = outcome.after_revision();
+        let composition = CompositionTransaction::begin(
+            range,
+            original_text,
+            current_range,
+            current_text,
+            selection_before,
+            selection_after,
+            revision_before,
+            revision_after,
+        );
+
+        self.rope = candidate;
+        self.revision = revision_after;
+        self.composition = Some(composition);
+        Ok(TransactionOutcome::new(TransactionOutcomeParts {
+            changed: outcome.is_changed(),
+            committed_to_history: false,
+            changed_edit_count: usize::from(outcome.is_changed()),
+            revision_before,
+            revision_after,
+            selection_before,
+            selection_after,
+            anchor_transform: anchor_transform_for_primitive(outcome, range, replacement_len),
+        }))
+    }
+
+    /// Replaces the current marked range without committing undo history.
+    /// An empty marked-text update cancels an active composition; without an
+    /// active composition it is an ignored no-op. This preserves the verified
+    /// macOS input-state behavior without making empty text a committed edit.
+    ///
+    /// # Errors
+    ///
+    /// The request must target the exact active marked span and current
+    /// revision. Failures are atomic and leave the active composition intact.
+    pub fn update_composition(
+        &mut self,
+        edit: TransientEdit,
+    ) -> Result<TransactionOutcome, TransactionError> {
+        let (edit, selection_after, expected_revision) = edit.into_parts();
+        self.ensure_revision(expected_revision)?;
+        if edit.replacement().is_empty() {
+            if self.composition.is_some() {
+                return self.cancel_composition(expected_revision);
+            }
+            validate_selection(&self.rope, selection_after)?;
+            return Ok(TransactionOutcome::new(TransactionOutcomeParts {
+                changed: false,
+                committed_to_history: false,
+                changed_edit_count: 0,
+                revision_before: self.revision,
+                revision_after: self.revision,
+                selection_before: selection_after,
+                selection_after,
+                anchor_transform: AnchorTransform::identity(),
+            }));
+        }
+        let composition = self
+            .composition
+            .as_ref()
+            .ok_or(TransactionError::NoActiveComposition)?;
+        let range = edit.range();
+        if range != composition.current_range() {
+            return Err(TransactionError::CompositionRangeMismatch {
+                active: composition.current_range(),
+                requested: range,
+            });
+        }
+        ensure_fragment(&self.rope, range, composition.current_text(), 0)?;
+        let selection_before = composition.selection_current();
+        let replacement_len = edit.replacement_len_bytes();
+        let current_end = range.start().get().checked_add(replacement_len).ok_or(
+            TransactionError::CoordinateOverflow {
+                range,
+                replacement_len_bytes: replacement_len,
+            },
+        )?;
+        let current_range = SourceSpan::try_new(range.start(), Utf8Offset::new(current_end))?;
+        if composition.current_text() != edit.replacement() {
+            self.revision.checked_advance(2)?;
+        }
+
+        let revision_before = self.revision;
+        let (_, current_text) = edit.into_parts();
+        let (candidate, outcome) =
+            replaced_rope_candidate(&self.rope, self.revision, range, &current_text)?;
+        validate_selection(&candidate, selection_after)?;
+        let revision_after = outcome.after_revision();
+
+        let composition = self
+            .composition
+            .as_mut()
+            .ok_or(TransactionError::NoActiveComposition)?;
+        composition.update(current_range, current_text, selection_after, revision_after);
+        self.rope = candidate;
+        self.revision = revision_after;
+        Ok(TransactionOutcome::new(TransactionOutcomeParts {
+            changed: outcome.is_changed(),
+            committed_to_history: false,
+            changed_edit_count: usize::from(outcome.is_changed()),
+            revision_before,
+            revision_after,
+            selection_before,
+            selection_after,
+            anchor_transform: anchor_transform_for_primitive(outcome, range, replacement_len),
+        }))
+    }
+
+    /// Commits the active composition as one original-to-final transaction.
+    ///
+    /// All prior marked-text updates remain transient. If final committed text
+    /// differs from the original fragment, exactly one history transaction is
+    /// recorded even when the final marked update already installed those
+    /// bytes. Returning to the original bytes creates no history and preserves
+    /// redo.
+    ///
+    /// # Errors
+    ///
+    /// The final edit must target the exact current marked range and revision.
+    /// Validation, content-state allocation, and candidate mutation complete
+    /// before visible document state changes.
+    pub fn commit_composition(
+        &mut self,
+        edit: TransientEdit,
+    ) -> Result<TransactionOutcome, TransactionError> {
+        let (edit, selection_after, expected_revision) = edit.into_parts();
+        self.ensure_revision(expected_revision)?;
+        let composition = self
+            .composition
+            .as_ref()
+            .ok_or(TransactionError::NoActiveComposition)?;
+        let range = edit.range();
+        if range != composition.current_range() {
+            return Err(TransactionError::CompositionRangeMismatch {
+                active: composition.current_range(),
+                requested: range,
+            });
+        }
+        ensure_fragment(&self.rope, range, composition.current_text(), 0)?;
+        let selection_before = composition.selection_current();
+        let original_range = composition.original_range();
+        let final_len = edit.replacement_len_bytes();
+        let final_end = original_range.start().get().checked_add(final_len).ok_or(
+            TransactionError::CoordinateOverflow {
+                range: original_range,
+                replacement_len_bytes: final_len,
+            },
+        )?;
+        let final_range = SourceSpan::try_new(original_range.start(), Utf8Offset::new(final_end))?;
+        let net_changed = composition.original_text() != edit.replacement();
+        let revision_before = self.revision;
+        let (_, final_text) = edit.into_parts();
+        let (candidate, primitive) =
+            replaced_rope_candidate(&self.rope, self.revision, range, &final_text)?;
+        validate_selection(&candidate, selection_after)?;
+        let revision_after = primitive.after_revision();
+
+        if !net_changed {
+            self.rope = candidate;
+            self.revision = revision_after;
+            self.composition = None;
+            return Ok(TransactionOutcome::new(TransactionOutcomeParts {
+                changed: primitive.is_changed(),
+                committed_to_history: false,
+                changed_edit_count: usize::from(primitive.is_changed()),
+                revision_before,
+                revision_after,
+                selection_before,
+                selection_after,
+                anchor_transform: anchor_transform_for_primitive(primitive, range, final_len),
+            }));
+        }
+
+        let state_before = self.history.current_state();
+        let state_after = self.history.allocate_state()?;
+        let composition = self
+            .composition
+            .take()
+            .ok_or(TransactionError::NoActiveComposition)?;
+        let composition = composition.into_parts();
+        let applied_edit = AppliedEdit::new(
+            composition.original_range,
+            final_range,
+            composition.original_text,
+            final_text,
+            0,
+        );
+        let applied = AppliedTransaction::new(
+            vec![applied_edit].into_boxed_slice(),
+            composition.selection_before,
+            selection_after,
+            EditKind::CompositionCommit,
+            None,
+            state_before,
+            state_after,
+        );
+        self.history.record_new(applied)?;
+        self.rope = candidate;
+        self.revision = revision_after;
+
+        Ok(TransactionOutcome::new(TransactionOutcomeParts {
+            changed: primitive.is_changed(),
+            committed_to_history: true,
+            changed_edit_count: usize::from(primitive.is_changed()),
+            revision_before,
+            revision_after,
+            selection_before,
+            selection_after,
+            anchor_transform: anchor_transform_for_primitive(primitive, range, final_len),
+        }))
+    }
+
+    /// Cancels marked text, restoring the exact original fragment and
+    /// selection without adding or clearing history.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a stale revision, missing composition, mismatched
+    /// live fragment, or exhausted revision. Failure preserves the active
+    /// composition and every document state field.
+    pub fn cancel_composition(
+        &mut self,
+        expected_revision: DocumentRevision,
+    ) -> Result<TransactionOutcome, TransactionError> {
+        self.ensure_revision(expected_revision)?;
+        let composition = self
+            .composition
+            .as_ref()
+            .ok_or(TransactionError::NoActiveComposition)?;
+        ensure_fragment(
+            &self.rope,
+            composition.current_range(),
+            composition.current_text(),
+            0,
+        )?;
+        let selection_before = composition.selection_current();
+        let selection_after = composition.selection_before();
+        let current_range = composition.current_range();
+        let replacement_len = composition.original_text().len();
+        let revision_before = self.revision;
+        let (candidate, outcome) = replaced_rope_candidate(
+            &self.rope,
+            self.revision,
+            current_range,
+            composition.original_text(),
+        )?;
+        validate_selection(&candidate, selection_after)?;
+
+        self.rope = candidate;
+        self.revision = outcome.after_revision();
+        self.composition = None;
+        Ok(TransactionOutcome::new(TransactionOutcomeParts {
+            changed: outcome.is_changed(),
+            committed_to_history: false,
+            changed_edit_count: usize::from(outcome.is_changed()),
+            revision_before,
+            revision_after: outcome.after_revision(),
+            selection_before,
+            selection_after,
+            anchor_transform: anchor_transform_for_primitive(
+                outcome,
+                current_range,
+                replacement_len,
+            ),
+        }))
+    }
+
+    /// Applies one revision-guarded, non-overlapping edit transaction.
+    ///
+    /// Every range is interpreted in the document coordinates that existed at
+    /// `transaction.expected_revision()`. The complete operation is validated
+    /// and applied to a shared Rope candidate before document state or history
+    /// changes. Changed edits are replayed from right to left, so callers may
+    /// submit them in any order without rebasing later coordinates.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`TransactionError`] for stale revisions, invalid UTF-8
+    /// boundaries, invalid selections, history state mismatch, revision or
+    /// content-state exhaustion, or an active input-method composition. Every
+    /// error leaves text, revision, dirty state, and both history stacks
+    /// unchanged.
+    pub fn apply_transaction(
+        &mut self,
+        transaction: EditTransaction,
+    ) -> Result<TransactionOutcome, TransactionError> {
+        self.ensure_no_composition("apply transaction")?;
+        let parts = transaction.into_parts();
+        self.ensure_revision(parts.expected_revision)?;
+        validate_selection(&self.rope, parts.selection_before)?;
+
+        let revision_before = self.revision;
+        let applied_edits = prepare_applied_edits(&self.rope, parts.edits, parts.original_indices)?;
+
+        if applied_edits.is_empty() {
+            validate_selection(&self.rope, parts.selection_after)?;
+            return Ok(TransactionOutcome::new(TransactionOutcomeParts {
+                changed: false,
+                committed_to_history: false,
+                changed_edit_count: 0,
+                revision_before,
+                revision_after: revision_before,
+                selection_before: parts.selection_before,
+                selection_after: parts.selection_after,
+                anchor_transform: AnchorTransform::identity(),
+            }));
+        }
+
+        let (candidate, revision_after) =
+            apply_forward_edits(&self.rope, self.revision, &applied_edits)?;
+        validate_selection(&candidate, parts.selection_after)?;
+
+        let state_before = self.history.current_state();
+        let state_after = self.history.allocate_state()?;
+        let changed_edit_count = applied_edits.len();
+        let anchor_transform = AnchorTransform::from_replacements(
+            applied_edits
+                .iter()
+                .rev()
+                .map(|edit| (edit.before_range(), edit.inserted_text().len())),
+        );
+        let applied = AppliedTransaction::new(
+            applied_edits.into_boxed_slice(),
+            parts.selection_before,
+            parts.selection_after,
+            parts.kind,
+            parts.group,
+            state_before,
+            state_after,
+        );
+        self.history.record_new(applied)?;
+        self.rope = candidate;
+        self.revision = revision_after;
+
+        Ok(TransactionOutcome::new(TransactionOutcomeParts {
+            changed: true,
+            committed_to_history: true,
+            changed_edit_count,
+            revision_before,
+            revision_after,
+            selection_before: parts.selection_before,
+            selection_after: parts.selection_after,
+            anchor_transform,
+        }))
+    }
+
+    /// Reverts the latest undo stack unit and returns its recorded selection.
+    ///
+    /// The operation never reads a view's current caret. The returned
+    /// selection is the exact directional, bias-preserving value captured
+    /// before the committed transaction or transaction group.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error without changing the document or history if recorded
+    /// state or affected bytes no longer match, a revision is exhausted, or a
+    /// composition is active.
+    pub fn undo(&mut self) -> Result<Option<HistoryOutcome>, TransactionError> {
+        self.replay_history(HistoryDirection::Undo)
+    }
+
+    /// Reapplies the latest redo stack unit exactly as originally committed.
+    ///
+    /// # Errors
+    ///
+    /// Uses the same atomic validation as [`Self::undo`] and rejects replay
+    /// while a composition is active.
+    pub fn redo(&mut self) -> Result<Option<HistoryOutcome>, TransactionError> {
+        self.replay_history(HistoryDirection::Redo)
+    }
+
+    fn replay_history(
+        &mut self,
+        direction: HistoryDirection,
+    ) -> Result<Option<HistoryOutcome>, TransactionError> {
+        self.ensure_no_composition(match direction {
+            HistoryDirection::Undo => "undo",
+            HistoryDirection::Redo => "redo",
+        })?;
+
+        let entry = match direction {
+            HistoryDirection::Undo => self.history.take_undo(),
+            HistoryDirection::Redo => self.history.take_redo(),
+        };
+        let Some(entry) = entry else {
+            return Ok(None);
+        };
+
+        let result = self.prepare_history_replay(&entry, direction);
+        let (candidate, revision_after, selection_before, selection_after, anchor_transform) =
+            match result {
+                Ok(prepared) => prepared,
+                Err(error) => {
+                    match direction {
+                        HistoryDirection::Undo => self.history.restore_undo(entry),
+                        HistoryDirection::Redo => self.history.restore_redo(entry),
+                    }
+                    return Err(error);
+                }
+            };
+
+        let transaction_count = entry.transaction_count();
+        let changed_edit_count = entry.edit_count();
+        let kind = entry.primary_kind();
+        let revision_before = self.revision;
+        match direction {
+            HistoryDirection::Undo => self.history.commit_undo(entry)?,
+            HistoryDirection::Redo => self.history.commit_redo(entry)?,
+        }
+        self.rope = candidate;
+        self.revision = revision_after;
+
+        Ok(Some(HistoryOutcome::new(HistoryOutcomeParts {
+            direction,
+            kind,
+            transaction_count,
+            changed_edit_count,
+            revision_before,
+            revision_after,
+            selection_before,
+            selection_after,
+            anchor_transform,
+        })))
+    }
+
+    fn prepare_history_replay(
+        &self,
+        entry: &HistoryEntry,
+        direction: HistoryDirection,
+    ) -> Result<
+        (
+            Rope,
+            DocumentRevision,
+            Selection,
+            Selection,
+            AnchorTransform,
+        ),
+        TransactionError,
+    > {
+        let state_matches = match direction {
+            HistoryDirection::Undo => entry.state_after() == self.history.current_state(),
+            HistoryDirection::Redo => entry.state_before() == self.history.current_state(),
+        };
+        if !state_matches {
+            return Err(TransactionError::HistoryStateMismatch);
+        }
+
+        let selection_before = match direction {
+            HistoryDirection::Undo => entry.selection_after(),
+            HistoryDirection::Redo => entry.selection_before(),
+        };
+        let selection_after = match direction {
+            HistoryDirection::Undo => entry.selection_before(),
+            HistoryDirection::Redo => entry.selection_after(),
+        };
+
+        let mut candidate = self.rope.clone();
+        let mut revision = self.revision;
+        let mut replacements = Vec::with_capacity(entry.edit_count());
+        match direction {
+            HistoryDirection::Undo => {
+                for transaction in entry.transactions_reverse() {
+                    for edit in transaction.edits().iter().rev() {
+                        ensure_fragment(
+                            &candidate,
+                            edit.after_range(),
+                            edit.inserted_text(),
+                            edit.original_index(),
+                        )?;
+                        let (next, outcome) = replaced_rope_candidate(
+                            &candidate,
+                            revision,
+                            edit.after_range(),
+                            edit.deleted_text(),
+                        )?;
+                        ensure_history_edit_changed(outcome)?;
+                        replacements.push((edit.after_range(), edit.deleted_text().len()));
+                        candidate = next;
+                        revision = outcome.after_revision();
+                    }
+                }
+            }
+            HistoryDirection::Redo => {
+                for transaction in entry.transactions_forward() {
+                    for edit in transaction.edits().iter().rev() {
+                        ensure_fragment(
+                            &candidate,
+                            edit.before_range(),
+                            edit.deleted_text(),
+                            edit.original_index(),
+                        )?;
+                        let (next, outcome) = replaced_rope_candidate(
+                            &candidate,
+                            revision,
+                            edit.before_range(),
+                            edit.inserted_text(),
+                        )?;
+                        ensure_history_edit_changed(outcome)?;
+                        replacements.push((edit.before_range(), edit.inserted_text().len()));
+                        candidate = next;
+                        revision = outcome.after_revision();
+                    }
+                }
+            }
+        }
+        validate_selection(&candidate, selection_after)?;
+        Ok((
+            candidate,
+            revision,
+            selection_before,
+            selection_after,
+            AnchorTransform::from_replacements(replacements),
+        ))
+    }
+
+    fn ensure_revision(&self, expected: DocumentRevision) -> Result<(), TransactionError> {
+        if expected == self.revision {
+            Ok(())
+        } else {
+            Err(TransactionError::StaleRevision {
+                expected,
+                actual: self.revision,
+            })
+        }
+    }
+
+    fn ensure_no_composition(&self, operation: &'static str) -> Result<(), TransactionError> {
+        if self.composition.is_none() {
+            Ok(())
+        } else {
+            Err(TransactionError::CompositionInProgress { operation })
+        }
+    }
+
     /// Replaces a UTF-8 span as the raw mutation foundation for Step 4C.
     ///
     /// This method is deliberately crate-private. It validates the complete
@@ -290,38 +1033,13 @@ impl DocumentBuffer {
         span: SourceSpan,
         replacement: &str,
     ) -> Result<PrimitiveEditOutcome, DocumentError> {
-        let (start_char, end_char) = validate_span(&self.rope, span)?;
-        let current =
-            self.rope
-                .get_slice(start_char..end_char)
-                .ok_or(DocumentError::BackendInvariant {
-                    operation: "read validated replacement span",
-                })?;
-
-        if current == replacement {
-            return Ok(PrimitiveEditOutcome::unchanged(self.revision));
+        let (next_rope, outcome) =
+            replaced_rope_candidate(&self.rope, self.revision, span, replacement)?;
+        if outcome.is_changed() {
+            self.rope = next_rope;
+            self.revision = outcome.after_revision();
         }
-
-        let before_revision = self.revision;
-        let after_revision = before_revision.checked_next()?;
-        let mut next_rope = self.rope.clone();
-
-        map_backend(
-            next_rope.try_remove(start_char..end_char),
-            "remove validated replacement span",
-        )?;
-        map_backend(
-            next_rope.try_insert(start_char, replacement),
-            "insert replacement text",
-        )?;
-
-        self.rope = next_rope;
-        self.revision = after_revision;
-
-        Ok(PrimitiveEditOutcome::changed(
-            before_revision,
-            after_revision,
-        ))
+        Ok(outcome)
     }
 }
 
@@ -471,6 +1189,184 @@ impl DocumentSnapshot {
     pub fn line_content_span(&self, line: LineIndex) -> Result<SourceSpan, DocumentError> {
         line_content_span(&self.rope, line)
     }
+}
+
+fn validate_selection(rope: &Rope, selection: Selection) -> Result<(), DocumentError> {
+    utf8_to_char(rope, selection.anchor.offset)?;
+    utf8_to_char(rope, selection.head.offset)?;
+    Ok(())
+}
+
+fn prepare_applied_edits(
+    rope: &Rope,
+    edits: Box<[TextEdit]>,
+    original_indices: Box<[usize]>,
+) -> Result<Vec<AppliedEdit>, TransactionError> {
+    let mut removed_prefix = 0usize;
+    let mut inserted_prefix = 0usize;
+    let mut prepared = Vec::with_capacity(edits.len());
+
+    for (edit, original_index) in edits
+        .into_vec()
+        .into_iter()
+        .zip(original_indices.into_vec())
+    {
+        let before_range = edit.range();
+        let deleted_text = slice_to_string(rope, before_range)?;
+        if deleted_text == edit.replacement() {
+            continue;
+        }
+
+        let replacement_len = edit.replacement_len_bytes();
+        let after_start = before_range
+            .start()
+            .get()
+            .checked_sub(removed_prefix)
+            .and_then(|value| value.checked_add(inserted_prefix))
+            .ok_or(TransactionError::CoordinateOverflow {
+                range: before_range,
+                replacement_len_bytes: replacement_len,
+            })?;
+        let after_end = after_start.checked_add(replacement_len).ok_or(
+            TransactionError::CoordinateOverflow {
+                range: before_range,
+                replacement_len_bytes: replacement_len,
+            },
+        )?;
+        let after_range =
+            SourceSpan::try_new(Utf8Offset::new(after_start), Utf8Offset::new(after_end))?;
+
+        removed_prefix = removed_prefix.checked_add(before_range.len_bytes()).ok_or(
+            TransactionError::CoordinateOverflow {
+                range: before_range,
+                replacement_len_bytes: replacement_len,
+            },
+        )?;
+        inserted_prefix = inserted_prefix.checked_add(replacement_len).ok_or(
+            TransactionError::CoordinateOverflow {
+                range: before_range,
+                replacement_len_bytes: replacement_len,
+            },
+        )?;
+        let (_, inserted_text) = edit.into_parts();
+        prepared.push(AppliedEdit::new(
+            before_range,
+            after_range,
+            deleted_text,
+            inserted_text,
+            original_index,
+        ));
+    }
+
+    Ok(prepared)
+}
+
+fn apply_forward_edits(
+    rope: &Rope,
+    revision: DocumentRevision,
+    edits: &[AppliedEdit],
+) -> Result<(Rope, DocumentRevision), TransactionError> {
+    let mut candidate = rope.clone();
+    let mut next_revision = revision;
+    for edit in edits.iter().rev() {
+        ensure_fragment(
+            &candidate,
+            edit.before_range(),
+            edit.deleted_text(),
+            edit.original_index(),
+        )?;
+        let (next, outcome) = replaced_rope_candidate(
+            &candidate,
+            next_revision,
+            edit.before_range(),
+            edit.inserted_text(),
+        )?;
+        ensure_history_edit_changed(outcome)?;
+        candidate = next;
+        next_revision = outcome.after_revision();
+    }
+    Ok((candidate, next_revision))
+}
+
+fn ensure_fragment(
+    rope: &Rope,
+    range: SourceSpan,
+    expected: &str,
+    edit_index: usize,
+) -> Result<(), TransactionError> {
+    let (start, end) = validate_span(rope, range)?;
+    let current = rope
+        .get_slice(start..end)
+        .ok_or(DocumentError::BackendInvariant {
+            operation: "read transaction fragment",
+        })?;
+    if current == expected {
+        Ok(())
+    } else {
+        Err(TransactionError::HistoryContentMismatch {
+            edit_index,
+            range,
+            expected: expected.to_owned(),
+            actual: materialize_slice(current),
+        })
+    }
+}
+
+fn ensure_history_edit_changed(outcome: PrimitiveEditOutcome) -> Result<(), TransactionError> {
+    if outcome.is_changed() {
+        Ok(())
+    } else {
+        Err(DocumentError::BackendInvariant {
+            operation: "replay a changed transaction fragment",
+        }
+        .into())
+    }
+}
+
+fn anchor_transform_for_primitive(
+    outcome: PrimitiveEditOutcome,
+    range: SourceSpan,
+    replacement_len: usize,
+) -> AnchorTransform {
+    if outcome.is_changed() {
+        AnchorTransform::from_replacements([(range, replacement_len)])
+    } else {
+        AnchorTransform::identity()
+    }
+}
+
+fn replaced_rope_candidate(
+    rope: &Rope,
+    revision: DocumentRevision,
+    span: SourceSpan,
+    replacement: &str,
+) -> Result<(Rope, PrimitiveEditOutcome), DocumentError> {
+    let (start_char, end_char) = validate_span(rope, span)?;
+    let current = rope
+        .get_slice(start_char..end_char)
+        .ok_or(DocumentError::BackendInvariant {
+            operation: "read validated replacement span",
+        })?;
+
+    if current == replacement {
+        return Ok((rope.clone(), PrimitiveEditOutcome::unchanged(revision)));
+    }
+
+    let next_revision = revision.checked_next()?;
+    let mut candidate = rope.clone();
+    map_backend(
+        candidate.try_remove(start_char..end_char),
+        "remove validated replacement span",
+    )?;
+    map_backend(
+        candidate.try_insert(start_char, replacement),
+        "insert replacement text",
+    )?;
+
+    Ok((
+        candidate,
+        PrimitiveEditOutcome::changed(revision, next_revision),
+    ))
 }
 
 fn map_backend<T>(result: ropey::Result<T>, operation: &'static str) -> Result<T, DocumentError> {
@@ -727,6 +1623,7 @@ fn line_content_span(rope: &Rope, line: LineIndex) -> Result<SourceSpan, Documen
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::anchor::{AnchorBias, TextAnchor};
     use crate::encoding::{TextEncoding, Utf8Bom};
 
     fn must_ok<T, E: core::fmt::Debug>(result: Result<T, E>) -> T {
@@ -750,6 +1647,40 @@ mod tests {
         replacement: &str,
     ) -> PrimitiveEditOutcome {
         must_ok(buffer.replace_primitive(span(start, end), replacement))
+    }
+
+    fn collapsed(offset: usize, bias: AnchorBias) -> Selection {
+        Selection::collapsed(TextAnchor::new(Utf8Offset::new(offset), bias))
+    }
+
+    fn transaction(
+        buffer: &DocumentBuffer,
+        edits: Vec<TextEdit>,
+        selection_before: Selection,
+        selection_after: Selection,
+        kind: EditKind,
+    ) -> EditTransaction {
+        must_ok(EditTransaction::try_new(
+            edits,
+            selection_before,
+            selection_after,
+            kind,
+            buffer.revision(),
+        ))
+    }
+
+    fn transient(
+        buffer: &DocumentBuffer,
+        start: usize,
+        end: usize,
+        replacement: &str,
+        selection_after: Selection,
+    ) -> TransientEdit {
+        TransientEdit::new(
+            TextEdit::new(span(start, end), replacement),
+            selection_after,
+            buffer.revision(),
+        )
     }
 
     fn assert_send_sync<T: Send + Sync>() {}
@@ -1178,5 +2109,679 @@ mod tests {
             must_ok(buffer.slice_to_string(span(middle_byte, middle_byte + "中".len()))),
             "中"
         );
+    }
+
+    #[test]
+    fn committed_transaction_undo_and_redo_restore_exact_directional_selections() {
+        let mut buffer = DocumentBuffer::from_text("hello world");
+        let selection_before = Selection::new(
+            TextAnchor::after(Utf8Offset::new(11)),
+            TextAnchor::before(Utf8Offset::new(6)),
+        );
+        let replacement = "中文😀";
+        let selection_after = Selection::new(
+            TextAnchor::after(Utf8Offset::new(6 + replacement.len())),
+            TextAnchor::before(Utf8Offset::new(6)),
+        );
+        let edit = transaction(
+            &buffer,
+            vec![TextEdit::new(span(6, 11), replacement)],
+            selection_before,
+            selection_after,
+            EditKind::Replace,
+        );
+
+        let applied = must_ok(buffer.apply_transaction(edit));
+        assert!(applied.is_changed());
+        assert!(applied.is_committed_to_history());
+        assert_eq!(buffer.materialize_text(), "hello 中文😀");
+        assert_eq!(buffer.undo_history().undo_len(), 1);
+        assert!(buffer.is_dirty());
+
+        let undone = must_ok(buffer.undo());
+        let undone = match undone {
+            Some(value) => value,
+            None => unreachable!("committed transaction must be undoable"),
+        };
+        assert_eq!(undone.direction(), HistoryDirection::Undo);
+        assert_eq!(undone.selection_after(), selection_before);
+        assert!(undone.selection_after().is_reversed());
+        assert_eq!(buffer.materialize_text(), "hello world");
+        assert!(!buffer.is_dirty());
+
+        let redone = must_ok(buffer.redo());
+        let redone = match redone {
+            Some(value) => value,
+            None => unreachable!("undone transaction must be redoable"),
+        };
+        assert_eq!(redone.direction(), HistoryDirection::Redo);
+        assert_eq!(redone.selection_after(), selection_after);
+        assert!(redone.selection_after().is_reversed());
+        assert_eq!(buffer.materialize_text(), "hello 中文😀");
+    }
+
+    #[test]
+    fn unordered_multi_edit_applies_right_to_left_and_undoes_as_one_unit() {
+        let mut buffer = DocumentBuffer::from_text("abcdef");
+        let before = collapsed(0, AnchorBias::Before);
+        let after = collapsed(7, AnchorBias::After);
+        let edit = transaction(
+            &buffer,
+            vec![
+                TextEdit::new(span(4, 6), "XY"),
+                TextEdit::new(span(1, 3), "中"),
+            ],
+            before,
+            after,
+            EditKind::Replace,
+        );
+
+        let outcome = must_ok(buffer.apply_transaction(edit));
+        assert_eq!(outcome.changed_edit_count(), 2);
+        assert_eq!(buffer.revision().get(), 2);
+        assert_eq!(buffer.materialize_text(), "a中dXY");
+        assert_eq!(buffer.undo_history().undo_len(), 1);
+
+        let undo = must_ok(buffer.undo());
+        assert!(undo.is_some());
+        assert_eq!(buffer.materialize_text(), "abcdef");
+        assert_eq!(buffer.revision().get(), 4);
+        let redo = must_ok(buffer.redo());
+        assert!(redo.is_some());
+        assert_eq!(buffer.materialize_text(), "a中dXY");
+        assert_eq!(buffer.revision().get(), 6);
+    }
+
+    #[test]
+    fn adjacent_deletions_with_converged_after_ranges_undo_in_original_order() {
+        let mut buffer = DocumentBuffer::from_text("abcdef");
+        let edit = transaction(
+            &buffer,
+            vec![TextEdit::new(span(1, 3), ""), TextEdit::new(span(3, 5), "")],
+            collapsed(5, AnchorBias::After),
+            collapsed(1, AnchorBias::After),
+            EditKind::Delete,
+        );
+
+        must_ok(buffer.apply_transaction(edit));
+        assert_eq!(buffer.materialize_text(), "af");
+        must_ok(buffer.undo());
+        assert_eq!(buffer.materialize_text(), "abcdef");
+        must_ok(buffer.redo());
+        assert_eq!(buffer.materialize_text(), "af");
+    }
+
+    #[test]
+    fn no_op_transaction_preserves_revision_dirty_state_and_redo() {
+        let mut buffer = DocumentBuffer::from_text("abc");
+        let inserted = transaction(
+            &buffer,
+            vec![TextEdit::new(span(3, 3), "x")],
+            collapsed(3, AnchorBias::Before),
+            collapsed(4, AnchorBias::After),
+            EditKind::Insert,
+        );
+        must_ok(buffer.apply_transaction(inserted));
+        must_ok(buffer.undo());
+        assert!(buffer.can_redo());
+        assert!(!buffer.is_dirty());
+        let revision = buffer.revision();
+
+        let no_op = transaction(
+            &buffer,
+            vec![TextEdit::new(span(0, 3), "abc")],
+            collapsed(0, AnchorBias::Before),
+            collapsed(3, AnchorBias::After),
+            EditKind::Replace,
+        );
+        let outcome = must_ok(buffer.apply_transaction(no_op));
+        assert!(!outcome.is_changed());
+        assert!(!outcome.is_committed_to_history());
+        assert_eq!(buffer.revision(), revision);
+        assert!(buffer.can_redo());
+        assert!(!buffer.is_dirty());
+        assert_eq!(buffer.undo_history().undo_len(), 0);
+    }
+
+    #[test]
+    fn actual_anchor_transform_excludes_content_no_op_edits() {
+        let mut buffer = DocumentBuffer::from_text("abcdef");
+        let request = transaction(
+            &buffer,
+            vec![
+                TextEdit::new(span(1, 3), "bc"),
+                TextEdit::new(span(6, 6), "X"),
+            ],
+            collapsed(2, AnchorBias::After),
+            collapsed(2, AnchorBias::After),
+            EditKind::Replace,
+        );
+        let outcome = must_ok(buffer.apply_transaction(request));
+        let inside_no_op = TextAnchor::after(Utf8Offset::new(2));
+        let migrated = must_ok(outcome.anchor_transform().transform_anchor(inside_no_op));
+
+        assert_eq!(buffer.materialize_text(), "abcdefX");
+        assert_eq!(outcome.changed_edit_count(), 1);
+        assert_eq!(outcome.anchor_transform().len(), 1);
+        assert_eq!(migrated, inside_no_op);
+    }
+
+    #[test]
+    fn invalid_transaction_is_atomic_and_does_not_clear_redo() {
+        let mut buffer = DocumentBuffer::from_text("中😀");
+        let valid = transaction(
+            &buffer,
+            vec![TextEdit::new(span(7, 7), "x")],
+            collapsed(7, AnchorBias::Before),
+            collapsed(8, AnchorBias::After),
+            EditKind::Insert,
+        );
+        must_ok(buffer.apply_transaction(valid));
+        must_ok(buffer.undo());
+        let revision = buffer.revision();
+        assert!(buffer.can_redo());
+
+        let invalid = transaction(
+            &buffer,
+            vec![TextEdit::new(span(1, 3), "x")],
+            collapsed(0, AnchorBias::Before),
+            collapsed(1, AnchorBias::After),
+            EditKind::Replace,
+        );
+        assert!(matches!(
+            buffer.apply_transaction(invalid),
+            Err(TransactionError::Document(
+                DocumentError::InvalidUtf8Boundary { requested: 1, .. }
+            ))
+        ));
+        assert_eq!(buffer.materialize_text(), "中😀");
+        assert_eq!(buffer.revision(), revision);
+        assert!(buffer.can_redo());
+        assert_eq!(buffer.undo_history().undo_len(), 0);
+    }
+
+    #[test]
+    fn history_fragment_mismatch_fails_atomically_and_restores_stack_entry() {
+        let mut buffer = DocumentBuffer::from_text("abc");
+        let edit = transaction(
+            &buffer,
+            vec![TextEdit::new(span(1, 2), "X")],
+            collapsed(1, AnchorBias::Before),
+            collapsed(2, AnchorBias::After),
+            EditKind::Replace,
+        );
+        must_ok(buffer.apply_transaction(edit));
+        replace(&mut buffer, 1, 2, "Y");
+        let revision = buffer.revision();
+
+        assert!(matches!(
+            buffer.undo(),
+            Err(TransactionError::HistoryContentMismatch { edit_index: 0, .. })
+        ));
+        assert_eq!(buffer.materialize_text(), "aYc");
+        assert_eq!(buffer.revision(), revision);
+        assert!(buffer.can_undo());
+        assert!(!buffer.can_redo());
+    }
+
+    #[test]
+    fn explicit_transaction_group_undoes_and_redoes_as_one_stack_unit() {
+        let mut buffer = DocumentBuffer::new();
+        let group = crate::transaction::TransactionGroup::new(42);
+        let first = transaction(
+            &buffer,
+            vec![TextEdit::new(span(0, 0), "a")],
+            collapsed(0, AnchorBias::Before),
+            collapsed(1, AnchorBias::After),
+            EditKind::Insert,
+        )
+        .with_group(group);
+        must_ok(buffer.apply_transaction(first));
+        let second = transaction(
+            &buffer,
+            vec![TextEdit::new(span(1, 1), "b")],
+            collapsed(1, AnchorBias::After),
+            collapsed(2, AnchorBias::After),
+            EditKind::Insert,
+        )
+        .with_group(group);
+        must_ok(buffer.apply_transaction(second));
+
+        assert_eq!(buffer.materialize_text(), "ab");
+        assert_eq!(buffer.undo_history().undo_len(), 1);
+        let undo = match must_ok(buffer.undo()) {
+            Some(value) => value,
+            None => unreachable!("group must be undoable"),
+        };
+        assert_eq!(undo.transaction_count(), 2);
+        assert_eq!(undo.selection_after(), collapsed(0, AnchorBias::Before));
+        assert_eq!(buffer.materialize_text(), "");
+        let redo = match must_ok(buffer.redo()) {
+            Some(value) => value,
+            None => unreachable!("group must be redoable"),
+        };
+        assert_eq!(redo.transaction_count(), 2);
+        assert_eq!(buffer.materialize_text(), "ab");
+    }
+
+    #[test]
+    fn save_point_breaks_explicit_grouping_so_undo_can_return_to_saved_state() {
+        let mut buffer = DocumentBuffer::new();
+        let group = crate::transaction::TransactionGroup::new(9);
+        let first = transaction(
+            &buffer,
+            vec![TextEdit::new(span(0, 0), "a")],
+            collapsed(0, AnchorBias::Before),
+            collapsed(1, AnchorBias::After),
+            EditKind::Insert,
+        )
+        .with_group(group);
+        must_ok(buffer.apply_transaction(first));
+        must_ok(buffer.mark_saved());
+
+        let second = transaction(
+            &buffer,
+            vec![TextEdit::new(span(1, 1), "b")],
+            collapsed(1, AnchorBias::Before),
+            collapsed(2, AnchorBias::After),
+            EditKind::Insert,
+        )
+        .with_group(group);
+        must_ok(buffer.apply_transaction(second));
+        assert_eq!(buffer.undo_history().undo_len(), 2);
+        assert!(buffer.is_dirty());
+
+        must_ok(buffer.undo());
+        assert_eq!(buffer.materialize_text(), "a");
+        assert!(!buffer.is_dirty());
+    }
+
+    #[test]
+    fn save_point_identity_handles_undo_redo_and_branching() {
+        let mut buffer = DocumentBuffer::new();
+        assert!(!buffer.is_dirty());
+        let first = transaction(
+            &buffer,
+            vec![TextEdit::new(span(0, 0), "a")],
+            collapsed(0, AnchorBias::Before),
+            collapsed(1, AnchorBias::After),
+            EditKind::Insert,
+        );
+        must_ok(buffer.apply_transaction(first));
+        assert!(buffer.is_dirty());
+        must_ok(buffer.undo());
+        assert!(!buffer.is_dirty());
+        must_ok(buffer.redo());
+        assert!(buffer.is_dirty());
+        must_ok(buffer.mark_saved());
+        assert!(!buffer.is_dirty());
+
+        must_ok(buffer.undo());
+        assert!(buffer.is_dirty());
+        let branch = transaction(
+            &buffer,
+            vec![TextEdit::new(span(0, 0), "b")],
+            collapsed(0, AnchorBias::Before),
+            collapsed(1, AnchorBias::After),
+            EditKind::Insert,
+        );
+        must_ok(buffer.apply_transaction(branch));
+        assert_eq!(buffer.materialize_text(), "b");
+        assert!(buffer.is_dirty());
+        assert!(!buffer.can_redo());
+    }
+
+    #[test]
+    fn asynchronous_save_acknowledges_the_captured_state_not_later_edits() {
+        let mut buffer = DocumentBuffer::from_text("state A");
+        let (snapshot, candidate) = must_ok(buffer.snapshot_for_save());
+        let later = transaction(
+            &buffer,
+            vec![TextEdit::new(span(6, 7), "B")],
+            collapsed(6, AnchorBias::Before),
+            collapsed(7, AnchorBias::After),
+            EditKind::Replace,
+        );
+        must_ok(buffer.apply_transaction(later));
+        assert_eq!(buffer.materialize_text(), "state B");
+
+        must_ok(buffer.acknowledge_saved(&candidate));
+        assert_eq!(snapshot.materialize_text(), "state A");
+        assert!(buffer.is_dirty());
+
+        let mut other = DocumentBuffer::from_text("other");
+        let (_, foreign) = must_ok(other.snapshot_for_save());
+        let saved_before = buffer.save_point();
+        assert_eq!(
+            buffer.acknowledge_saved(&foreign),
+            Err(TransactionError::SavePointDocumentMismatch)
+        );
+        assert_eq!(buffer.save_point(), saved_before);
+        assert!(buffer.is_dirty());
+    }
+
+    #[test]
+    fn save_snapshot_capture_breaks_grouping_before_background_io() {
+        let mut buffer = DocumentBuffer::new();
+        let group = crate::transaction::TransactionGroup::new(77);
+        let first = transaction(
+            &buffer,
+            vec![TextEdit::new(span(0, 0), "a")],
+            collapsed(0, AnchorBias::Before),
+            collapsed(1, AnchorBias::After),
+            EditKind::Insert,
+        )
+        .with_group(group);
+        must_ok(buffer.apply_transaction(first));
+        let (snapshot, candidate) = must_ok(buffer.snapshot_for_save());
+
+        let second = transaction(
+            &buffer,
+            vec![TextEdit::new(span(1, 1), "b")],
+            collapsed(1, AnchorBias::Before),
+            collapsed(2, AnchorBias::After),
+            EditKind::Insert,
+        )
+        .with_group(group);
+        must_ok(buffer.apply_transaction(second));
+        assert_eq!(buffer.undo_history().undo_len(), 2);
+        must_ok(buffer.acknowledge_saved(&candidate));
+        assert_eq!(snapshot.materialize_text(), "a");
+        assert!(buffer.is_dirty());
+
+        must_ok(buffer.undo());
+        assert_eq!(buffer.materialize_text(), "a");
+        assert!(!buffer.is_dirty());
+    }
+
+    #[test]
+    fn composition_updates_are_transient_and_commit_creates_one_history_item() {
+        let mut buffer = DocumentBuffer::from_text("abc");
+        let prior = transaction(
+            &buffer,
+            vec![TextEdit::new(span(3, 3), "X")],
+            collapsed(3, AnchorBias::Before),
+            collapsed(4, AnchorBias::After),
+            EditKind::Insert,
+        );
+        must_ok(buffer.apply_transaction(prior));
+        must_ok(buffer.undo());
+        assert!(buffer.can_redo());
+        let original_selection = collapsed(1, AnchorBias::After);
+        let first = transient(&buffer, 1, 1, "中", collapsed(4, AnchorBias::After));
+        let begin = must_ok(buffer.begin_composition(first, original_selection));
+        assert!(begin.is_changed());
+        assert!(!begin.is_committed_to_history());
+        assert!(!buffer.is_dirty());
+        assert!(!buffer.can_undo());
+        assert!(matches!(
+            buffer.committed_snapshot(),
+            Err(TransactionError::CompositionInProgress { .. })
+        ));
+
+        let second = transient(&buffer, 1, 4, "中文", collapsed(7, AnchorBias::After));
+        must_ok(buffer.update_composition(second));
+        assert_eq!(buffer.materialize_text(), "a中文bc");
+        assert!(!buffer.is_dirty());
+        assert_eq!(buffer.undo_history().undo_len(), 0);
+
+        let commit = transient(&buffer, 1, 7, "中文", collapsed(7, AnchorBias::After));
+        let committed = must_ok(buffer.commit_composition(commit));
+        assert!(!committed.is_changed());
+        assert!(committed.is_committed_to_history());
+        assert!(buffer.composition().is_none());
+        assert!(buffer.is_dirty());
+        assert_eq!(buffer.undo_history().undo_len(), 1);
+        assert!(!buffer.can_redo());
+        assert_eq!(buffer.materialize_text(), "a中文bc");
+
+        let undo = match must_ok(buffer.undo()) {
+            Some(value) => value,
+            None => unreachable!("composition commit must be undoable"),
+        };
+        assert_eq!(undo.selection_after(), original_selection);
+        assert_eq!(buffer.materialize_text(), "abc");
+        assert!(!buffer.is_dirty());
+        must_ok(buffer.redo());
+        assert_eq!(buffer.materialize_text(), "a中文bc");
+    }
+
+    #[test]
+    fn composition_cancel_restores_bytes_selection_and_existing_redo() {
+        let mut buffer = DocumentBuffer::from_text("abc");
+        let committed = transaction(
+            &buffer,
+            vec![TextEdit::new(span(3, 3), "X")],
+            collapsed(3, AnchorBias::Before),
+            collapsed(4, AnchorBias::After),
+            EditKind::Insert,
+        );
+        must_ok(buffer.apply_transaction(committed));
+        must_ok(buffer.undo());
+        assert!(buffer.can_redo());
+        assert!(!buffer.is_dirty());
+
+        let original_selection = Selection::new(
+            TextAnchor::after(Utf8Offset::new(2)),
+            TextAnchor::before(Utf8Offset::new(1)),
+        );
+        let begin = transient(&buffer, 1, 2, "中", collapsed(4, AnchorBias::After));
+        must_ok(buffer.begin_composition(begin, original_selection));
+        let update = transient(&buffer, 1, 4, "😀", collapsed(5, AnchorBias::After));
+        must_ok(buffer.update_composition(update));
+        let cancelled = must_ok(buffer.cancel_composition(buffer.revision()));
+        assert_eq!(cancelled.selection_after(), original_selection);
+        assert_eq!(buffer.materialize_text(), "abc");
+        assert!(buffer.can_redo());
+        assert!(!buffer.can_undo());
+        assert!(!buffer.is_dirty());
+        assert!(buffer.composition().is_none());
+    }
+
+    #[test]
+    fn empty_marked_text_cancels_active_composition_and_is_ignored_when_inactive() {
+        let mut buffer = DocumentBuffer::from_text("abc");
+        assert_eq!(
+            must_ok(buffer.unmark_composition(buffer.revision())),
+            CompositionUnmarkOutcome::Inactive
+        );
+        let original_selection = Selection::new(
+            TextAnchor::after(Utf8Offset::new(2)),
+            TextAnchor::before(Utf8Offset::new(1)),
+        );
+        let ignored = transient(&buffer, 1, 2, "", collapsed(2, AnchorBias::After));
+        let ignored = must_ok(buffer.begin_composition(ignored, original_selection));
+        assert!(!ignored.is_changed());
+        assert_eq!(ignored.selection_after(), original_selection);
+        assert!(buffer.composition().is_none());
+        assert_eq!(buffer.materialize_text(), "abc");
+
+        let begin = transient(&buffer, 1, 2, "中", collapsed(4, AnchorBias::After));
+        must_ok(buffer.begin_composition(begin, original_selection));
+        assert_eq!(
+            must_ok(buffer.unmark_composition(buffer.revision())),
+            CompositionUnmarkOutcome::Ambiguous
+        );
+        assert!(buffer.composition().is_some());
+        let empty = transient(&buffer, 1, 4, "", collapsed(1, AnchorBias::After));
+        let cancelled = must_ok(buffer.update_composition(empty));
+        assert!(cancelled.is_changed());
+        assert_eq!(cancelled.selection_after(), original_selection);
+        assert_eq!(buffer.materialize_text(), "abc");
+        assert!(buffer.composition().is_none());
+        assert!(!buffer.can_undo());
+        assert!(!buffer.is_dirty());
+
+        let inactive = transient(&buffer, 0, 0, "", collapsed(0, AnchorBias::Before));
+        let inactive = must_ok(buffer.update_composition(inactive));
+        assert!(!inactive.is_changed());
+        assert!(!inactive.should_parse());
+        assert_eq!(buffer.materialize_text(), "abc");
+    }
+
+    #[test]
+    fn composition_returning_to_original_text_does_not_pollute_history() {
+        let mut buffer = DocumentBuffer::from_text("abc");
+        let prior = transaction(
+            &buffer,
+            vec![TextEdit::new(span(3, 3), "X")],
+            collapsed(3, AnchorBias::Before),
+            collapsed(4, AnchorBias::After),
+            EditKind::Insert,
+        );
+        must_ok(buffer.apply_transaction(prior));
+        must_ok(buffer.undo());
+        assert!(buffer.can_redo());
+        let begin = transient(&buffer, 1, 2, "中", collapsed(4, AnchorBias::After));
+        must_ok(buffer.begin_composition(begin, collapsed(1, AnchorBias::Before)));
+        let commit = transient(&buffer, 1, 4, "b", collapsed(2, AnchorBias::After));
+        let outcome = must_ok(buffer.commit_composition(commit));
+
+        assert!(outcome.is_changed());
+        assert!(!outcome.is_committed_to_history());
+        assert_eq!(buffer.materialize_text(), "abc");
+        assert!(!buffer.is_dirty());
+        assert!(!buffer.can_undo());
+        assert!(buffer.can_redo());
+    }
+
+    #[test]
+    fn active_composition_blocks_committed_edit_history_and_save_boundaries() {
+        let mut buffer = DocumentBuffer::from_text("abc");
+        let begin = transient(&buffer, 0, 0, "中", collapsed(3, AnchorBias::After));
+        must_ok(buffer.begin_composition(begin, collapsed(0, AnchorBias::Before)));
+        let ordinary = transaction(
+            &buffer,
+            vec![TextEdit::new(span(0, 0), "x")],
+            collapsed(0, AnchorBias::Before),
+            collapsed(1, AnchorBias::After),
+            EditKind::Insert,
+        );
+
+        assert!(matches!(
+            buffer.apply_transaction(ordinary),
+            Err(TransactionError::CompositionInProgress { .. })
+        ));
+        assert!(matches!(
+            buffer.undo(),
+            Err(TransactionError::CompositionInProgress { .. })
+        ));
+        assert!(matches!(
+            buffer.redo(),
+            Err(TransactionError::CompositionInProgress { .. })
+        ));
+        assert!(matches!(
+            buffer.mark_saved(),
+            Err(TransactionError::CompositionInProgress { .. })
+        ));
+        assert!(matches!(
+            buffer.snapshot_for_save(),
+            Err(TransactionError::CompositionInProgress { .. })
+        ));
+        assert_eq!(buffer.materialize_text(), "中abc");
+    }
+
+    #[test]
+    fn stale_revision_and_revision_exhaustion_leave_transactions_atomic() {
+        let mut stale = DocumentBuffer::from_text("abc");
+        let request = must_ok(EditTransaction::try_new(
+            vec![TextEdit::new(span(0, 1), "x")],
+            collapsed(0, AnchorBias::Before),
+            collapsed(1, AnchorBias::After),
+            EditKind::Replace,
+            DocumentRevision::INITIAL,
+        ));
+        replace(&mut stale, 3, 3, "z");
+        let before = stale.materialize_text();
+        assert!(matches!(
+            stale.apply_transaction(request),
+            Err(TransactionError::StaleRevision { .. })
+        ));
+        assert_eq!(stale.materialize_text(), before);
+        assert!(!stale.can_undo());
+
+        let mut exhausted = DocumentBuffer::from_text("abc");
+        exhausted.revision = DocumentRevision(u64::MAX);
+        let request = transaction(
+            &exhausted,
+            vec![TextEdit::new(span(0, 1), "x")],
+            collapsed(0, AnchorBias::Before),
+            collapsed(1, AnchorBias::After),
+            EditKind::Replace,
+        );
+        assert!(matches!(
+            exhausted.apply_transaction(request),
+            Err(TransactionError::Document(
+                DocumentError::RevisionExhausted { .. }
+            ))
+        ));
+        assert_eq!(exhausted.materialize_text(), "abc");
+        assert!(!exhausted.can_undo());
+        assert!(!exhausted.is_dirty());
+
+        let mut multi = DocumentBuffer::from_text("ab");
+        multi.revision = DocumentRevision(u64::MAX - 1);
+        let request = transaction(
+            &multi,
+            vec![
+                TextEdit::new(span(0, 1), "x"),
+                TextEdit::new(span(1, 2), "y"),
+            ],
+            collapsed(0, AnchorBias::Before),
+            collapsed(2, AnchorBias::After),
+            EditKind::Replace,
+        );
+        assert!(matches!(
+            multi.apply_transaction(request),
+            Err(TransactionError::Document(
+                DocumentError::RevisionExhausted { current: u64::MAX }
+            ))
+        ));
+        assert_eq!(multi.materialize_text(), "ab");
+        assert_eq!(multi.revision().get(), u64::MAX - 1);
+        assert!(!multi.can_undo());
+
+        let mut composition = DocumentBuffer::from_text("abc");
+        composition.revision = DocumentRevision(u64::MAX - 1);
+        let begin = transient(&composition, 0, 1, "x", collapsed(1, AnchorBias::After));
+        assert!(matches!(
+            composition.begin_composition(begin, collapsed(0, AnchorBias::Before)),
+            Err(TransactionError::Document(
+                DocumentError::RevisionExhausted { current }
+            )) if current == u64::MAX - 1
+        ));
+        assert_eq!(composition.materialize_text(), "abc");
+        assert!(composition.composition().is_none());
+    }
+
+    #[test]
+    fn ten_megabyte_transaction_retains_only_affected_history_fragments() {
+        const TEN_MIB: usize = 10 * 1024 * 1024;
+        let text = "a".repeat(TEN_MIB);
+        let mut buffer = DocumentBuffer::from_text(&text);
+        drop(text);
+        let snapshot = buffer.snapshot();
+        assert!(buffer.rope.is_instance(&snapshot.rope));
+        let middle = TEN_MIB / 2;
+        let edit = transaction(
+            &buffer,
+            vec![TextEdit::new(span(middle, middle), "中")],
+            collapsed(middle, AnchorBias::Before),
+            collapsed(middle + "中".len(), AnchorBias::After),
+            EditKind::Insert,
+        );
+
+        must_ok(buffer.apply_transaction(edit));
+        assert_eq!(buffer.len_bytes(), TEN_MIB + "中".len());
+        assert_eq!(
+            buffer.undo_history().retained_text_bytes(),
+            Some("中".len())
+        );
+        assert_eq!(snapshot.len_bytes(), TEN_MIB);
+        assert!(!buffer.rope.is_instance(&snapshot.rope));
+        must_ok(buffer.undo());
+        assert_eq!(buffer.len_bytes(), TEN_MIB);
+        must_ok(buffer.redo());
+        assert_eq!(buffer.len_bytes(), TEN_MIB + "中".len());
     }
 }

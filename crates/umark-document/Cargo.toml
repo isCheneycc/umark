@@ -8,5 +8,8 @@ rust-version.workspace = true
 ropey.workspace = true
 thiserror.workspace = true
 
+[dev-dependencies]
+quickcheck.workspace = true
+
 [lints]
 workspace = true

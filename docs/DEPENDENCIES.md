@@ -98,6 +98,25 @@ FFI, and future file services are not coupled to either Ropey package identity.
 Adding Ropey and thiserror to `umark-document` does not alter the direct
 internal dependency graph accepted in ADR 006.
 
+Step 4C also pins `quickcheck` exactly at `1.1.0` with default features
+disabled, solely as an `umark-document` development dependency. It provides
+repeatable property tests for transaction, anchor, selection, and undo/redo
+invariants. It is not a normal or build dependency, is not compiled into
+`umark-document` library artifacts, and does not enter the `umark-ffi` or any
+other release linkage chain. With default features disabled, QuickCheck's
+optional logging and regular-expression integrations are not enabled.
+
+The accepted dependency boundaries are therefore:
+
+```text
+umark-document normal/build dependencies
+├── ropey = 1.6.1
+└── thiserror = 2.0.20
+
+umark-document test-only dependencies
+└── quickcheck = 1.1.0 (default features disabled)
+```
+
 ### Document dependency upgrade procedure
 
 1. Review a stable Ropey release; do not select a beta merely to gain an API.
@@ -114,6 +133,11 @@ internal dependency graph accepted in ADR 006.
 For a `thiserror` update, also verify its matching `thiserror-impl` version,
 license metadata, minimum supported Rust version, generated public errors, and
 the same Workspace and FFI checks.
+
+For a QuickCheck update, keep it test-only, review its feature and transitive
+dependency changes, run the complete document property suite, and confirm with
+Cargo's normal-edge tree that neither `umark-document` production artifacts
+nor the FFI graph acquire the test framework.
 
 ## GPUI Upgrade Procedure
 
