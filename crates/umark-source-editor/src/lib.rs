@@ -14,15 +14,19 @@
 
 pub mod actions;
 pub mod buffer_bridge;
+pub mod clipboard;
+pub mod editing;
 pub mod editor;
 pub mod editor_state;
 pub mod element;
 pub mod events;
+pub mod grapheme;
 pub mod ime_spike;
 pub mod input_handler;
 pub mod input_handler_proof;
 pub mod layout;
 pub mod low_level_input_spike;
+pub mod navigation;
 pub mod selection_geometry;
 pub mod theme;
 

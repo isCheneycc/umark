@@ -2,11 +2,21 @@
 
 ## Current milestone
 
-M0 — Step 6B: document-backed formal Source Editor core — **accepted**
+M0 — Step 6C: grapheme-safe editing, selection, and clipboard — **accepted**
 
 ## Outcome
 
-> **Step 6B ships the formal `SourceEditor`: one injected
+> **Step 6C makes the formal editor grapheme-safe: UAX #29 cluster and word
+> boundaries over a new O(log N) document chunk API, full macOS keyboard
+> navigation (arrows/Home/End/Cmd/Option with desired-x and anchor
+> preservation), cluster-atomic Backspace/Delete through single history
+> units, drag/double/triple-click mouse selection, and atomic Copy/Cut/Paste
+> over an injectable clipboard seam; the full locked quality gate and FFI F1
+> regression passed (114 source-editor tests, 325 workspace tests).**
+
+The prior milestone results remain accepted:
+
+- Step 6B ships the formal `SourceEditor`: one injected
 > `Entity<DocumentBuffer>` as the only text truth, checked UTF-16 bridging,
 > verified IME composition rules over the unified transaction/history layer,
 > a visible-lines-only GPUI viewport, Umark undo/redo actions, and the Step 6A
@@ -47,6 +57,9 @@ The prior milestone results remain accepted:
 
 ## Baseline and locked environment
 
+- Step 6C baseline: `1139416a25686c6486e7c3fc4a901d1672dd0715`.
+- Baseline subject:
+  `feat(source-editor): add document-backed GPUI editor core`.
 - Step 6B baseline: `ddafec7fad8cf2de387d8e7a71721c84a6beaa23`.
 - Baseline subject: `feat(theme): add Umark semantic theme system`.
 - Step 6A baseline: `133cfdae44b8d3cc1d420b807667da2cb0bd3fdd`.
@@ -119,6 +132,19 @@ edge (`umark-ui → umark-document`) so the demo page can create the shared
 buffer entity; ADR-006 and the executable check both reflect it. See
 `docs/SOURCE_EDITOR_CORE.md`, `docs/adr/014-document-backed-source-editor.md`,
 and `docs/STEP_6B_HANDOFF.md`.
+
+## Step 6C grapheme-safe interactions
+
+`umark-source-editor` gained `grapheme.rs` (GraphemeCursor engine fed by the
+new document chunk API), `editing.rs` (cluster-atomic Backspace/Delete as one
+history unit), `navigation.rs` (macOS keyboard matrix over a testable
+`VisualXProvider`), and `clipboard.rs` (staged Cut with write-before-delete
+atomicity, one-transaction Paste, trait-injected platform seam). The
+document core exposes exactly two new methods (`chunk_at_utf8`,
+`chunk_beginning_at_utf8`) and stays Ropey-private. See
+`docs/SOURCE_EDITOR_INTERACTIONS.md`,
+`docs/adr/015-grapheme-selection-and-clipboard.md`, and
+`docs/STEP_6C_HANDOFF.md`.
 
 ## Step 5A renderer-neutral semantic model
 
@@ -368,7 +394,7 @@ standard library only. Comrak remains only through `umark-markdown`,
 `umark-render-model` remains a zero-dependency leaf, and the locked GPUI
 revisions did not move.
 
-The Step 6B FFI rebuild returned exactly `F1`: arm64 static library and Swift
+The Step 6C FFI rebuild returned exactly `F1`: arm64 static library and Swift
 Probe, platform macOS, minos 14.0.
 
 ## Last accepted quality gate
@@ -384,15 +410,20 @@ Probe, platform macOS, minos 14.0.
 | Workspace check | Passed |
 | Rustfmt check | Passed |
 | Workspace Clippy with `-D warnings` | Passed |
-| `cargo test -p umark-source-editor --locked` | 92 passed, 0 failed: 43 preserved spike + 49 formal-editor tests |
+| `cargo test -p umark-source-editor --locked` | 114 passed, 0 failed: 43 spike + Step 6B suite + 22 interaction tests |
+| `cargo tree -p umark-source-editor --locked` | unicode-segmentation pinned to exactly 1.12.0; source-editor only |
 | `cargo test -p umark-theme --locked` | 32 passed, 0 failed + 1 doc-test |
-| Workspace tests | 303 passed, 0 failed + 1 theme doc-test |
+| Workspace tests | 325 passed, 0 failed + 1 theme doc-test |
 | `cargo doc -p umark-theme --no-deps` with `RUSTDOCFLAGS=-D warnings` | Passed |
 | FFI Spike test | Rebuilt and returned exactly `F1` |
 | `git diff --check` | Passed |
 
 ## Documentation
 
+- Editor interactions contract: `docs/SOURCE_EDITOR_INTERACTIONS.md`.
+- Interactions architecture decision:
+  `docs/adr/015-grapheme-selection-and-clipboard.md`.
+- Step 6C completion record: `docs/STEP_6C_HANDOFF.md`.
 - Source Editor core contract: `docs/SOURCE_EDITOR_CORE.md`.
 - Source Editor architecture decision:
   `docs/adr/014-document-backed-source-editor.md`.
@@ -430,15 +461,16 @@ Probe, platform macOS, minos 14.0.
 
 ## Remaining scope boundary
 
-Step 6B deliberately defers keyboard navigation/editing, word movement,
-drag/multi-click selection, clipboard, typing coalescing, horizontal scroll,
-gutter, Find, syntax highlighting, soft wrap, and Page Up/Down to Steps 6C/6D.
-Real-system IME verification is pending manual confirmation. Step 6A limits
-(runtime themes, CSS export, Settings) remain.
+Step 6C deliberately leaves CJK dictionary word grouping, typing coalescing,
+horizontal scrolling, gutter/line numbers, Find/search, syntax highlighting,
+soft wrap, Page Up/Down, and reveal-selection polish to later steps
+(Step 6D covers viewport/search/highlighting). Real-system IME and
+interaction verification remain pending manual confirmation. Earlier step
+limitations remain.
 
 Step 5C limitations (no parse debounce timer, no hard cancellation, no
 production executor, no incremental parsing) remain. The document and disk
 limitations recorded by Steps 4B–4D remain.
 
-Execution continues with **Step 6C: Grapheme-safe editing, Selection, and
-Clipboard** in this run.
+Execution continues with **Step 6D: Viewport, Search, and Tree-sitter
+Markdown Highlighting** in this run.

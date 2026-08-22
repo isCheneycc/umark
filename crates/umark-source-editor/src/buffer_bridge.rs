@@ -27,6 +27,10 @@ pub enum BridgeError {
     Document(DocumentError),
     /// The transaction layer rejected the edit atomically.
     Transaction(TransactionError),
+    /// A grapheme/word cursor could not obtain its bounded context.
+    BoundaryContext(String),
+    /// A clipboard write failed; the document was left untouched.
+    ClipboardWriteFailed(String),
     /// A requested UTF-16 range was reversed after conversion.
     ReversedUtf16Range {
         /// The converted start.
@@ -41,6 +45,12 @@ impl fmt::Display for BridgeError {
         match self {
             Self::Document(error) => error.fmt(formatter),
             Self::Transaction(error) => error.fmt(formatter),
+            Self::BoundaryContext(description) => {
+                write!(formatter, "grapheme context unavailable: {description}")
+            }
+            Self::ClipboardWriteFailed(description) => {
+                write!(formatter, "clipboard write failed: {description}")
+            }
             Self::ReversedUtf16Range { start, end } => {
                 write!(formatter, "reversed UTF-16 range: {start} > {end}")
             }
@@ -59,6 +69,23 @@ impl From<DocumentError> for BridgeError {
 impl From<TransactionError> for BridgeError {
     fn from(error: TransactionError) -> Self {
         Self::Transaction(error)
+    }
+}
+
+impl From<String> for BridgeError {
+    fn from(description: String) -> Self {
+        Self::ClipboardWriteFailed(description)
+    }
+}
+
+impl From<crate::grapheme::BoundaryError> for BridgeError {
+    fn from(error: crate::grapheme::BoundaryError) -> Self {
+        match error {
+            crate::grapheme::BoundaryError::Document(document) => Self::Document(document),
+            crate::grapheme::BoundaryError::Incomplete(description) => {
+                Self::BoundaryContext(description)
+            }
+        }
     }
 }
 

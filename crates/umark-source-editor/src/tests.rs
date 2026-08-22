@@ -33,8 +33,86 @@ use crate::buffer_bridge::{
     self, BridgeError, MarkedFlow, apply_committed_replacement, apply_marked_update,
     commit_active_composition, redo, undo, utf16_range_to_span,
 };
+use crate::editing;
+use crate::grapheme::GraphemeEngine;
 use crate::layout::{OVERSCAN_LINES, clamp_scroll, plan_visible_lines};
+use crate::navigation::{self, MoveDirection, VisualXProvider};
 use crate::selection_geometry::hit_test;
+
+// -- Step 6C helpers --------------------------------------------------------
+
+struct FailingWriter {
+    error: String,
+}
+
+impl crate::clipboard::ClipboardWrite for FailingWriter {
+    fn write_plain_text(&self, _: String) -> Result<(), String> {
+        Err(self.error.clone())
+    }
+}
+
+struct RecordingWriter {
+    written: std::cell::RefCell<Vec<String>>,
+    fail_after: std::cell::Cell<Option<usize>>,
+}
+
+impl crate::clipboard::ClipboardWrite for RecordingWriter {
+    fn write_plain_text(&self, text: String) -> Result<(), String> {
+        if let Some(limit) = self.fail_after.get()
+            && self.written.borrow().len() >= limit
+        {
+            return Err(String::from("simulated clipboard failure"));
+        }
+        self.written.borrow_mut().push(text);
+        Ok(())
+    }
+}
+
+struct MemoryReader {
+    content: Option<String>,
+}
+
+impl crate::clipboard::ClipboardRead for MemoryReader {
+    fn read_plain_text(&self) -> Option<String> {
+        self.content.clone()
+    }
+}
+
+/// Synthetic monospace geometry: every UTF-8 byte renders 10 px wide.
+struct MonoProvider {
+    snapshot_lines: Vec<(usize, usize)>,
+}
+
+impl VisualXProvider for MonoProvider {
+    fn x_for_offset(
+        &self,
+        line: umark_document::LineIndex,
+        offset: Utf8Offset,
+    ) -> Option<gpui::Pixels> {
+        let (start, _end) = *self.snapshot_lines.get(line.get())?;
+        Some(px(10.0 * (offset.get().saturating_sub(start)) as f32))
+    }
+
+    fn offset_for_x(&self, line: umark_document::LineIndex, x: gpui::Pixels) -> Option<Utf8Offset> {
+        let (start, end) = *self.snapshot_lines.get(line.get())?;
+        let local = ((f32::from(x) / 10.0).round() as usize).min(end - start);
+        Some(Utf8Offset::new(start + local))
+    }
+}
+
+fn mono_provider(buffer: &DocumentBuffer) -> MonoProvider {
+    let mut lines = Vec::new();
+    for index in 0..buffer.len_lines() {
+        let span = must(
+            buffer.line_content_span(umark_document::LineIndex::new(index)),
+            "line",
+        );
+        lines.push((span.start().get(), span.end().get()));
+    }
+    MonoProvider {
+        snapshot_lines: lines,
+    }
+}
 
 fn collapsed(offset: usize) -> Selection {
     Selection::collapsed_at(Utf8Offset::new(offset), AnchorBias::After)
@@ -609,4 +687,492 @@ fn theme_values_flow_through_the_adapter_palette() {
         format!("{:?}", dark_palette.background) != format!("{:?}", palette.background),
         "the two themes must derive distinct palettes"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Grapheme-safe deletion
+// ---------------------------------------------------------------------------
+
+#[test]
+fn backspace_removes_whole_emoji_cluster() {
+    let mut buffer = DocumentBuffer::from_text("a😀");
+    let outcome = must(
+        editing::delete_backwards(&mut buffer, collapsed(5)),
+        "backspace emoji",
+    );
+    assert_eq!(buffer.materialize_text(), "a");
+    assert_eq!(outcome.selection_after.head.offset.get(), 1);
+    assert!(outcome.committed_to_history);
+}
+
+#[test]
+fn backspace_removes_flag_zwj_combining_and_keycap_sequences() {
+    // Flag.
+    let mut buffer = DocumentBuffer::from_text("x🇨🇳");
+    must(editing::delete_backwards(&mut buffer, collapsed(9)), "flag");
+    assert_eq!(buffer.materialize_text(), "x");
+
+    // ZWJ family (25 bytes).
+    let mut buffer = DocumentBuffer::from_text("y👨‍👩‍👧‍👦");
+    must(
+        editing::delete_backwards(&mut buffer, collapsed(26)),
+        "family",
+    );
+    assert_eq!(buffer.materialize_text(), "y");
+
+    // e + combining acute (decomposed: 1 + 2 = 3 bytes).
+    let mut buffer = DocumentBuffer::from_text("z\u{65}\u{301}");
+    assert_eq!(buffer.len_bytes(), 4);
+    must(
+        editing::delete_backwards(&mut buffer, collapsed(4)),
+        "combining",
+    );
+    assert_eq!(buffer.materialize_text(), "z");
+
+    // Keycap sequence "1" + FE0F + 20E3 (1 + 1 + 3 + 3 = 8 bytes).
+    let mut buffer = DocumentBuffer::from_text("k1\u{FE0F}\u{20E3}");
+    assert_eq!(buffer.len_bytes(), 8);
+    must(
+        editing::delete_backwards(&mut buffer, collapsed(8)),
+        "keycap",
+    );
+    assert_eq!(buffer.materialize_text(), "k");
+
+    // Skin-tone modifier pair (1 + 4 + 4 = 9 bytes).
+    let mut buffer = DocumentBuffer::from_text("s\u{1F44B}\u{1F3FD}");
+    assert_eq!(buffer.len_bytes(), 9);
+    must(
+        editing::delete_backwards(&mut buffer, collapsed(9)),
+        "skin tone",
+    );
+    assert_eq!(buffer.materialize_text(), "s");
+
+    // Variation-selector pair (1 + 3 + 3 = 7 bytes).
+    let mut buffer = DocumentBuffer::from_text("v\u{2700}\u{FE0E}");
+    assert_eq!(buffer.len_bytes(), 7);
+    must(
+        editing::delete_backwards(&mut buffer, collapsed(7)),
+        "variation selector",
+    );
+    assert_eq!(buffer.materialize_text(), "v");
+}
+
+#[test]
+fn crlf_is_deleted_as_one_unit() {
+    let mut buffer = DocumentBuffer::from_text("a\r\nb");
+    // Caret sits after the CRLF (byte 3); one Backspace removes both bytes
+    // and joins the lines.
+    let outcome = must(editing::delete_backwards(&mut buffer, collapsed(3)), "crlf");
+    assert_eq!(buffer.materialize_text(), "ab");
+    assert_eq!(outcome.selection_after.head.offset.get(), 1);
+    // Undo restores both bytes exactly.
+    some(must(undo(&mut buffer), "undo"), "entry");
+    assert_eq!(buffer.materialize_text(), "a\r\nb");
+}
+
+#[test]
+fn delete_forward_and_selection_delete_use_one_history_unit() {
+    let mut buffer = DocumentBuffer::from_text("中文x");
+    must(
+        editing::delete_forwards(&mut buffer, collapsed(0)),
+        "forward",
+    );
+    assert_eq!(buffer.materialize_text(), "文x");
+    // Exactly one history unit so far: one undo restores everything.
+    some(must(undo(&mut buffer), "undo"), "entry");
+    assert_eq!(buffer.materialize_text(), "中文x");
+    assert!(!buffer.can_undo());
+
+    // A non-empty selection deletes as a single unit too (中文 = 6 bytes).
+    let selection = Selection::new(
+        TextAnchor::before(Utf8Offset::new(0)),
+        TextAnchor::after(Utf8Offset::new(6)),
+    );
+    must(
+        editing::delete_backwards(&mut buffer, selection),
+        "span delete",
+    );
+    assert_eq!(buffer.materialize_text(), "x");
+    some(must(undo(&mut buffer), "undo"), "entry");
+    assert_eq!(buffer.materialize_text(), "中文x");
+}
+
+#[test]
+fn deletion_during_composition_is_refused_atomically() {
+    let mut buffer = DocumentBuffer::from_text("abc");
+    must(
+        apply_marked_update(&mut buffer, collapsed(3), Some(&(3..3)), "pin", None),
+        "begin",
+    );
+    let result = editing::delete_backwards(&mut buffer, collapsed(6));
+    assert!(matches!(
+        result,
+        Err(BridgeError::Transaction(
+            TransactionError::CompositionInProgress { .. }
+        ))
+    ));
+    assert_eq!(buffer.materialize_text(), "abcpin");
+    must(
+        apply_marked_update(&mut buffer, collapsed(6), None, "", None),
+        "cancel",
+    );
+}
+
+#[test]
+fn ten_mib_middle_grapheme_deletion_stays_bounded() {
+    let chunk = "filler line for the large document\n";
+    let repeated = chunk.repeat((10 * 1024 * 1024) / chunk.len());
+    let mut buffer = DocumentBuffer::from_text(&repeated);
+    let middle = buffer.len_bytes() / 2;
+    // Land inside the filler word; the cluster expansion is O(1).
+    let outcome = must(
+        editing::delete_backwards(&mut buffer, collapsed(middle)),
+        "middle delete",
+    );
+    assert!(outcome.changed);
+    assert_eq!(buffer.len_bytes(), repeated.len() - 1);
+}
+
+// ---------------------------------------------------------------------------
+// Keyboard navigation
+// ---------------------------------------------------------------------------
+
+#[test]
+fn left_right_move_by_grapheme_and_collapse_selections() {
+    let buffer = DocumentBuffer::from_text("a😀b");
+    let provider = mono_provider(&buffer);
+
+    // Reversed selection collapses to its start on Left.
+    let reversed = Selection::new(
+        TextAnchor::after(Utf8Offset::new(5)),
+        TextAnchor::before(Utf8Offset::new(1)),
+    );
+    let moved = must(
+        navigation::apply_movement(
+            &snapshot(&buffer),
+            reversed,
+            MoveDirection::Left,
+            false,
+            None,
+            &provider,
+        ),
+        "left",
+    );
+    assert_eq!(moved.selection.head.offset.get(), 1);
+    assert!(moved.selection.is_collapsed());
+
+    // Right from a boundary crosses the whole emoji.
+    let moved = must(
+        navigation::apply_movement(
+            &snapshot(&buffer),
+            collapsed(1),
+            MoveDirection::Right,
+            false,
+            None,
+            &provider,
+        ),
+        "right",
+    );
+    assert_eq!(moved.selection.head.offset.get(), 5);
+
+    // Shift+Right extends from the anchor.
+    let moved = must(
+        navigation::apply_movement(
+            &snapshot(&buffer),
+            collapsed(1),
+            MoveDirection::Right,
+            true,
+            None,
+            &provider,
+        ),
+        "shift right",
+    );
+    assert!(!moved.selection.is_collapsed());
+    assert_eq!(moved.selection.anchor.offset.get(), 1);
+    assert_eq!(moved.selection.head.offset.get(), 5);
+}
+
+#[test]
+fn vertical_movement_preserves_desired_x_across_lines() {
+    let buffer = DocumentBuffer::from_text("abcdef\nxy\nlonger line");
+    let provider = mono_provider(&buffer);
+
+    // From offset 4 ("d"), Down lands at column 4 of line 1 → clamped to its
+    // end (2 bytes), and remembers the desired x.
+    let moved = must(
+        navigation::apply_movement(
+            &snapshot(&buffer),
+            collapsed(4),
+            MoveDirection::Down,
+            false,
+            None,
+            &provider,
+        ),
+        "down",
+    );
+    assert_eq!(moved.selection.head.offset.get(), 9); // 7 + 2
+    assert!(moved.desired_x.is_some());
+
+    // Another Down keeps the ORIGINAL desired x: column 4 of line 2.
+    let second = must(
+        navigation::apply_movement(
+            &snapshot(&buffer),
+            moved.selection,
+            MoveDirection::Down,
+            false,
+            moved.desired_x,
+            &provider,
+        ),
+        "down again",
+    );
+    // Line 2 starts at byte 10; column 4 lands on byte 14.
+    assert_eq!(second.selection.head.offset.get(), 14);
+    assert_eq!(second.desired_x, moved.desired_x);
+
+    // Up keeps the same desired column: line 1 clamps to its end again.
+    let up = must(
+        navigation::apply_movement(
+            &snapshot(&buffer),
+            second.selection,
+            MoveDirection::Up,
+            false,
+            second.desired_x,
+            &provider,
+        ),
+        "up",
+    );
+    assert_eq!(up.selection.head.offset.get(), 9);
+}
+
+#[test]
+fn home_end_word_and_document_edges_behave_like_macos() {
+    let buffer = DocumentBuffer::from_text("hello world\nsecond");
+    let provider = mono_provider(&buffer);
+    let doc = snapshot(&buffer);
+
+    let end = must(
+        navigation::apply_movement(
+            &doc,
+            collapsed(2),
+            MoveDirection::LineEnd,
+            false,
+            None,
+            &provider,
+        ),
+        "end",
+    );
+    assert_eq!(end.selection.head.offset.get(), 11);
+
+    let start = must(
+        navigation::apply_movement(
+            &doc,
+            collapsed(14),
+            MoveDirection::LineStart,
+            false,
+            None,
+            &provider,
+        ),
+        "home",
+    );
+    assert_eq!(start.selection.head.offset.get(), 12);
+
+    let word = must(
+        navigation::apply_movement(
+            &doc,
+            collapsed(8),
+            MoveDirection::WordLeft,
+            false,
+            None,
+            &provider,
+        ),
+        "word left",
+    );
+    assert_eq!(word.selection.head.offset.get(), 6);
+
+    let doc_end = must(
+        navigation::apply_movement(
+            &doc,
+            collapsed(0),
+            MoveDirection::DocumentEnd,
+            false,
+            None,
+            &provider,
+        ),
+        "doc end",
+    );
+    assert_eq!(doc_end.selection.head.offset.get(), 18);
+
+    let doc_start = must(
+        navigation::apply_movement(
+            &doc,
+            collapsed(18),
+            MoveDirection::DocumentStart,
+            false,
+            None,
+            &provider,
+        ),
+        "doc start",
+    );
+    assert_eq!(doc_start.selection.head.offset.get(), 0);
+}
+
+#[test]
+fn shift_extended_reversed_selection_keeps_anchor() {
+    let buffer = DocumentBuffer::from_text("abcdef");
+    let provider = mono_provider(&buffer);
+    let extended = must(
+        navigation::apply_movement(
+            &snapshot(&buffer),
+            collapsed(4),
+            MoveDirection::Left,
+            true,
+            None,
+            &provider,
+        ),
+        "extend left",
+    );
+    assert_eq!(extended.selection.anchor.offset.get(), 4);
+    assert!(extended.selection.is_reversed());
+
+    // Extending right past the anchor flips direction while keeping it.
+    let flipped = must(
+        navigation::apply_movement(
+            &snapshot(&buffer),
+            extended.selection,
+            MoveDirection::Right,
+            true,
+            None,
+            &provider,
+        ),
+        "extend right twice",
+    );
+    let flipped_again = must(
+        navigation::apply_movement(
+            &snapshot(&buffer),
+            flipped.selection,
+            MoveDirection::Right,
+            true,
+            None,
+            &provider,
+        ),
+        "extend right thrice",
+    );
+    assert_eq!(flipped_again.selection.anchor.offset.get(), 4);
+    assert!(!flipped_again.selection.is_reversed());
+}
+
+// ---------------------------------------------------------------------------
+// Clipboard
+// ---------------------------------------------------------------------------
+
+#[test]
+fn copy_writes_selection_and_never_changes_revision() {
+    let buffer = DocumentBuffer::from_text("copy me");
+    let writer = RecordingWriter {
+        written: std::cell::RefCell::new(Vec::new()),
+        fail_after: std::cell::Cell::new(None),
+    };
+    let selection = Selection::new(
+        TextAnchor::before(Utf8Offset::new(5)),
+        TextAnchor::after(Utf8Offset::new(7)),
+    );
+    let copied = must(
+        crate::clipboard::copy_selection(&writer, &buffer, selection),
+        "copy",
+    );
+    assert!(copied);
+    assert_eq!(writer.written.borrow().as_slice(), ["me"]);
+    assert_eq!(buffer.revision().get(), 0);
+
+    // Collapsed copy is an explicit no-op.
+    let copied = must(
+        crate::clipboard::copy_selection(&writer, &buffer, collapsed(0)),
+        "collapsed",
+    );
+    assert!(!copied);
+}
+
+#[test]
+fn cut_failure_leaves_document_untouched() {
+    let mut buffer = DocumentBuffer::from_text("precious");
+    let failing = FailingWriter {
+        error: String::from("clipboard unavailable"),
+    };
+    let selection = Selection::new(
+        TextAnchor::before(Utf8Offset::new(0)),
+        TextAnchor::after(Utf8Offset::new(8)),
+    );
+    let result = crate::clipboard::cut_selection(&failing, &mut buffer, selection);
+    assert!(result.is_err());
+    assert_eq!(buffer.materialize_text(), "precious");
+    assert!(!buffer.can_undo());
+
+    // A successful writer deletes exactly once through history.
+    let mut buffer = DocumentBuffer::from_text("precious");
+    let writer = RecordingWriter {
+        written: std::cell::RefCell::new(Vec::new()),
+        fail_after: std::cell::Cell::new(None),
+    };
+    let outcome = some(
+        must(
+            crate::clipboard::cut_selection(&writer, &mut buffer, selection),
+            "cut",
+        ),
+        "changed",
+    );
+    assert_eq!(buffer.materialize_text(), "");
+    assert!(outcome.committed_to_history);
+    some(must(undo(&mut buffer), "undo"), "entry");
+    assert_eq!(buffer.materialize_text(), "precious");
+}
+
+#[test]
+fn paste_replaces_selection_with_unicode_nul_and_newlines() {
+    let mut buffer = DocumentBuffer::from_text("keep [x] end");
+    let reader = MemoryReader {
+        content: Some(String::from("中😀\nline2\u{0}")),
+    };
+    let selection = Selection::new(
+        TextAnchor::before(Utf8Offset::new(6)),
+        TextAnchor::after(Utf8Offset::new(7)),
+    );
+    let outcome = some(
+        must(
+            crate::clipboard::paste_from(&reader, &mut buffer, selection),
+            "paste",
+        ),
+        "changed",
+    );
+    assert_eq!(buffer.materialize_text(), "keep [中😀\nline2\u{0}] end");
+    assert_eq!(outcome.selection_after.head.offset.get(), 6 + 14);
+    assert!(outcome.committed_to_history);
+}
+
+#[test]
+fn paste_with_empty_clipboard_is_a_noop() {
+    let mut buffer = DocumentBuffer::from_text("same");
+    let reader = MemoryReader { content: None };
+    let outcome = must(
+        crate::clipboard::paste_from(&reader, &mut buffer, collapsed(4)),
+        "paste",
+    );
+    assert!(outcome.is_none());
+    assert_eq!(buffer.materialize_text(), "same");
+}
+
+#[test]
+fn grapheme_engine_resolves_boundaries_in_a_large_document() {
+    let chunk = "padding line 🌍 tail\n";
+    let repeated = chunk.repeat((10 * 1024 * 1024) / chunk.len());
+    let buffer = DocumentBuffer::from_text(&repeated);
+    let doc = snapshot(&buffer);
+    let engine = GraphemeEngine::new(&doc);
+    // Each 23-byte line carries one 4-byte globe at byte offset 13..17.
+    let line_len = chunk.len();
+    assert_eq!(line_len, 23);
+    let middle_line = buffer.len_bytes() / 2 / line_len;
+    let probe = middle_line * line_len + 13;
+    let cluster = must(engine.cluster_at(Utf8Offset::new(probe)), "cluster");
+    assert_eq!(cluster.start().get(), probe);
+    assert_eq!(cluster.end().get() - cluster.start().get(), 4);
 }

@@ -253,6 +253,29 @@ impl DocumentBuffer {
         self.rope.chunks()
     }
 
+    /// Returns the storage chunk containing `offset`, with its start offset.
+    ///
+    /// This is the narrow, renderer-neutral chunk access required by
+    /// bounded-context consumers such as grapheme cursors. It never
+    /// materializes text and exposes no Ropey type. An `offset` equal to the
+    /// document length resolves to the final chunk.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DocumentError::OffsetOutOfBounds`] when `offset` exceeds the
+    /// document length.
+    pub fn chunk_at_utf8(&self, offset: Utf8Offset) -> Result<(&str, Utf8Offset), DocumentError> {
+        chunk_at_utf8(&self.rope, offset)
+    }
+
+    /// Returns the chunk beginning exactly at `offset`, if one exists.
+    ///
+    /// Callers pass the end of a previously consumed chunk to walk forward in
+    /// O(log N) per step. Returns `None` at or past the document end.
+    pub fn chunk_beginning_at_utf8(&self, offset: Utf8Offset) -> Option<(&str, Utf8Offset)> {
+        chunk_beginning_at_utf8(&self.rope, offset)
+    }
+
     /// Allocates and returns the complete document text.
     ///
     /// This is O(n), allocates a full `String`, and must not be used for each
@@ -1174,6 +1197,27 @@ impl DocumentSnapshot {
         self.rope.chunks()
     }
 
+    /// Returns the storage chunk containing `offset`, with its start offset.
+    ///
+    /// The snapshot counterpart of [`DocumentBuffer::chunk_at_utf8`]; an
+    /// `offset` equal to the snapshot length resolves to the final chunk.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DocumentError::OffsetOutOfBounds`] when `offset` exceeds the
+    /// snapshot length.
+    pub fn chunk_at_utf8(&self, offset: Utf8Offset) -> Result<(&str, Utf8Offset), DocumentError> {
+        chunk_at_utf8(&self.rope, offset)
+    }
+
+    /// Returns the chunk beginning exactly at `offset`, if one exists.
+    ///
+    /// The snapshot counterpart of
+    /// [`DocumentBuffer::chunk_beginning_at_utf8`].
+    pub fn chunk_beginning_at_utf8(&self, offset: Utf8Offset) -> Option<(&str, Utf8Offset)> {
+        chunk_beginning_at_utf8(&self.rope, offset)
+    }
+
     /// Allocates and returns all snapshot text.
     ///
     /// This is an explicit O(n) allocation boundary and is not suitable for
@@ -1570,6 +1614,33 @@ fn utf8_to_utf16(rope: &Rope, offset: Utf8Offset) -> Result<Utf16Offset, Documen
 fn utf16_to_utf8(rope: &Rope, offset: Utf16Offset) -> Result<Utf8Offset, DocumentError> {
     let char_offset = utf16_to_char(rope, offset)?;
     char_to_utf8(rope, char_offset)
+}
+
+fn chunk_at_utf8(rope: &Rope, offset: Utf8Offset) -> Result<(&str, Utf8Offset), DocumentError> {
+    let requested = offset.get();
+    let length = rope.len_bytes();
+    if requested > length {
+        return Err(DocumentError::OffsetOutOfBounds {
+            encoding: OffsetEncoding::Utf8,
+            requested,
+            length,
+        });
+    }
+    // Ropey resolves a one-past-the-end index to the final chunk.
+    let (chunk, chunk_start, _, _) = rope.chunk_at_byte(requested);
+    Ok((chunk, Utf8Offset::new(chunk_start)))
+}
+
+fn chunk_beginning_at_utf8(rope: &Rope, offset: Utf8Offset) -> Option<(&str, Utf8Offset)> {
+    let requested = offset.get();
+    if requested >= rope.len_bytes() {
+        return None;
+    }
+    let (chunk, chunk_start, _, _) = rope.chunk_at_byte(requested);
+    if chunk_start != requested {
+        return None;
+    }
+    Some((chunk, Utf8Offset::new(chunk_start)))
 }
 
 fn utf8_to_line(rope: &Rope, offset: Utf8Offset) -> Result<LineIndex, DocumentError> {

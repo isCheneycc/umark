@@ -11,7 +11,7 @@
 use std::ops::Range;
 
 use gpui::{
-    App, Context, CursorStyle, Entity, FocusHandle, Focusable, MouseButton, Render,
+    App, Context, CursorStyle, Entity, FocusHandle, Focusable, MouseButton, Pixels, Render,
     ScrollWheelEvent, Styled as _, Subscription, Window, div, prelude::*,
 };
 
@@ -20,9 +20,13 @@ use umark_document::{
 };
 use umark_theme::UmarkTheme;
 
-use crate::buffer_bridge::{self, BridgeOutcome};
+use crate::buffer_bridge::{self, BridgeError, BridgeOutcome};
+use crate::clipboard::{ClipboardRead, ClipboardWrite};
+use crate::editing;
 use crate::editor_state::SourceEditorState;
 use crate::events::SourceEditorEvent;
+use crate::grapheme::GraphemeEngine;
+use crate::navigation::{self, MoveDirection, VisualXProvider};
 
 /// What an applied operation wants recorded after the buffer update closes.
 enum AppliedEffect {
@@ -41,6 +45,9 @@ enum AppliedEffect {
 pub struct SourceEditor {
     document: Entity<DocumentBuffer>,
     state: SourceEditorState,
+    /// Byte offset where the active mouse drag started; `None` when not
+    /// dragging.
+    drag_anchor: Option<usize>,
     _subscriptions: [Subscription; 2],
 }
 
@@ -82,6 +89,7 @@ impl SourceEditor {
         Self {
             document,
             state,
+            drag_anchor: None,
             _subscriptions: [focus_subscription, blur_subscription],
         }
     }
@@ -292,6 +300,166 @@ impl SourceEditor {
         cx.notify();
     }
 
+    /// Applies one keyboard movement.
+    pub fn move_caret(&mut self, direction: MoveDirection, extend: bool, cx: &mut Context<Self>) {
+        if self.document.read(cx).composition().is_some() {
+            return;
+        }
+        let snapshot = self.document.read(cx).snapshot();
+        let provider = EditorVisualXProvider {
+            layouts: self.state.last_layouts.clone(),
+        };
+        let outcome = match navigation::apply_movement(
+            &snapshot,
+            self.state.selection,
+            direction,
+            extend,
+            self.state.desired_visual_x,
+            &provider,
+        ) {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                self.state.record_error("movement", error);
+                cx.notify();
+                return;
+            }
+        };
+        self.state.desired_visual_x = outcome.desired_x;
+        self.set_selection(outcome.selection, cx);
+    }
+
+    /// Selects the entire document.
+    pub fn select_all(&mut self, cx: &mut Context<Self>) {
+        let end = Utf8Offset::new(self.document.read(cx).len_bytes());
+        let selection = Selection::new(
+            umark_document::TextAnchor::before(Utf8Offset::new(0)),
+            umark_document::TextAnchor::after(end),
+        );
+        self.set_selection(selection, cx);
+    }
+
+    /// Deletes one grapheme (or the selection) before the caret.
+    pub fn backspace(&mut self, cx: &mut Context<Self>) {
+        self.apply_delete(editing::delete_backwards, cx);
+    }
+
+    /// Deletes one grapheme (or the selection) after the caret.
+    pub fn delete_forward(&mut self, cx: &mut Context<Self>) {
+        self.apply_delete(editing::delete_forwards, cx);
+    }
+
+    fn apply_delete(
+        &mut self,
+        delete: impl Fn(
+            &mut DocumentBuffer,
+            Selection,
+        ) -> Result<BridgeOutcome, crate::buffer_bridge::BridgeError>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state.read_only {
+            self.state
+                .record_error("delete rejected", "editor is read-only");
+            cx.notify();
+            return;
+        }
+        let selection = self.state.selection;
+        let effect = self.document.update(cx, |buffer, _| {
+            delete(buffer, selection).map_or_else(
+                |error| AppliedEffect::Failed(error.to_string()),
+                |outcome| {
+                    if outcome.changed {
+                        AppliedEffect::Committed(outcome)
+                    } else {
+                        AppliedEffect::NothingChanged
+                    }
+                },
+            )
+        });
+        self.finish_effect(effect, cx);
+        cx.notify();
+    }
+
+    /// Copies the selection as plain text.
+    pub fn copy(&mut self, cx: &mut Context<Self>) {
+        let selection = self.state.selection;
+        let effect = {
+            let clipboard = crate::clipboard::GpuiClipboard::new(cx);
+            let document = self.document.read(cx);
+            match crate::clipboard::copy_selection(&clipboard, document, selection) {
+                Ok(_) => AppliedEffect::NothingChanged,
+                Err(error) => AppliedEffect::Failed(error.to_string()),
+            }
+        };
+        let _ = effect;
+        cx.notify();
+    }
+
+    /// Copies then deletes the selection; a failed write never deletes.
+    pub fn cut(&mut self, cx: &mut Context<Self>) {
+        if self.state.read_only {
+            self.state
+                .record_error("cut rejected", "editor is read-only");
+            cx.notify();
+            return;
+        }
+        let selection = self.state.selection;
+        // Phase 1 (immutable): verify eligibility and stage the copy text.
+        let staged = {
+            let clipboard = crate::clipboard::GpuiClipboard::new(cx);
+            let document = self.document.read(cx);
+            crate::clipboard::stage_cut(&clipboard, document, selection)
+        };
+        // Phase 2: the write must succeed before any deletion.
+        let effect = match staged {
+            Ok(None) => AppliedEffect::NothingChanged,
+            Ok(Some((text, span))) => {
+                let write = crate::clipboard::GpuiClipboard::new(cx)
+                    .write_plain_text(text)
+                    .map_err(BridgeError::from);
+                match write {
+                    Ok(()) => self.document.update(cx, |buffer, _| {
+                        crate::clipboard::delete_staged_span(buffer, selection, span).map_or_else(
+                            |error| AppliedEffect::Failed(error.to_string()),
+                            AppliedEffect::Committed,
+                        )
+                    }),
+                    Err(error) => AppliedEffect::Failed(error.to_string()),
+                }
+            }
+            Err(error) => AppliedEffect::Failed(error.to_string()),
+        };
+        self.finish_effect(effect, cx);
+        cx.notify();
+    }
+
+    /// Replaces the selection with clipboard plain text.
+    pub fn paste(&mut self, cx: &mut Context<Self>) {
+        if self.state.read_only {
+            self.state
+                .record_error("paste rejected", "editor is read-only");
+            cx.notify();
+            return;
+        }
+        let selection = self.state.selection;
+        // Phase 1 (immutable): read the platform clipboard.
+        let text = {
+            let clipboard = crate::clipboard::GpuiClipboard::new(cx);
+            clipboard.read_plain_text()
+        };
+        // Phase 2: apply through one transaction.
+        let effect = self.document.update(cx, |buffer, _| {
+            crate::clipboard::paste_text(buffer, selection, text).map_or_else(
+                |error| AppliedEffect::Failed(error.to_string()),
+                |outcome| match outcome {
+                    Some(committed) => AppliedEffect::Committed(committed),
+                    None => AppliedEffect::NothingChanged,
+                },
+            )
+        });
+        self.finish_effect(effect, cx);
+        cx.notify();
+    }
+
     /// Sets the interactive selection directly (mouse, keyboard, platform).
     pub fn set_selection(&mut self, selection: Selection, cx: &mut Context<Self>) {
         self.state.selection = selection;
@@ -414,9 +582,114 @@ impl SourceEditor {
         if self.document.read(cx).composition().is_some() {
             return;
         }
-        if let Some(offset) = crate::element::clicked_offset(self, event.position) {
-            let selection = Selection::collapsed_at(offset, AnchorBias::After);
-            self.set_selection(selection, cx);
+        let Some(offset) = crate::element::clicked_offset(self, event.position) else {
+            return;
+        };
+        let modifiers = event.modifiers;
+        match event.click_count {
+            2 => {
+                self.select_word_at(offset, cx);
+            }
+            3 => {
+                self.select_line_at(offset, cx);
+            }
+            _ if modifiers.shift => {
+                let selection = Selection::new(self.state.selection.anchor, {
+                    umark_document::TextAnchor::after(offset)
+                });
+                self.set_selection(selection, cx);
+            }
+            _ => {
+                self.drag_anchor = Some(offset.get());
+                let selection = Selection::collapsed_at(offset, AnchorBias::After);
+                self.set_selection(selection, cx);
+            }
+        }
+    }
+
+    fn on_mouse_move(
+        &mut self,
+        event: &gpui::MouseMoveEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(anchor) = self.drag_anchor else {
+            return;
+        };
+        if !event
+            .pressed_button
+            .is_some_and(|button| button == MouseButton::Left)
+        {
+            return;
+        }
+        let Some(offset) = crate::element::clicked_offset(self, event.position) else {
+            return;
+        };
+        let selection = Selection::new(
+            umark_document::TextAnchor::before(Utf8Offset::new(anchor)),
+            umark_document::TextAnchor::after(offset),
+        );
+        self.state.selection = selection;
+        self.autoscroll_toward(event.position, cx);
+        cx.emit(SourceEditorEvent::SelectionChanged {
+            selection: self.state.selection,
+        });
+        cx.notify();
+    }
+
+    fn on_mouse_up(&mut self, _: &gpui::MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
+        self.drag_anchor = None;
+    }
+
+    fn autoscroll_toward(&mut self, position: gpui::Point<Pixels>, cx: &mut Context<Self>) {
+        let Some(bounds) = self.state.viewport_bounds else {
+            return;
+        };
+        let total_lines = self.document.read(cx).len_lines();
+        let local_y = position.y - bounds.origin.y;
+        let edge = self.state.editor_line_height();
+        if local_y < gpui::Pixels::ZERO {
+            self.scroll_by(edge, total_lines, cx);
+        } else if local_y > bounds.size.height {
+            self.scroll_by(-edge, total_lines, cx);
+        }
+    }
+
+    fn select_word_at(&mut self, offset: Utf8Offset, cx: &mut Context<Self>) {
+        let snapshot = self.document.read(cx).snapshot();
+        let engine = GraphemeEngine::new(&snapshot);
+        match engine.word_span_at(offset) {
+            Ok(span) => {
+                let selection = Selection::new(
+                    umark_document::TextAnchor::before(span.start()),
+                    umark_document::TextAnchor::after(span.end()),
+                );
+                self.set_selection(selection, cx);
+            }
+            Err(error) => {
+                self.state.record_error("word selection", error);
+                cx.notify();
+            }
+        }
+    }
+
+    fn select_line_at(&mut self, offset: Utf8Offset, cx: &mut Context<Self>) {
+        let snapshot = self.document.read(cx).snapshot();
+        match snapshot
+            .utf8_to_line(offset)
+            .and_then(|line| snapshot.line_content_span(line).map(|span| (line, span)))
+        {
+            Ok((_, span)) => {
+                let selection = Selection::new(
+                    umark_document::TextAnchor::before(span.start()),
+                    umark_document::TextAnchor::after(span.end()),
+                );
+                self.set_selection(selection, cx);
+            }
+            Err(error) => {
+                self.state.record_error("line selection", error);
+                cx.notify();
+            }
         }
     }
 
@@ -448,6 +721,109 @@ impl SourceEditor {
     ) {
         self.perform_redo(cx);
     }
+
+    pub(crate) fn on_movement_action<A: 'static + std::fmt::Debug>(
+        &mut self,
+        _: &A,
+        direction: MoveDirection,
+        extend: bool,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.move_caret(direction, extend, cx);
+    }
+
+    pub(crate) fn on_select_all_action(
+        &mut self,
+        _: &crate::actions::SourceEditorSelectAll,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.select_all(cx);
+    }
+
+    pub(crate) fn on_backspace_action(
+        &mut self,
+        _: &crate::actions::SourceEditorBackspace,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.backspace(cx);
+    }
+
+    pub(crate) fn on_delete_forward_action(
+        &mut self,
+        _: &crate::actions::SourceEditorDeleteForward,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.delete_forward(cx);
+    }
+
+    pub(crate) fn on_copy_action(
+        &mut self,
+        _: &crate::actions::SourceEditorCopy,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.copy(cx);
+    }
+
+    pub(crate) fn on_cut_action(
+        &mut self,
+        _: &crate::actions::SourceEditorCut,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.cut(cx);
+    }
+
+    pub(crate) fn on_paste_action(
+        &mut self,
+        _: &crate::actions::SourceEditorPaste,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.paste(cx);
+    }
+}
+
+/// Measures visual x from the painted frame's laid-out lines.
+struct EditorVisualXProvider {
+    layouts: Vec<crate::editor_state::LaidOutLine>,
+}
+
+impl VisualXProvider for EditorVisualXProvider {
+    fn x_for_offset(
+        &self,
+        line: umark_document::LineIndex,
+        offset: Utf8Offset,
+    ) -> Option<gpui::Pixels> {
+        let laid = self
+            .layouts
+            .iter()
+            .find(|laid| laid.line_index == line.get())?;
+        let local = offset.get().saturating_sub(laid.content_start_utf8);
+        let content_len = laid.content_end_utf8 - laid.content_start_utf8;
+        Some(
+            crate::selection_geometry::TEXT_INSET_X
+                + laid.shaped.x_for_index(local.min(content_len)),
+        )
+    }
+
+    fn offset_for_x(&self, line: umark_document::LineIndex, x: gpui::Pixels) -> Option<Utf8Offset> {
+        let laid = self
+            .layouts
+            .iter()
+            .find(|laid| laid.line_index == line.get())?;
+        let content_len = laid.content_end_utf8 - laid.content_start_utf8;
+        let local = crate::selection_geometry::index_for_x(
+            &laid.shaped,
+            x - crate::selection_geometry::TEXT_INSET_X,
+            content_len,
+        );
+        Some(Utf8Offset::new(laid.content_start_utf8 + local))
+    }
 }
 
 impl Render for SourceEditor {
@@ -461,9 +837,107 @@ impl Render for SourceEditor {
             .aria_label("Umark source editor")
             .cursor(CursorStyle::IBeam)
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
+            .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_scroll_wheel(cx.listener(Self::on_scroll_wheel))
             .on_action(cx.listener(Self::on_undo_action))
             .on_action(cx.listener(Self::on_redo_action))
+            .on_action(
+                cx.listener(|this, _: &crate::actions::SourceEditorMoveLeft, w, cx| {
+                    this.on_movement_action(&(), MoveDirection::Left, false, w, cx);
+                }),
+            )
+            .on_action(cx.listener(
+                |this, _: &crate::actions::SourceEditorMoveLeftExtend, w, cx| {
+                    this.on_movement_action(&(), MoveDirection::Left, true, w, cx);
+                },
+            ))
+            .on_action(
+                cx.listener(|this, _: &crate::actions::SourceEditorMoveRight, w, cx| {
+                    this.on_movement_action(&(), MoveDirection::Right, false, w, cx);
+                }),
+            )
+            .on_action(cx.listener(
+                |this, _: &crate::actions::SourceEditorMoveRightExtend, w, cx| {
+                    this.on_movement_action(&(), MoveDirection::Right, true, w, cx);
+                },
+            ))
+            .on_action(
+                cx.listener(|this, _: &crate::actions::SourceEditorMoveUp, w, cx| {
+                    this.on_movement_action(&(), MoveDirection::Up, false, w, cx);
+                }),
+            )
+            .on_action(cx.listener(
+                |this, _: &crate::actions::SourceEditorMoveUpExtend, w, cx| {
+                    this.on_movement_action(&(), MoveDirection::Up, true, w, cx);
+                },
+            ))
+            .on_action(
+                cx.listener(|this, _: &crate::actions::SourceEditorMoveDown, w, cx| {
+                    this.on_movement_action(&(), MoveDirection::Down, false, w, cx);
+                }),
+            )
+            .on_action(cx.listener(
+                |this, _: &crate::actions::SourceEditorMoveDownExtend, w, cx| {
+                    this.on_movement_action(&(), MoveDirection::Down, true, w, cx);
+                },
+            ))
+            .on_action(cx.listener(
+                |this, _: &crate::actions::SourceEditorMoveToLineStart, w, cx| {
+                    this.on_movement_action(&(), MoveDirection::LineStart, false, w, cx);
+                },
+            ))
+            .on_action(cx.listener(
+                |this, _: &crate::actions::SourceEditorMoveToLineStartExtend, w, cx| {
+                    this.on_movement_action(&(), MoveDirection::LineStart, true, w, cx);
+                },
+            ))
+            .on_action(cx.listener(
+                |this, _: &crate::actions::SourceEditorMoveToLineEnd, w, cx| {
+                    this.on_movement_action(&(), MoveDirection::LineEnd, false, w, cx);
+                },
+            ))
+            .on_action(cx.listener(
+                |this, _: &crate::actions::SourceEditorMoveToLineEndExtend, w, cx| {
+                    this.on_movement_action(&(), MoveDirection::LineEnd, true, w, cx);
+                },
+            ))
+            .on_action(cx.listener(
+                |this, _: &crate::actions::SourceEditorMoveToDocumentStart, w, cx| {
+                    this.on_movement_action(&(), MoveDirection::DocumentStart, false, w, cx);
+                },
+            ))
+            .on_action(cx.listener(
+                |this, _: &crate::actions::SourceEditorMoveToDocumentEnd, w, cx| {
+                    this.on_movement_action(&(), MoveDirection::DocumentEnd, false, w, cx);
+                },
+            ))
+            .on_action(cx.listener(
+                |this, _: &crate::actions::SourceEditorMoveWordLeft, w, cx| {
+                    this.on_movement_action(&(), MoveDirection::WordLeft, false, w, cx);
+                },
+            ))
+            .on_action(cx.listener(
+                |this, _: &crate::actions::SourceEditorMoveWordLeftExtend, w, cx| {
+                    this.on_movement_action(&(), MoveDirection::WordLeft, true, w, cx);
+                },
+            ))
+            .on_action(cx.listener(
+                |this, _: &crate::actions::SourceEditorMoveWordRight, w, cx| {
+                    this.on_movement_action(&(), MoveDirection::WordRight, false, w, cx);
+                },
+            ))
+            .on_action(cx.listener(
+                |this, _: &crate::actions::SourceEditorMoveWordRightExtend, w, cx| {
+                    this.on_movement_action(&(), MoveDirection::WordRight, true, w, cx);
+                },
+            ))
+            .on_action(cx.listener(Self::on_select_all_action))
+            .on_action(cx.listener(Self::on_backspace_action))
+            .on_action(cx.listener(Self::on_delete_forward_action))
+            .on_action(cx.listener(Self::on_copy_action))
+            .on_action(cx.listener(Self::on_cut_action))
+            .on_action(cx.listener(Self::on_paste_action))
             .size_full()
             .child(crate::element::SourceEditorElement::new(cx.entity()))
     }

@@ -63,6 +63,24 @@ Umark directly requests:
 
 The selected longbridge workspace also enables `runtime_shaders`, `x11`, and `wayland` on its shared `gpui_platform` dependency. Cargo unifies those feature names, while the `aarch64-apple-darwin` target builds the macOS platform implementation. Umark does not enable gpui-component's Tree-sitter or inspector features and does not add WebView, `gpui-wry`, or a network client.
 
+## Source Editor Dependencies
+
+Step 6C gives `umark-source-editor` one new direct production dependency:
+
+```text
+umark-source-editor
+├── gpui (locked Zed revision)
+├── gpui-component (locked longbridge revision)
+├── unicode-segmentation = 1.12.0
+├── umark-document
+└── umark-theme
+```
+
+`unicode-segmentation` is pinned exactly in the root manifest with default
+features. It is used only inside the Source Editor's boundary engine for
+Extended Grapheme Clusters and UAX #29 word segments. No internal Umark crate
+other than `umark-source-editor` may depend on it.
+
 ## Document Core Dependencies
 
 Step 4D gives `umark-document` exactly three direct production dependencies

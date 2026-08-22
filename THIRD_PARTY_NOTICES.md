@@ -7,6 +7,11 @@ dependencies to `umark-document`: `ropey` 1.6.1 and `thiserror` 2.0.20.
 `thiserror-impl` 2.0.20 is the proc-macro implementation selected by the
 locked `thiserror` dependency.
 
+Step 6C adds `unicode-segmentation` 1.12.0 as a production dependency of
+`umark-source-editor` (pinned exactly, default features). It powers the
+grapheme-boundary engine and UAX #29 word segmentation. Dual-licensed under
+MIT OR Apache-2.0.
+
 Step 4C adds `quickcheck` 1.1.0 only as a development dependency of
 `umark-document`, with default features disabled. It is used by tests and is
 not shipped in Umark product binaries or linked through the FFI release path.
@@ -143,6 +148,16 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
+
+## unicode-segmentation 1.12.0
+
+- Package: `unicode-segmentation`
+- Version: 1.12.0 (locked exactly in `Cargo.toml` and `Cargo.lock`)
+- License: MIT OR Apache-2.0
+- Copyright: Copyright (c) 2015 The unicode-segmentation Project Developers
+- Usage: Extended Grapheme Cluster and word-boundary segmentation inside the
+  Source Editor's boundary engine (`umark-source-editor/src/grapheme.rs`).
+  No other crate may depend on it.
 
 ## thiserror 2.0.20
 
