@@ -9,7 +9,7 @@
 use gpui::{
     App, Bounds, Element, ElementId, ElementInputHandler, GlobalElementId, InspectorElementId,
     IntoElement, LayoutId, PaintQuad, Pixels, Style, TextRun, UnderlineStyle, Window, fill, point,
-    px, relative,
+    px, relative, size,
 };
 
 use umark_document::{LineIndex, Utf8Offset};
@@ -21,12 +21,14 @@ use crate::selection_geometry::{
     TEXT_INSET_X, caret_bounds, composition_underline_quad, current_line_bounds,
     find_layout_for_offset, local_offset_in_line, selection_quad_from_shaped,
 };
+use crate::viewport::MAX_SHAPE_BYTES_PER_LINE;
 
 /// One line's text captured before shaping.
 struct LineText {
     line_index: usize,
     content_start_utf8: usize,
     content_end_utf8: usize,
+    degraded: bool,
     text: String,
 }
 
@@ -66,6 +68,9 @@ struct FrameInputs {
     selection_collapsed: bool,
     selection_range: std::ops::Range<usize>,
     marked_range: Option<std::ops::Range<usize>>,
+    highlights: Vec<crate::highlighting::HighlightSpan>,
+    find_matches: Vec<std::ops::Range<usize>>,
+    find_current: Option<std::ops::Range<usize>>,
 }
 
 impl IntoElement for SourceEditorElement {
@@ -120,6 +125,9 @@ impl Element for SourceEditorElement {
                 let range = composition.current_range();
                 range.start().get()..range.end().get()
             });
+            let total = editor.document().read(cx).len_lines();
+            let highlights = editor.highlight_spans().unwrap_or(&[]).to_vec();
+            let (find_matches, find_current) = find_match_ranges(editor);
             (
                 palette,
                 FrameInputs {
@@ -134,8 +142,11 @@ impl Element for SourceEditorElement {
                     selection_range: selection.ordered_span().start().get()
                         ..selection.ordered_span().end().get(),
                     marked_range,
+                    highlights,
+                    find_matches,
+                    find_current,
                 },
-                editor.document().read(cx).len_lines(),
+                total,
             )
         };
 
@@ -156,7 +167,7 @@ impl Element for SourceEditorElement {
         let mut selection_quads: Vec<PaintQuad> = Vec::new();
         let mut marked_underline: Vec<PaintQuad> = Vec::new();
 
-        for line in line_texts {
+        for line in &line_texts {
             let key = LayoutKey::new(
                 inputs.revision,
                 line.line_index,
@@ -182,7 +193,15 @@ impl Element for SourceEditorElement {
                         base_run.clone(),
                     )
                 });
-                let runs = runs.unwrap_or_else(|| vec![base_run]);
+                let runs = runs.unwrap_or_else(|| {
+                    highlight_runs_for_line(
+                        &inputs.highlights,
+                        line.content_start_utf8,
+                        &line.text,
+                        base_font.clone(),
+                        &palette,
+                    )
+                });
                 window
                     .text_system()
                     .shape_line(line.text.clone().into(), font_size_px, &runs, None)
@@ -223,6 +242,32 @@ impl Element for SourceEditorElement {
                 }
             }
 
+            // Find-match highlight quads for this line.
+            for (range_index, range) in inputs.find_matches.iter().enumerate() {
+                let start = range.start.max(laid.content_start_utf8);
+                let end = range.end.min(laid.content_end_utf8);
+                if end <= start {
+                    continue;
+                }
+                if let (Some(local_start), Some(local_end)) = (
+                    local_offset_in_line(&laid, start),
+                    local_offset_in_line(&laid, end),
+                ) && let Some(quad) = selection_quad_from_shaped(&laid, local_start, local_end)
+                {
+                    let is_current = inputs
+                        .find_current
+                        .as_ref()
+                        .is_some_and(|current| current.start == range.start);
+                    let color = if is_current {
+                        palette.find_match_current
+                    } else {
+                        palette.find_match
+                    };
+                    selection_quads.push(fill(quad, color));
+                }
+                let _ = range_index;
+            }
+
             if let Some(marked) = &inputs.marked_range {
                 let start = marked.start.max(laid.content_start_utf8);
                 let end = marked.end.min(laid.content_end_utf8);
@@ -248,12 +293,18 @@ impl Element for SourceEditorElement {
         }
 
         // Phase 4: publish frame geometry for hit testing and IME bounds.
+        let degraded_count = laid_out
+            .iter()
+            .zip(line_texts.iter())
+            .filter(|(_, text)| text.degraded)
+            .count();
         self.editor.update(cx, |editor, _| {
             let state = editor.state_mut();
             state.last_layouts = laid_out.clone();
             state.visible_range = planned;
             state.last_layout_revision = inputs.revision;
             state.viewport_bounds = Some(bounds);
+            state.degraded_lines = degraded_count;
         });
 
         let current_line = inputs
@@ -316,10 +367,44 @@ impl Element for SourceEditorElement {
             window.paint_quad(quad);
         }
 
+        // Gutter background and divider.
+        let (gutter_width, gutter_background, gutter_border, line_number_color, line_number_active) = {
+            let editor = self.editor.read(cx);
+            let theme = &editor.state_ref().theme;
+            let total = self.editor.read(cx).document().read(cx).len_lines();
+            (
+                gutter_width_for(total, theme),
+                crate::theme::color_to_hsla(theme.editor.gutter_background),
+                crate::theme::color_to_hsla(theme.editor.gutter_border),
+                crate::theme::color_to_hsla(theme.editor.line_number),
+                crate::theme::color_to_hsla(theme.editor.line_number_active),
+            )
+        };
+        window.paint_quad(fill(
+            Bounds::new(
+                point(element_bounds.left(), element_bounds.top()),
+                size(gutter_width, element_bounds.size.height),
+            ),
+            gutter_background,
+        ));
+        window.paint_quad(fill(
+            Bounds::new(
+                point(element_bounds.left() + gutter_width, element_bounds.top()),
+                size(px(1.), element_bounds.size.height),
+            ),
+            gutter_border,
+        ));
+
+        let horizontal_offset = self.editor.read(cx).state_ref().horizontal_scroll;
+        let head_for_gutter = self.editor.read(cx).selection().head.offset.get();
         let layouts = self.editor.read(cx).state_ref().last_layouts.clone();
+        let font_size_px = window.rem_size() * 0.8125;
         for laid in &layouts {
             if let Err(error) = laid.shaped.paint(
-                point(laid.origin.x + TEXT_INSET_X, laid.origin.y),
+                point(
+                    laid.origin.x + TEXT_INSET_X - horizontal_offset,
+                    laid.origin.y,
+                ),
                 laid.line_height,
                 gpui::TextAlign::Left,
                 None,
@@ -327,6 +412,46 @@ impl Element for SourceEditorElement {
                 cx,
             ) {
                 eprintln!("failed to paint a source editor line: {error:#}");
+            }
+
+            // Line number, right-aligned inside the gutter.
+            let number = (laid.line_index + 1).to_string();
+            let color = if head_for_gutter >= laid.content_start_utf8
+                && head_for_gutter <= laid.content_end_utf8
+                && focus_handle.is_focused(window)
+            {
+                line_number_active
+            } else {
+                line_number_color
+            };
+            let run = [TextRun {
+                len: number.len(),
+                font: window.text_style().font(),
+                color,
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            }];
+            let shaped_number =
+                window
+                    .text_system()
+                    .shape_line(number.clone().into(), font_size_px, &run, None);
+            let number_x = element_bounds.left() + gutter_width - px(6.) - shaped_number.width;
+            if shaped_number
+                .paint(
+                    point(
+                        number_x,
+                        laid.origin.y + (laid.line_height - font_size_px) * 0.5,
+                    ),
+                    laid.line_height,
+                    gpui::TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                )
+                .is_err()
+            {
+                eprintln!("failed to paint a line number");
             }
         }
 
@@ -348,6 +473,98 @@ impl Element for SourceEditorElement {
     }
 }
 
+/// Reads only the planned lines, capping pathological lines at
+/// [`MAX_SHAPE_BYTES_PER_LINE`] on a char boundary (documented degradation).
+/// Gutter width from the total line-count digit count (mono estimate).
+fn gutter_width_for(total_lines: usize, theme: &umark_theme::UmarkTheme) -> Pixels {
+    let digits = total_lines.max(1).to_string().len();
+    let char_width = theme.typography.editor.text.size_points * 0.6;
+    px(char_width * (digits + 2) as f32)
+}
+
+/// Ranges of the accepted search matches for the current revision.
+fn find_match_ranges(
+    editor: &SourceEditor,
+) -> (Vec<std::ops::Range<usize>>, Option<std::ops::Range<usize>>) {
+    let Some(result) = editor.search_result() else {
+        return (Vec::new(), None);
+    };
+    if result.revision() != editor.state_ref().last_layout_revision {
+        return (Vec::new(), None);
+    }
+    let current_index = result.current_index();
+    let mut ranges = Vec::new();
+    let mut current = None;
+    for (index, match_) in result.all().iter().enumerate() {
+        let range = match_.start().get()..match_.end().get();
+        if index == current_index {
+            current = Some(range.clone());
+        }
+        ranges.push(range);
+    }
+    (ranges, current)
+}
+
+/// Builds colored text runs for one line from accepted highlight spans.
+fn highlight_runs_for_line(
+    spans: &[crate::highlighting::HighlightSpan],
+    content_start: usize,
+    text: &str,
+    font: gpui::Font,
+    palette: &crate::theme::EditorPalette,
+) -> Vec<TextRun> {
+    let content_end = content_start + text.len();
+    let mut runs: Vec<TextRun> = Vec::with_capacity(spans.len() * 2 + 1);
+    let mut cursor = content_start;
+    for span in spans {
+        let start = span.start.max(cursor);
+        let end = span.end.min(content_end);
+        if end <= start {
+            continue;
+        }
+        if start > cursor {
+            runs.push(TextRun {
+                len: start - cursor,
+                font: font.clone(),
+                color: palette.foreground,
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            });
+        }
+        runs.push(TextRun {
+            len: end - start,
+            font: font.clone(),
+            color: crate::theme::class_color(span.class, palette),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        });
+        cursor = end;
+    }
+    if cursor < content_end {
+        runs.push(TextRun {
+            len: content_end - cursor,
+            font: font.clone(),
+            color: palette.foreground,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        });
+    }
+    if runs.is_empty() {
+        runs.push(TextRun {
+            len: text.len(),
+            font,
+            color: palette.foreground,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        });
+    }
+    runs.into_iter().filter(|run| run.len > 0).collect()
+}
+
 fn read_visible_lines(
     document: &umark_document::DocumentBuffer,
     planned: &VisibleLineRange,
@@ -358,17 +575,48 @@ fn read_visible_lines(
         let Ok(content_span) = document.line_content_span(index) else {
             continue;
         };
-        let Ok(text) = document.slice_to_string(content_span) else {
+        let mut end = content_span.end().get();
+        let mut degraded = false;
+        if end - content_span.start().get() > MAX_SHAPE_BYTES_PER_LINE {
+            let capped = content_span.start().get() + MAX_SHAPE_BYTES_PER_LINE;
+            let mut boundary = capped;
+            while boundary > content_span.start().get()
+                && !text_is_char_boundary(document, boundary)
+            {
+                boundary -= 1;
+            }
+            end = boundary;
+            degraded = true;
+        }
+        let Ok(span) = umark_document::SourceSpan::try_new(
+            content_span.start(),
+            umark_document::Utf8Offset::new(end),
+        ) else {
+            continue;
+        };
+        let Ok(text) = document.slice_to_string(span) else {
             continue;
         };
         lines.push(LineText {
             line_index,
             content_start_utf8: content_span.start().get(),
-            content_end_utf8: content_span.end().get(),
+            content_end_utf8: end,
+            degraded,
             text,
         });
     }
     lines
+}
+
+fn text_is_char_boundary(document: &umark_document::DocumentBuffer, offset: usize) -> bool {
+    // A zero-byte slice request succeeds exactly on boundaries.
+    let Ok(span) = umark_document::SourceSpan::try_new(
+        umark_document::Utf8Offset::new(offset),
+        umark_document::Utf8Offset::new(offset),
+    ) else {
+        return false;
+    };
+    document.slice_to_string(span).is_ok()
 }
 
 /// Builds decoration runs splitting one line around the marked span.
@@ -430,12 +678,14 @@ pub fn clicked_offset(editor: &SourceEditor, position: gpui::Point<Pixels>) -> O
     let viewport = state.viewport_bounds?;
     let layouts = &state.last_layouts;
     let total_lines = layouts.last().map_or(1, |last| last.line_index + 1);
+    // Horizontal scrolling shifts painted text left; compensate the click.
+    let adjusted = point(position.x + state.horizontal_scroll, position.y);
     crate::selection_geometry::hit_test(
         layouts,
         viewport.origin,
         state.scroll_offset,
         state.editor_line_height(),
         total_lines,
-        position,
+        adjusted,
     )
 }

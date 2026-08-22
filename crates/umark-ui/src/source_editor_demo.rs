@@ -13,6 +13,7 @@ use gpui_component::{
     ActiveTheme as _, StyledExt as _, button::Button, button::ButtonVariants as _, h_flex, v_flex,
 };
 
+use gpui_component::input::{Input, InputState};
 use umark_document::DocumentBuffer;
 use umark_theme::umark_light;
 
@@ -22,6 +23,8 @@ const DEMO_DOCUMENT: &str = "# Umark Source Editor Core\n\nThis page is backed b
 pub struct SourceEditorDemo {
     document: Entity<DocumentBuffer>,
     editor: Entity<umark_source_editor::SourceEditor>,
+    find_input: Entity<InputState>,
+    replace_input: Entity<InputState>,
     status: String,
     _subscriptions: Vec<Subscription>,
 }
@@ -34,13 +37,34 @@ impl SourceEditorDemo {
             umark_source_editor::SourceEditor::new(document.clone(), umark_light(), window, cx)
         });
 
-        let subscriptions = vec![cx.observe(&document, |_, _, cx| {
-            cx.notify();
-        })];
+        let find_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Find (Cmd+G next, Cmd+Shift+G previous)")
+        });
+        let replace_input = cx.new(|cx| InputState::new(window, cx).placeholder("Replace with"));
+        let subscriptions = vec![
+            cx.observe(&document, |_, _, cx| {
+                cx.notify();
+            }),
+            cx.subscribe_in(
+                &find_input,
+                window,
+                |this, state, event: &gpui_component::input::InputEvent, inner_window, cx| {
+                    if matches!(event, gpui_component::input::InputEvent::Change) {
+                        let text = state.read(cx).value().to_string();
+                        this.editor.update(cx, |editor, update_cx| {
+                            editor.set_find_open(true, inner_window, update_cx);
+                            editor.set_find_query(&text, update_cx);
+                        });
+                    }
+                },
+            ),
+        ];
 
         Self {
             document,
             editor,
+            find_input,
+            replace_input,
             status: String::from("Formal editor over one shared DocumentBuffer"),
             _subscriptions: subscriptions,
         }
@@ -62,6 +86,30 @@ impl SourceEditorDemo {
     fn reveal_selection(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.editor
             .update(cx, |editor, cx| editor.reveal_selection(cx));
+    }
+
+    fn find_next(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.editor.update(cx, |editor, cx| {
+            editor.select_current_match(cx);
+            editor.find_next(cx);
+        });
+    }
+
+    fn find_previous(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.editor
+            .update(cx, |editor, cx| editor.find_previous(cx));
+    }
+
+    fn replace_current(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let replacement = self.replace_input.read(cx).value().to_string();
+        self.editor.update(cx, |editor, cx| {
+            editor.replace_current_match(&replacement, cx);
+        });
+    }
+
+    fn close_find(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.editor
+            .update(cx, |editor, cx| editor.set_find_open(false, window, cx));
     }
 }
 
@@ -165,6 +213,7 @@ impl Render for SourceEditorDemo {
                     ),
             )
             .child(render_diagnostics(&diagnostics, cx))
+            .child(self.render_find_bar(cx))
             // The editor fills the remaining vertical space.
             .child(
                 div()
@@ -178,6 +227,66 @@ impl Render for SourceEditorDemo {
                     .overflow_hidden()
                     .track_focus(&self.editor.read(cx).focus_handle(cx))
                     .child(self.editor.clone()),
+            )
+    }
+}
+
+impl SourceEditorDemo {
+    fn render_find_bar(&self, cx: &Context<Self>) -> impl IntoElement {
+        let match_label = match self.editor.read(cx).search_result() {
+            Some(result) if result.is_empty() => String::from("No matches"),
+            Some(result) => format!("{} / {}", result.current_index() + 1, result.len()),
+            None => String::from("Find"),
+        };
+        h_flex()
+            .w_full()
+            .gap_2()
+            .child(
+                div()
+                    .flex_1()
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .rounded_md()
+                    .px_2()
+                    .py_1()
+                    .child(Input::new(&self.find_input.clone())),
+            )
+            .child(
+                div()
+                    .min_w(px(72.))
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(match_label),
+            )
+            .child(
+                Button::new("find-prev")
+                    .label("<")
+                    .on_click(cx.listener(Self::find_previous)),
+            )
+            .child(
+                Button::new("find-next")
+                    .label(">")
+                    .on_click(cx.listener(Self::find_next)),
+            )
+            .child(
+                div()
+                    .w(px(160.))
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .rounded_md()
+                    .px_2()
+                    .py_1()
+                    .child(Input::new(&self.replace_input.clone())),
+            )
+            .child(
+                Button::new("replace-current")
+                    .label("Replace")
+                    .on_click(cx.listener(Self::replace_current)),
+            )
+            .child(
+                Button::new("close-find")
+                    .label("Close")
+                    .on_click(cx.listener(Self::close_find)),
             )
     }
 }

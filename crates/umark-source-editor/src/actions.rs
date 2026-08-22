@@ -61,6 +61,18 @@ actions!(
         SourceEditorCut,
         /// Replaces the selection with clipboard plain text.
         SourceEditorPaste,
+        /// Opens the Find bar.
+        SourceEditorFindOpen,
+        /// Jumps to the next match.
+        SourceEditorFindNext,
+        /// Jumps to the previous match.
+        SourceEditorFindPrevious,
+        /// Closes the Find bar and restores editor focus.
+        SourceEditorFindClose,
+        /// Scrolls one page down.
+        SourceEditorPageDown,
+        /// Scrolls one page up.
+        SourceEditorPageUp,
     ]
 );
 
@@ -119,5 +131,11 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("cmd-c", SourceEditorCopy, Some(KEY_CONTEXT)),
         KeyBinding::new("cmd-x", SourceEditorCut, Some(KEY_CONTEXT)),
         KeyBinding::new("cmd-v", SourceEditorPaste, Some(KEY_CONTEXT)),
+        KeyBinding::new("cmd-f", SourceEditorFindOpen, Some(KEY_CONTEXT)),
+        KeyBinding::new("cmd-g", SourceEditorFindNext, Some(KEY_CONTEXT)),
+        KeyBinding::new("cmd-shift-g", SourceEditorFindPrevious, Some(KEY_CONTEXT)),
+        KeyBinding::new("escape", SourceEditorFindClose, Some(KEY_CONTEXT)),
+        KeyBinding::new("pagedown", SourceEditorPageDown, Some(KEY_CONTEXT)),
+        KeyBinding::new("pageup", SourceEditorPageUp, Some(KEY_CONTEXT)),
     ]);
 }

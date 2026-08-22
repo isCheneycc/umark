@@ -65,21 +65,28 @@ The selected longbridge workspace also enables `runtime_shaders`, `x11`, and `wa
 
 ## Source Editor Dependencies
 
-Step 6C gives `umark-source-editor` one new direct production dependency:
+Steps 6C and 6D give `umark-source-editor` three direct production
+dependencies beyond GPUI:
 
 ```text
 umark-source-editor
 ├── gpui (locked Zed revision)
 ├── gpui-component (locked longbridge revision)
-├── unicode-segmentation = 1.12.0
+├── unicode-segmentation = 1.12.0 (default features)
+├── tree-sitter = 0.26.9 (default features disabled)
+├── tree-sitter-md = 0.5.3 (default features disabled; parser)
 ├── umark-document
 └── umark-theme
 ```
 
-`unicode-segmentation` is pinned exactly in the root manifest with default
-features. It is used only inside the Source Editor's boundary engine for
-Extended Grapheme Clusters and UAX #29 word segments. No internal Umark crate
-other than `umark-source-editor` may depend on it.
+`unicode-segmentation` powers Extended Grapheme Clusters and UAX #29 word
+segments in the boundary engine. `tree-sitter`/`tree-sitter-md` power the
+source-highlighting side pipeline; their resolved trees contain regex,
+streaming-iterator, tree-sitter-language, and cc/serde_json build-time only —
+no CLI, Clap, Oniguruma, second GPUI, or network runtime. The pre-existing
+Syntect entry inside pinned `gpui-base` predates Step 6D and is unchanged.
+No internal Umark crate other than `umark-source-editor` may depend on any of
+these.
 
 ## Document Core Dependencies
 

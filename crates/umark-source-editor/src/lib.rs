@@ -21,14 +21,17 @@ pub mod editor_state;
 pub mod element;
 pub mod events;
 pub mod grapheme;
+pub mod highlighting;
 pub mod ime_spike;
 pub mod input_handler;
 pub mod input_handler_proof;
 pub mod layout;
 pub mod low_level_input_spike;
 pub mod navigation;
+pub mod search;
 pub mod selection_geometry;
 pub mod theme;
+pub mod viewport;
 
 #[cfg(test)]
 #[path = "tests.rs"]

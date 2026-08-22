@@ -1176,3 +1176,268 @@ fn grapheme_engine_resolves_boundaries_in_a_large_document() {
     assert_eq!(cluster.start().get(), probe);
     assert_eq!(cluster.end().get() - cluster.start().get(), 4);
 }
+
+// ---------------------------------------------------------------------------
+// Step 6D — Search
+// ---------------------------------------------------------------------------
+
+#[test]
+fn search_finds_ascii_cjk_and_emoji_matches() {
+    use crate::search::{SearchCoordinator, SearchOptions, SearchQuery};
+    let buffer = DocumentBuffer::from_text("alpha 中文 beta 😀 alpha");
+    let doc = snapshot(&buffer);
+    let mut coordinator = SearchCoordinator::new();
+
+    let preparation = must(
+        coordinator.prepare(&doc, &SearchQuery::new("alpha"), &SearchOptions::default()),
+        "prepare",
+    );
+    let completion = match preparation {
+        crate::search::SearchPreparation::Job(job) => {
+            match std::thread::spawn(move || job.run()).join() {
+                Ok(completion) => completion,
+                Err(payload) => panic!("worker panicked: {payload:?}"),
+            }
+        }
+        crate::search::SearchPreparation::Coalesced(_) => panic!("first request must be a job"),
+    };
+    assert_eq!(
+        coordinator.accept(&completion),
+        crate::search::SearchAcceptance::Accepted
+    );
+    let result = some(coordinator.result(), "result set");
+    assert_eq!(result.len(), 2);
+    assert_eq!(result.all()[0].start().get(), 0);
+    assert_eq!(result.all()[1].start().get(), 23);
+
+    // CJK and emoji needles.
+    for (needle, expected) in [("中文", 1usize), ("😀", 1)] {
+        let preparation = must(
+            coordinator.prepare(&doc, &SearchQuery::new(needle), &SearchOptions::default()),
+            "prepare cjk",
+        );
+        let completion = match preparation {
+            crate::search::SearchPreparation::Job(job) => job.run(),
+            crate::search::SearchPreparation::Coalesced(_) => panic!("new needle must be a job"),
+        };
+        coordinator.accept(&completion);
+        assert_eq!(some(coordinator.result(), "result").len(), expected);
+    }
+}
+
+#[test]
+fn search_wraps_next_and_previous() {
+    use crate::search::{SearchCoordinator, SearchOptions, SearchQuery};
+    let buffer = DocumentBuffer::from_text("a b a b a");
+    let doc = snapshot(&buffer);
+    let mut coordinator = SearchCoordinator::new();
+    let preparation = must(
+        coordinator.prepare(&doc, &SearchQuery::new("a"), &SearchOptions::default()),
+        "prepare",
+    );
+    let completion = match preparation {
+        crate::search::SearchPreparation::Job(job) => job.run(),
+        crate::search::SearchPreparation::Coalesced(_) => panic!("first must be job"),
+    };
+    coordinator.accept(&completion);
+    let result = some(coordinator.result_mut(), "result");
+    assert_eq!(result.current_index(), 0);
+    some(result.advance(), "next");
+    assert_eq!(result.current_index(), 1);
+    // Wrap forward past the end.
+    some(result.advance(), "wrap next 2");
+    some(result.advance(), "wrap next 3");
+    assert_eq!(result.current_index(), 0);
+    // Wrap backward before the start.
+    let wrapped = some(result.retreat(), "wrap prev");
+    assert_eq!(wrapped.start().get(), 8);
+}
+
+#[test]
+fn ascii_case_folding_only() {
+    use crate::search::{SearchCoordinator, SearchOptions, SearchQuery};
+    let buffer = DocumentBuffer::from_text("Hello HELLO hello ÜBER über");
+    let doc = snapshot(&buffer);
+    let mut coordinator = SearchCoordinator::new();
+
+    let insensitive = SearchOptions {
+        case_sensitive: false,
+        ascii_case_insensitive: true,
+    };
+    let preparation = must(
+        coordinator.prepare(&doc, &SearchQuery::new("hello"), &insensitive),
+        "prepare",
+    );
+    match preparation {
+        crate::search::SearchPreparation::Job(job) => {
+            coordinator.accept(&job.run());
+        }
+        crate::search::SearchPreparation::Coalesced(_) => panic!("new options need a job"),
+    }
+    // Three ASCII matches only — ÜBER/über are not ASCII-foldable.
+    assert_eq!(some(coordinator.result(), "result").len(), 3);
+
+    let sensitive = SearchOptions {
+        case_sensitive: true,
+        ascii_case_insensitive: false,
+    };
+    let preparation = must(
+        coordinator.prepare(&doc, &SearchQuery::new("hello"), &sensitive),
+        "prepare sensitive",
+    );
+    match preparation {
+        crate::search::SearchPreparation::Job(job) => {
+            coordinator.accept(&job.run());
+        }
+        crate::search::SearchPreparation::Coalesced(_) => panic!("new options need a job"),
+    }
+    assert_eq!(some(coordinator.result(), "result").len(), 1);
+}
+
+#[test]
+fn empty_query_and_close_clear_results() {
+    use crate::search::{SearchCoordinator, SearchOptions, SearchQuery};
+    let buffer = DocumentBuffer::from_text("text");
+    let doc = snapshot(&buffer);
+    let mut coordinator = SearchCoordinator::new();
+    let preparation = must(
+        coordinator.prepare(&doc, &SearchQuery::new(""), &SearchOptions::default()),
+        "empty prepare",
+    );
+    match preparation {
+        crate::search::SearchPreparation::Job(job) => {
+            coordinator.accept(&job.run());
+        }
+        crate::search::SearchPreparation::Coalesced(_) => panic!("empty needs its own generation"),
+    }
+    let result = some(coordinator.result(), "cleared-but-present set");
+    assert!(result.is_empty());
+    coordinator.clear();
+    assert!(coordinator.result().is_none());
+}
+
+#[test]
+fn stale_search_results_are_rejected() {
+    use crate::search::{SearchCoordinator, SearchOptions, SearchQuery};
+    let mut buffer = DocumentBuffer::from_text("one two");
+    let doc = snapshot(&buffer);
+    let mut coordinator = SearchCoordinator::new();
+    let preparation = must(
+        coordinator.prepare(&doc, &SearchQuery::new("two"), &SearchOptions::default()),
+        "prepare",
+    );
+    let old_completion = match preparation {
+        crate::search::SearchPreparation::Job(job) => job.run(),
+        crate::search::SearchPreparation::Coalesced(_) => panic!("first must be job"),
+    };
+
+    // Advance the document, then deliver the obsolete completion.
+    must(
+        apply_committed_replacement(&mut buffer, collapsed(7), None, "!"),
+        "edit",
+    );
+    let new_doc = snapshot(&buffer);
+    let preparation = must(
+        coordinator.prepare(
+            &new_doc,
+            &SearchQuery::new("two!"),
+            &SearchOptions::default(),
+        ),
+        "prepare 2",
+    );
+    let _fresh = match preparation {
+        crate::search::SearchPreparation::Job(job) => job.run(),
+        crate::search::SearchPreparation::Coalesced(_) => panic!("second must be job"),
+    };
+    assert_eq!(
+        coordinator.accept(&old_completion),
+        crate::search::SearchAcceptance::StaleGeneration,
+        "an old-generation completion must never become live"
+    );
+}
+
+#[test]
+fn replace_current_uses_one_transaction_and_requeries() {
+    use crate::search::{SearchCoordinator, SearchOptions, SearchQuery};
+    let mut buffer = DocumentBuffer::from_text("cat catalog cat");
+    let doc = snapshot(&buffer);
+    let mut coordinator = SearchCoordinator::new();
+    let preparation = must(
+        coordinator.prepare(&doc, &SearchQuery::new("cat"), &SearchOptions::default()),
+        "prepare",
+    );
+    let completion = match preparation {
+        crate::search::SearchPreparation::Job(job) => job.run(),
+        crate::search::SearchPreparation::Coalesced(_) => panic!("first must be job"),
+    };
+    coordinator.accept(&completion);
+
+    let first = some(
+        coordinator.result().and_then(|result| result.current()),
+        "current match",
+    );
+    let outcome = must(
+        crate::search::replace_current(
+            &mut buffer,
+            collapsed(first.start().get()),
+            first.span(),
+            "dog",
+        ),
+        "replace",
+    );
+    assert_eq!(buffer.materialize_text(), "dog catalog cat");
+    assert!(outcome.committed_to_history);
+
+    // Re-query against the new revision.
+    let new_doc = snapshot(&buffer);
+    let preparation = must(
+        coordinator.prepare(
+            &new_doc,
+            &SearchQuery::new("dog"),
+            &SearchOptions::default(),
+        ),
+        "requery",
+    );
+    match preparation {
+        crate::search::SearchPreparation::Job(job) => {
+            coordinator.accept(&job.run());
+        }
+        crate::search::SearchPreparation::Coalesced(_) => panic!("new revision must requery"),
+    }
+    assert_eq!(some(coordinator.result(), "result").len(), 1);
+
+    some(must(undo(&mut buffer), "undo"), "entry");
+    assert_eq!(buffer.materialize_text(), "cat catalog cat");
+}
+
+#[test]
+fn ten_mib_search_runs_on_a_worker_thread() {
+    use crate::search::{SearchCoordinator, SearchOptions, SearchQuery};
+    let chunk = "needle hay hay hay\n";
+    let repeated = chunk.repeat((10 * 1024 * 1024) / chunk.len());
+    let buffer = DocumentBuffer::from_text(&repeated);
+    let doc = snapshot(&buffer);
+    let mut coordinator = SearchCoordinator::new();
+    let preparation = must(
+        coordinator.prepare(&doc, &SearchQuery::new("needle"), &SearchOptions::default()),
+        "prepare",
+    );
+    let completion = match preparation {
+        crate::search::SearchPreparation::Job(job) => {
+            match std::thread::spawn(move || job.run()).join() {
+                Ok(completion) => completion,
+                Err(payload) => panic!("worker panicked: {payload:?}"),
+            }
+        }
+        crate::search::SearchPreparation::Coalesced(_) => panic!("first must be job"),
+    };
+    coordinator.accept(&completion);
+    let count = some(coordinator.result(), "result").len();
+    assert_eq!(count, repeated.matches("needle").count());
+}
+
+#[test]
+fn search_jobs_are_send_and_static() {
+    fn assert_send<T: Send + 'static>() {}
+    assert_send::<crate::search::SearchJob>();
+}

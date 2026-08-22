@@ -26,7 +26,9 @@ use crate::editing;
 use crate::editor_state::SourceEditorState;
 use crate::events::SourceEditorEvent;
 use crate::grapheme::GraphemeEngine;
+use crate::highlighting::{SyntaxCoordinator, SyntaxPreparation};
 use crate::navigation::{self, MoveDirection, VisualXProvider};
+use crate::search::{SearchCoordinator, SearchOptions, SearchPreparation, SearchQuery};
 
 /// What an applied operation wants recorded after the buffer update closes.
 enum AppliedEffect {
@@ -48,6 +50,14 @@ pub struct SourceEditor {
     /// Byte offset where the active mouse drag started; `None` when not
     /// dragging.
     drag_anchor: Option<usize>,
+    /// Tree-sitter highlight coordinator (source coloring only).
+    syntax: SyntaxCoordinator,
+    /// Current-document search coordinator.
+    search: SearchCoordinator,
+    /// Whether the Find bar is open.
+    find_open: bool,
+    /// The active search needle.
+    find_query: SearchQuery,
     _subscriptions: [Subscription; 2],
 }
 
@@ -86,11 +96,41 @@ impl SourceEditor {
             cx.notify();
         });
 
-        Self {
+        let mut this = Self {
             document,
             state,
             drag_anchor: None,
+            syntax: SyntaxCoordinator::new(),
+            search: SearchCoordinator::new(),
+            find_open: false,
+            find_query: SearchQuery::new(String::new()),
             _subscriptions: [focus_subscription, blur_subscription],
+        };
+        // Initial highlight for the injected document.
+        this.schedule_highlight(cx);
+        this
+    }
+
+    /// Schedules one background tree-sitter job for the current revision.
+    fn schedule_highlight(&mut self, cx: &mut Context<Self>) {
+        if self.document.read(cx).composition().is_some() {
+            return;
+        }
+        let snapshot = self.document.read(cx).snapshot();
+        match self.syntax.prepare(&snapshot) {
+            Ok(SyntaxPreparation::Job(job)) => {
+                let task = cx.background_executor().spawn(async move { job.run() });
+                cx.spawn(async move |this, cx| {
+                    let completion = task.await;
+                    let _ = this.update(cx, |editor, cx| {
+                        editor.syntax.accept(&completion);
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            Ok(SyntaxPreparation::Coalesced(_)) => {}
+            Err(error) => self.state.record_error("highlight scheduling", error),
         }
     }
 
@@ -103,6 +143,12 @@ impl SourceEditor {
     /// Read access to interactive state for the element and input handler.
     pub(crate) fn state_ref(&self) -> &SourceEditorState {
         &self.state
+    }
+
+    /// Accepted highlight spans for the current revision.
+    pub(crate) fn highlight_spans(&self) -> Option<&[crate::highlighting::HighlightSpan]> {
+        let spans = self.syntax.current()?;
+        (self.syntax.current_revision()? == self.state.last_layout_revision).then_some(spans)
     }
 
     /// Write access to interactive state for the element.
@@ -460,6 +506,157 @@ impl SourceEditor {
         cx.notify();
     }
 
+    // -- Step 6D: find / search -------------------------------------------
+
+    /// Opens or closes the Find bar. Closing clears results and restores
+    /// editor focus.
+    pub fn set_find_open(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.find_open = open;
+        if open {
+            self.focus(window, cx);
+        } else {
+            self.search.clear();
+            self.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Reports whether the Find bar is open.
+    #[must_use]
+    pub const fn is_find_open(&self) -> bool {
+        self.find_open
+    }
+
+    /// Updates the search needle and re-queries the committed snapshot.
+    pub fn set_find_query(&mut self, needle: &str, cx: &mut Context<Self>) {
+        self.find_query = SearchQuery::new(needle.to_string());
+        if self.document.read(cx).composition().is_some() {
+            return;
+        }
+        let snapshot = self.document.read(cx).snapshot();
+        match self
+            .search
+            .prepare(&snapshot, &self.find_query, &SearchOptions::default())
+        {
+            Ok(SearchPreparation::Job(job)) => {
+                let task = cx.background_executor().spawn(async move { job.run() });
+                cx.spawn(async move |this, cx| {
+                    let completion = task.await;
+                    let _ = this.update(cx, |editor, cx| {
+                        editor.search.accept(&completion);
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            Ok(SearchPreparation::Coalesced(_)) => {}
+            Err(error) => self.state.record_error("search scheduling", error),
+        }
+        cx.notify();
+    }
+
+    /// The live search result set.
+    #[must_use]
+    pub fn search_result(&self) -> Option<&crate::search::SearchResultSet> {
+        self.search.result()
+    }
+
+    /// Moves to the next match (wraps) and reveals it.
+    pub fn find_next(&mut self, cx: &mut Context<Self>) {
+        let Some(match_) = self.search.result_mut().and_then(|result| result.advance()) else {
+            return;
+        };
+        self.reveal_offset(match_.start().get(), cx);
+        cx.notify();
+    }
+
+    /// Moves to the previous match (wraps) and reveals it.
+    pub fn find_previous(&mut self, cx: &mut Context<Self>) {
+        let Some(match_) = self.search.result_mut().and_then(|result| result.retreat()) else {
+            return;
+        };
+        self.reveal_offset(match_.start().get(), cx);
+        cx.notify();
+    }
+
+    /// Selects the current match.
+    pub fn select_current_match(&mut self, cx: &mut Context<Self>) {
+        let Some(match_) = self.search.result().and_then(|result| result.current()) else {
+            return;
+        };
+        let selection = Selection::new(
+            umark_document::TextAnchor::before(match_.start()),
+            umark_document::TextAnchor::after(match_.end()),
+        );
+        self.set_selection(selection, cx);
+        self.reveal_offset(match_.start().get(), cx);
+    }
+
+    /// Replaces the current match through one transaction, then re-queries.
+    pub fn replace_current_match(&mut self, replacement: &str, cx: &mut Context<Self>) {
+        if self.state.read_only {
+            self.state
+                .record_error("replace rejected", "editor is read-only");
+            cx.notify();
+            return;
+        }
+        let Some(match_) = self.search.result().and_then(|result| result.current()) else {
+            return;
+        };
+        let selection = self.state.selection;
+        let effect = self.document.update(cx, |buffer, _| {
+            crate::search::replace_current(buffer, selection, match_.span(), replacement)
+                .map_or_else(
+                    |error| AppliedEffect::Failed(error.to_string()),
+                    AppliedEffect::Committed,
+                )
+        });
+        self.finish_effect(effect, cx);
+        let needle = self.find_query.as_str().to_string();
+        self.set_find_query(&needle, cx);
+    }
+
+    /// Scrolls the given offset into view.
+    pub fn reveal_offset(&mut self, offset: usize, cx: &mut Context<Self>) {
+        let Some(bounds) = self.state.viewport_bounds else {
+            return;
+        };
+        let layouts = self.state.last_layouts.clone();
+        let Some(line) = crate::selection_geometry::find_layout_for_offset(&layouts, offset) else {
+            return;
+        };
+        let line_top = line.origin.y - bounds.origin.y;
+        let viewport_height = bounds.size.height;
+        if line_top < gpui::Pixels::ZERO {
+            self.state.scroll_offset -= line_top;
+        } else if line_top + line.line_height > viewport_height {
+            self.state.scroll_offset += line_top + line.line_height - viewport_height;
+        }
+        cx.notify();
+    }
+
+    /// Scrolls by whole pages; positive is down.
+    pub fn page_scroll(&mut self, pages: f32, cx: &mut Context<Self>) {
+        let total_lines = self.document.read(cx).len_lines();
+        if let Some(bounds) = self.state.viewport_bounds {
+            let content_width = self
+                .state
+                .last_layouts
+                .iter()
+                .map(|laid| laid.shaped.width())
+                .fold(gpui::px(0.), |a: gpui::Pixels, b: gpui::Pixels| a.max(b));
+            let mut viewport = crate::viewport::SourceEditorViewport::new(
+                bounds.size.height,
+                bounds.size.width,
+                self.state.editor_line_height(),
+            );
+            viewport.vertical.offset = self.state.scroll_offset;
+            viewport.scroll_pages(pages, total_lines, content_width);
+            self.state.scroll_offset = viewport.vertical.offset;
+        }
+        cx.notify();
+    }
+
     /// Sets the interactive selection directly (mouse, keyboard, platform).
     pub fn set_selection(&mut self, selection: Selection, cx: &mut Context<Self>) {
         self.state.selection = selection;
@@ -546,6 +743,7 @@ impl SourceEditor {
                     selection: self.state.selection,
                 });
                 cx.emit(SourceEditorEvent::RequestRevealSelection);
+                self.schedule_highlight(cx);
             }
             AppliedEffect::MarkedResolved(outcome) => {
                 self.state.selection = outcome.selection_after;
@@ -701,7 +899,29 @@ impl SourceEditor {
     ) {
         let total_lines = self.document.read(cx).len_lines();
         let delta = event.delta.pixel_delta(window.line_height());
+        if delta.x != gpui::Pixels::ZERO {
+            self.scroll_horizontally_by(delta.x, cx);
+        }
         self.scroll_by(delta.y, total_lines, cx);
+    }
+
+    fn scroll_horizontally_by(&mut self, delta: gpui::Pixels, cx: &mut Context<Self>) {
+        let content_width = self
+            .state
+            .last_layouts
+            .iter()
+            .map(|laid| laid.shaped.width())
+            .fold(gpui::px(0.), |a: gpui::Pixels, b: gpui::Pixels| a.max(b))
+            + crate::selection_geometry::TEXT_INSET_X * 2.;
+        let Some(bounds) = self.state.viewport_bounds else {
+            return;
+        };
+        self.state.horizontal_scroll = crate::viewport::clamp_horizontal(
+            self.state.horizontal_scroll - delta,
+            content_width,
+            bounds.size.width,
+        );
+        cx.notify();
     }
 
     pub(crate) fn on_undo_action(
@@ -938,6 +1158,37 @@ impl Render for SourceEditor {
             .on_action(cx.listener(Self::on_copy_action))
             .on_action(cx.listener(Self::on_cut_action))
             .on_action(cx.listener(Self::on_paste_action))
+            .on_action(
+                cx.listener(|this, _: &crate::actions::SourceEditorFindOpen, w, cx| {
+                    this.set_find_open(true, w, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &crate::actions::SourceEditorFindClose, w, cx| {
+                    this.set_find_open(false, w, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &crate::actions::SourceEditorFindNext, _, cx| {
+                    this.select_current_match(cx);
+                    this.find_next(cx);
+                }),
+            )
+            .on_action(cx.listener(
+                |this, _: &crate::actions::SourceEditorFindPrevious, _, cx| {
+                    this.find_previous(cx);
+                },
+            ))
+            .on_action(
+                cx.listener(|this, _: &crate::actions::SourceEditorPageDown, _, cx| {
+                    this.page_scroll(1.0, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &crate::actions::SourceEditorPageUp, _, cx| {
+                    this.page_scroll(-1.0, cx);
+                }),
+            )
             .size_full()
             .child(crate::element::SourceEditorElement::new(cx.entity()))
     }

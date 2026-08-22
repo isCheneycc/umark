@@ -90,6 +90,8 @@ pub struct SourceEditorState {
     pub desired_visual_x: Option<Pixels>,
     /// Current vertical scroll offset.
     pub scroll_offset: Pixels,
+    /// Current horizontal scroll offset (no-wrap source mode).
+    pub horizontal_scroll: Pixels,
     /// Last known element bounds in window coordinates.
     pub viewport_bounds: Option<Bounds<Pixels>>,
     /// The physical-line span planned by the last frame.
@@ -98,6 +100,8 @@ pub struct SourceEditorState {
     pub last_layout_revision: DocumentRevision,
     /// Lines painted by the last frame, for hit testing and IME bounds.
     pub last_layouts: Vec<LaidOutLine>,
+    /// How many visible lines exceeded the shaping cap this frame.
+    pub degraded_lines: usize,
     /// Bounded shaped-line cache.
     pub layout_cache: LayoutCache,
     /// Caret rectangle in window coordinates from the last paint.
@@ -117,10 +121,12 @@ impl SourceEditorState {
             focus_handle,
             desired_visual_x: None,
             scroll_offset: Pixels::ZERO,
+            horizontal_scroll: Pixels::ZERO,
             viewport_bounds: None,
             visible_range: VisibleLineRange { first: 0, end: 0 },
             last_layout_revision: DocumentRevision::INITIAL,
             last_layouts: Vec::new(),
+            degraded_lines: 0,
             layout_cache: LayoutCache::default(),
             caret_bounds: None,
             read_only: false,

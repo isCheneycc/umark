@@ -12,6 +12,10 @@ Step 6C adds `unicode-segmentation` 1.12.0 as a production dependency of
 grapheme-boundary engine and UAX #29 word segmentation. Dual-licensed under
 MIT OR Apache-2.0.
 
+Step 6D adds `tree-sitter` 0.26.9 (default features disabled) and
+`tree-sitter-md` 0.5.3 (`parser` feature) as production dependencies of
+`umark-source-editor` for the Markdown source-highlighting side pipeline.
+
 Step 4C adds `quickcheck` 1.1.0 only as a development dependency of
 `umark-document`, with default features disabled. It is used by tests and is
 not shipped in Umark product binaries or linked through the FFI release path.
@@ -158,6 +162,16 @@ SOFTWARE.
 - Usage: Extended Grapheme Cluster and word-boundary segmentation inside the
   Source Editor's boundary engine (`umark-source-editor/src/grapheme.rs`).
   No other crate may depend on it.
+
+## tree-sitter 0.26.9 / tree-sitter-md 0.5.3
+
+- Packages: `tree-sitter`, `tree-sitter-md`
+- Versions: locked exactly (0.26.9 / 0.5.3); md uses the `parser` feature
+- License: MIT
+- Copyright: Copyright (c) 2014-present, the Tree-sitter authors;
+  Copyright (c) 2022 MDeiml (tree-sitter-markdown)
+- Usage: Markdown block + inline grammars and the official highlight queries
+  for the Source Editor's source-coloring pipeline only.
 
 ## thiserror 2.0.20
 

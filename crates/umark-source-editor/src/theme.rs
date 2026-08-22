@@ -75,6 +75,48 @@ pub struct EditorPalette {
     pub line_number_active: Hsla,
     /// Composition underline color.
     pub composition_underline: Hsla,
+    /// Gutter divider / generic punctuation.
+    pub punctuation: Hsla,
+    /// Heading content text.
+    pub heading_text: Hsla,
+    /// Fenced and indented code text.
+    pub code_text: Hsla,
+    /// Inline code text.
+    pub inline_code: Hsla,
+    /// Link labels (visible link text).
+    pub link_label: Hsla,
+    /// Link destinations.
+    pub link_destination: Hsla,
+    /// Heading markers.
+    pub heading_marker: Hsla,
+    /// List markers.
+    pub list_marker: Hsla,
+    /// Block quote markers.
+    pub block_quote_marker: Hsla,
+    /// Table delimiters.
+    pub table_delimiter: Hsla,
+    /// Task checkboxes.
+    pub task_checkbox: Hsla,
+    /// Thematic breaks.
+    pub thematic_break: Hsla,
+    /// Emphasis markers.
+    pub emphasis_marker: Hsla,
+    /// Strong markers.
+    pub strong_marker: Hsla,
+    /// Strike markers.
+    pub strike_marker: Hsla,
+    /// Fence markers and info strings.
+    pub code_fence: Hsla,
+    /// HTML tags/blocks.
+    pub html_tag: Hsla,
+    /// Comments.
+    pub comment: Hsla,
+    /// Escapes and character references.
+    pub escape: Hsla,
+    /// Find-match highlight (non-current).
+    pub find_match: Hsla,
+    /// Current find match.
+    pub find_match_current: Hsla,
 }
 
 impl EditorPalette {
@@ -107,7 +149,58 @@ impl EditorPalette {
             line_number: color_to_hsla(*line_number),
             line_number_active: color_to_hsla(*line_number_active),
             composition_underline: color_to_hsla(*composition_underline),
+            punctuation: color_to_hsla(theme.syntax.punctuation),
+            heading_text: color_to_hsla(theme.markdown.heading_text),
+            code_text: color_to_hsla(theme.markdown.code_text),
+            inline_code: color_to_hsla(theme.markdown.inline_code_text),
+            link_label: color_to_hsla(theme.markdown.link),
+            link_destination: color_to_hsla(theme.syntax.link_destination),
+            heading_marker: color_to_hsla(theme.syntax.heading_marker),
+            list_marker: color_to_hsla(theme.syntax.list_marker),
+            block_quote_marker: color_to_hsla(theme.syntax.punctuation),
+            table_delimiter: color_to_hsla(theme.syntax.punctuation),
+            task_checkbox: color_to_hsla(theme.markdown.task_checked),
+            thematic_break: color_to_hsla(theme.markdown.thematic_break),
+            emphasis_marker: color_to_hsla(theme.syntax.emphasis_marker),
+            strong_marker: color_to_hsla(theme.syntax.strong_marker),
+            strike_marker: color_to_hsla(theme.syntax.strike_marker),
+            code_fence: color_to_hsla(theme.syntax.code_fence),
+            html_tag: color_to_hsla(theme.syntax.tag),
+            comment: color_to_hsla(theme.syntax.comment),
+            escape: color_to_hsla(theme.syntax.escape),
+            find_match: color_to_hsla(theme.editor.find_match),
+            find_match_current: color_to_hsla(theme.editor.find_match_current),
         }
+    }
+}
+
+/// Maps one highlight class onto its theme color.
+#[must_use]
+pub fn class_color(class: crate::highlighting::HighlightClass, palette: &EditorPalette) -> Hsla {
+    use crate::highlighting::HighlightClass as C;
+    match class {
+        C::HeadingMarker => palette.heading_marker,
+        C::HeadingText => palette.heading_text,
+        C::EmphasisMarker => palette.emphasis_marker,
+        C::StrongMarker => palette.strong_marker,
+        C::StrikeMarker => palette.strike_marker,
+        C::InlineCode => palette.inline_code,
+        C::CodeFence => palette.code_fence,
+        C::CodeInfo => palette.code_fence,
+        C::CodeText => palette.code_text,
+        C::LinkLabel => palette.link_label,
+        C::LinkDestination => palette.link_destination,
+        C::ImageMarker => palette.punctuation,
+        C::ListMarker => palette.list_marker,
+        C::TaskCheckbox => palette.task_checkbox,
+        C::BlockQuoteMarker => palette.block_quote_marker,
+        C::TableDelimiter => palette.table_delimiter,
+        C::ThematicBreak => palette.thematic_break,
+        C::Html => palette.html_tag,
+        C::Comment => palette.comment,
+        C::Escape => palette.escape,
+        C::Punctuation => palette.punctuation,
+        C::Plain => palette.foreground,
     }
 }
 

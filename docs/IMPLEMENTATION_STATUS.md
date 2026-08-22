@@ -2,11 +2,23 @@
 
 ## Current milestone
 
-M0 — Step 6C: grapheme-safe editing, selection, and clipboard — **accepted**
+M0 — Step 6D: viewport, search, and tree-sitter highlighting — **accepted**
 
 ## Outcome
 
-> **Step 6C makes the formal editor grapheme-safe: UAX #29 cluster and word
+> **Step 6D completes the Step 6 arc: a formalized viewport (bounded shaped-
+> line cache, clamped vertical + horizontal scroll, page keys, gutter line
+> numbers with theme tokens, long-line degradation), a Tree-sitter Markdown
+> highlight side pipeline (official queries + supplement, deterministic
+> overlap priority, stale-rejection protocol, composition gate), and
+> current-document search (wrap-around find, ASCII-insensitive option,
+> Replace Current through unified history) with a minimal Find bar; the full
+> locked quality gate and FFI F1 regression passed (140 source-editor tests,
+> 351 workspace tests).**
+
+The prior milestone results remain accepted:
+
+- Step 6C makes the formal editor grapheme-safe: UAX #29 cluster and word
 > boundaries over a new O(log N) document chunk API, full macOS keyboard
 > navigation (arrows/Home/End/Cmd/Option with desired-x and anchor
 > preservation), cluster-atomic Backspace/Delete through single history
@@ -57,6 +69,9 @@ The prior milestone results remain accepted:
 
 ## Baseline and locked environment
 
+- Step 6D baseline: `94962c1b333dd65d2585dccbd04ef01e4b5874a1`.
+- Baseline subject:
+  `feat(source-editor): add grapheme-safe editing and selection`.
 - Step 6C baseline: `1139416a25686c6486e7c3fc4a901d1672dd0715`.
 - Baseline subject:
   `feat(source-editor): add document-backed GPUI editor core`.
@@ -145,6 +160,21 @@ document core exposes exactly two new methods (`chunk_at_utf8`,
 `docs/SOURCE_EDITOR_INTERACTIONS.md`,
 `docs/adr/015-grapheme-selection-and-clipboard.md`, and
 `docs/STEP_6C_HANDOFF.md`.
+
+## Step 6D viewport, search, highlighting
+
+`umark-source-editor` gained `viewport.rs` (formal scroll/cache/invalidation
+state), `highlighting.rs` (SyntaxCoordinator/Job/Completion over
+tree-sitter-md with the official highlight queries plus a typed supplement),
+and `search.rs` (generation-tied coordinator with one materialization per
+generation on a worker thread). The element paints a gutter, colored runs
+from accepted highlight spans, find-match quads, and degrades lines beyond
+20 000 shaped bytes. Incremental InputEdit reuse is deliberately not
+implemented (dual-tree grammar), documented as full background parse with
+stale rejection. See `docs/SOURCE_EDITOR_VIEWPORT.md`,
+`docs/SOURCE_HIGHLIGHTING.md`, `docs/SOURCE_SEARCH.md`,
+`docs/adr/016-source-editor-viewport-and-highlighting.md`, and
+`docs/STEP_6D_HANDOFF.md`.
 
 ## Step 5A renderer-neutral semantic model
 
@@ -394,7 +424,7 @@ standard library only. Comrak remains only through `umark-markdown`,
 `umark-render-model` remains a zero-dependency leaf, and the locked GPUI
 revisions did not move.
 
-The Step 6C FFI rebuild returned exactly `F1`: arm64 static library and Swift
+The Step 6D FFI rebuild returned exactly `F1`: arm64 static library and Swift
 Probe, platform macOS, minos 14.0.
 
 ## Last accepted quality gate
@@ -410,16 +440,23 @@ Probe, platform macOS, minos 14.0.
 | Workspace check | Passed |
 | Rustfmt check | Passed |
 | Workspace Clippy with `-D warnings` | Passed |
-| `cargo test -p umark-source-editor --locked` | 114 passed, 0 failed: 43 spike + Step 6B suite + 22 interaction tests |
+| `cargo test -p umark-source-editor --locked` | 140 passed, 0 failed: 43 spike + Steps 6B/6C suites + 26 Step 6D tests |
+| `cargo tree -p umark-source-editor --locked` | tree-sitter 0.26.9 / tree-sitter-md 0.5.3 resolved; no CLI/Clap/Oniguruma/second-GPUI/network in the new trees |
 | `cargo tree -p umark-source-editor --locked` | unicode-segmentation pinned to exactly 1.12.0; source-editor only |
 | `cargo test -p umark-theme --locked` | 32 passed, 0 failed + 1 doc-test |
-| Workspace tests | 325 passed, 0 failed + 1 theme doc-test |
+| Workspace tests | 351 passed, 0 failed + 1 theme doc-test |
 | `cargo doc -p umark-theme --no-deps` with `RUSTDOCFLAGS=-D warnings` | Passed |
 | FFI Spike test | Rebuilt and returned exactly `F1` |
 | `git diff --check` | Passed |
 
 ## Documentation
 
+- Viewport contract: `docs/SOURCE_EDITOR_VIEWPORT.md`.
+- Highlighting contract: `docs/SOURCE_HIGHLIGHTING.md`.
+- Search contract: `docs/SOURCE_SEARCH.md`.
+- Viewport/highlighting architecture decision:
+  `docs/adr/016-source-editor-viewport-and-highlighting.md`.
+- Step 6D completion record: `docs/STEP_6D_HANDOFF.md`.
 - Editor interactions contract: `docs/SOURCE_EDITOR_INTERACTIONS.md`.
 - Interactions architecture decision:
   `docs/adr/015-grapheme-selection-and-clipboard.md`.
@@ -461,16 +498,15 @@ Probe, platform macOS, minos 14.0.
 
 ## Remaining scope boundary
 
-Step 6C deliberately leaves CJK dictionary word grouping, typing coalescing,
-horizontal scrolling, gutter/line numbers, Find/search, syntax highlighting,
-soft wrap, Page Up/Down, and reveal-selection polish to later steps
-(Step 6D covers viewport/search/highlighting). Real-system IME and
-interaction verification remain pending manual confirmation. Earlier step
-limitations remain.
+Step 6D deliberately leaves incremental tree reuse, Unicode case-folded
+search, regex/replace-all/global search, soft wrap, per-language fenced-code
+injection, and Comment-class refinement out of scope. CJK dictionary word
+grouping (Step 6C note), typing coalescing, and real-system manual
+verification items remain open. Earlier step limitations remain.
 
 Step 5C limitations (no parse debounce timer, no hard cancellation, no
 production executor, no incremental parsing) remain. The document and disk
 limitations recorded by Steps 4B–4D remain.
 
-Execution continues with **Step 6D: Viewport, Search, and Tree-sitter
-Markdown Highlighting** in this run.
+**Execution stops after the Step 6D commit per plan: Step 7 App Shell is not
+entered in this run.**
