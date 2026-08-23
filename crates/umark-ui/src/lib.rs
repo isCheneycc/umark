@@ -7,14 +7,17 @@
 #![forbid(unsafe_code)]
 
 pub mod actions;
+pub mod application_state;
 pub mod context_menus;
 pub mod dialogs;
+pub mod document_session;
 pub mod document_surface;
 pub mod empty_state;
 pub mod file_sidebar;
 pub mod ime_spike_page;
 pub mod mode_switcher;
 pub mod outline_sidebar;
+pub mod read_only_document_surface;
 pub mod settings;
 pub mod shell;
 pub mod shell_layout;
@@ -24,6 +27,7 @@ pub mod spike_page;
 pub mod tab_bar;
 pub mod theme_adapter;
 pub mod title_bar;
+pub mod workspace_ui;
 
 /// Registers UI-layer actions and historical development-spike key bindings.
 pub fn init(cx: &mut gpui::App) {

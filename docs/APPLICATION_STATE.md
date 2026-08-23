@@ -1,0 +1,178 @@
+# Application State
+
+Step 8B persists only the structural information needed to reconstruct the
+Umark shell and read-only Workspace session. The state format deliberately
+excludes document and interaction payloads.
+
+## Storage boundary and path
+
+The macOS boundary resolves:
+
+```text
+~/Library/Application Support/Umark/state.json
+```
+
+through `dirs::data_dir()` in `umark-macos`. Neither `umark-ui` nor the
+Workspace Core concatenates a home-directory string. `umark-ui` defines and
+validates renderer-neutral DTOs; `umark-app` owns bounded reads, generation-
+ordered writes, corrupt-file backup, debounce, and shutdown handling.
+
+All persistence filesystem work is blocking by nature and is scheduled on a
+background worker. It is never performed during GPUI render.
+
+## Version 1 schema
+
+The outer schema is `PersistedApplicationStateV1`:
+
+```text
+version: 1
+shell:
+  theme_preference
+  left_sidebar_visible
+  left_sidebar_width
+  right_sidebar_visible
+  right_sidebar_width
+workspace:
+  version: 1
+  root
+  expanded_directories
+  open_tabs
+  active_tab
+```
+
+The workspace value is the path-only `WorkspaceRestoreStateV1` from Step 8A.
+It persists no `WorkspaceId`, `TreeNodeId`, `DocumentSessionId`, open file
+bytes, `FileRevision`, `DocumentBuffer`, Undo/Redo, Recovery payload,
+clipboard, syntax tree, search results, parsed Markdown, or renderer entity.
+Settings-open state, focus, responsive auto-collapse, and the editable
+development document are also transient.
+
+The format is strict: unknown fields, unknown outer/workspace versions,
+invalid sidebar widths, malformed JSON, and exceeded limits are typed errors.
+The application restores at most 100 tabs. Workspace Restore retains its
+10,000-expanded-directory and path-state bounds. Both the UI schema and
+storage layer apply byte bounds; disk reads are capped at 4 MiB.
+
+Serde's V1 `PathBuf` representation cannot encode an arbitrary non-UTF-8 Unix
+path. Such a state fails explicitly instead of writing a lossy substitute.
+Operational in-process path identity remains lossless.
+
+## Write protocol
+
+Structural changes emit one persistence event. Theme choice, manual sidebar
+visibility/width, Workspace root, expanded directories, tab order, and active
+tab are structural. Render frames, selection, scroll, search, and document
+input are not.
+
+Normal writes are debounced for 400 ms. The app snapshots DTO bytes on the
+main context and sends a prepared job to the background executor. Each job:
+
+1. verifies the payload is within the 4 MiB storage bound;
+2. advances a checked process-local generation;
+3. creates a collision-resistant temporary file in the state file's own
+   directory with create-new semantics;
+4. writes all bytes, flushes the stream, and synchronizes the file;
+5. checks that no newer generation superseded it;
+6. atomically renames the temporary file to `state.json`;
+7. synchronizes the parent directory.
+
+One process-local writer lock serializes jobs around the rename boundary. A
+delayed older job that starts after a newer generation was prepared returns
+Stale, and an older job can never overwrite bytes already committed by a
+newer job. A request racing a job's final generation check is ordered after
+that in-progress commit and its own prepared job follows it. Serialization
+failure explicitly invalidates pending older jobs rather than allowing stale
+bytes to masquerade as the failed snapshot. Errors are logged with their
+operation and path; they do not crash the application or silently claim
+success. A post-rename directory-sync failure is classified separately
+because bytes may already be committed.
+
+Temporary cleanup failures remain observable with both the original operation
+error and leftover path. A state symlink or non-regular state path is rejected
+rather than followed.
+
+## Startup and corruption recovery
+
+The window is presented before filesystem restoration completes. Startup
+first applies any decoded shell preference so theme and manual sidebar
+geometry settle before the Workspace scan finishes. Path normalization,
+Workspace construction, scans, and document loads then run on background
+workers. Saved state is synchronously merged with the current Shell before
+path work starts. Each user-owned scope has explicit precedence: changed
+theme/sidebar preferences replace saved preferences, a successfully installed
+user Workspace replaces the saved root, and any user tab-set mutation makes
+the current tab set authoritative. A checked tab-interaction generation
+rejects prepared saved tabs when that set changes again during path
+validation. Transient Welcome, Settings, and Developer surfaces are preserved,
+and late document loads cannot steal their focus.
+
+While the initial state read is in flight, structural user changes are
+captured but their disk write is deferred until the read/corrupt-quarantine
+decision completes. This prevents the reader from quarantining a concurrently
+written valid state file. If the app closes while reading, the existing file
+is left untouched. After decoding, the UI emits a complete path-only merged
+fallback before background path validation begins. Further structural changes
+refresh that complete in-memory fallback during Applying, but do not schedule
+an intermediate disk write. `RestoreFinished` captures the accepted Shell and
+schedules the first durable write; `RestoreFailed` preserves the existing
+file. A normal close during Applying flushes the latest complete merged
+fallback, never a partial Shell with missing saved paths.
+
+A folder-panel/drop intent does not become persistent merely because it was
+selected. Only successful root construction marks the Workspace scope as
+changed. Therefore a failed or canceled root request leaves the saved root
+eligible for restoration, while a successful newer request wins over a late
+saved root.
+
+If `state.json` is missing, startup uses defaults. If it is malformed,
+unsupported, or otherwise invalid, the original bytes are moved beside it to
+a collision-resistant name of the form:
+
+```text
+state.corrupt-<timestamp>-<pid>-<counter>.json
+```
+
+The parent directory is synchronized after that rename. Umark then opens with
+default state and a non-blocking diagnostic. A corrupt file cannot prevent the
+first window from appearing.
+
+Restore is best-effort per path:
+
+- a valid root schedules a fresh background scan;
+- accepted scan data remaps persisted expanded directory paths;
+- existing Markdown tabs load independently;
+- a saved active path is reactivated if it survived normalization;
+- missing roots/files and other recoverable path diagnostics do not block
+  unrelated tabs;
+- loose files outside the root remain ordinary restored tabs;
+- every real restored document is still read-only.
+
+No single bad tab can block the rest of the restore. Canonical-path
+deduplication still applies during replay.
+
+## Shutdown flush
+
+The app continuously keeps the newest serializable snapshot available to the
+application lifecycle boundary. A normal final-window close requests a final
+background write and waits through GPUI's public application-quit hook.
+
+The locked GPUI implementation enforces an approximately 200 ms hard ceiling
+for asynchronous quit handlers. Umark reports its own write failures, while
+the framework logs the generic quit-timeout diagnostic. The application does
+not block indefinitely or perform the disk write on the UI thread. The most
+recent successful debounced write therefore remains the durable fallback if
+the final flush cannot complete inside the framework budget.
+
+## Security and privacy properties
+
+- The state file contains paths and Shell preferences only.
+- It never contains Markdown text, unsaved input, Undo, Recovery contents, or
+  clipboard data.
+- Reads and writes are size-bounded.
+- Symlink state files and non-regular targets are rejected.
+- An old job cannot replace a newer committed generation.
+- Corrupt input is preserved for diagnosis instead of silently discarded.
+- All file-I/O failures are observable and recoverable at launch.
+
+Step 10 may add document lifecycle state, but any schema change must use a new
+version and must not repurpose Version 1 fields.

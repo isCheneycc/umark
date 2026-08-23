@@ -6,6 +6,7 @@
 
 use std::fmt;
 
+use serde::{Deserialize, Serialize};
 use umark_theme::{ThemeId, UmarkTheme, catppuccin_macchiato, umark_light};
 
 /// Minimum width accepted for either sidebar, in logical pixels.
@@ -21,7 +22,8 @@ pub const RIGHT_SIDEBAR_DEFAULT_WIDTH: f32 = 220.0;
 ///
 /// `System` follows the current macOS appearance without placing platform
 /// queries in `umark-theme`.
-#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ThemePreference {
     /// Follow the current system appearance.
     #[default]
@@ -207,7 +209,8 @@ pub enum ShellSurface {
 ///
 /// Step 7 never reads or writes this value to disk and intentionally does not
 /// add a serialization dependency.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct ShellUiPreferences {
     /// User theme selection.
     pub theme_preference: ThemePreference,
@@ -289,6 +292,20 @@ impl AppShellState {
             settings_open: false,
             system_appearance,
         }
+    }
+
+    /// Applies persisted preferences without replacing transient surface or
+    /// dialog state changed while asynchronous restore was in flight.
+    pub fn apply_preferences(
+        &mut self,
+        preferences: ShellUiPreferences,
+        system_appearance: SystemAppearance,
+    ) {
+        let active_surface = self.active_surface;
+        let settings_open = self.settings_open;
+        *self = Self::from_preferences(preferences, system_appearance);
+        self.active_surface = active_surface;
+        self.settings_open = settings_open;
     }
 
     /// Returns the current system appearance supplied by the app boundary.
@@ -486,5 +503,24 @@ mod tests {
         let state = AppShellState::from_preferences(preferences, SystemAppearance::Light);
         assert_eq!(state.left_sidebar.width, SIDEBAR_MIN_WIDTH);
         assert_eq!(state.right_sidebar.width, SIDEBAR_MAX_WIDTH);
+    }
+
+    #[test]
+    fn applying_preferences_preserves_transient_surface_and_dialog_state() {
+        let mut state = AppShellState::new(SystemAppearance::Light);
+        state.show_surface(ShellSurface::SourceEditorDevelopment);
+        state.open_settings();
+        let preferences = ShellUiPreferences {
+            theme_preference: ThemePreference::CatppuccinMacchiato,
+            left_sidebar_visible: false,
+            ..ShellUiPreferences::default()
+        };
+
+        state.apply_preferences(preferences, SystemAppearance::Dark);
+
+        assert_eq!(state.active_surface, ShellSurface::SourceEditorDevelopment);
+        assert!(state.settings_open);
+        assert!(!state.left_sidebar.visible);
+        assert_eq!(state.theme_preference, ThemePreference::CatppuccinMacchiato);
     }
 }

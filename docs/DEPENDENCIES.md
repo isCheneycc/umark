@@ -327,6 +327,64 @@ cargo tree -e features -p umark-workspace --locked
 7. Update ADR 018, Workspace Core/Restore docs, this document, notices, and
    `Cargo.lock` in the same independent commit.
 
+## Application State Dependencies
+
+Step 8B adds one exact direct external dependency to the macOS system-boundary
+crate:
+
+```text
+umark-macos
+└── dirs = 6.0.0
+    └── dirs-sys = 0.5.0
+        ├── libc = 0.2.189
+        └── option-ext = 0.2.0
+```
+
+`dirs` supplies only `dirs::data_dir()`. On macOS that public API resolves the
+per-user Application Support directory, allowing `umark-macos` to return
+`~/Library/Application Support/Umark/state.json` without parsing `$HOME`,
+using a Homebrew-specific path, or making `umark-ui` concatenate platform
+directories. Directory creation, bounded reads, atomic writes, corrupt-file
+backup, debounce, and quit-time flushing remain application responsibilities;
+`dirs` performs none of that policy.
+
+The exact `dirs` 6.0.0 package is licensed `MIT OR Apache-2.0` and has checksum
+`c3e8aa94d75141228480295a7d0e7feb620b1a5ad9f12bc40be62411e38cce4e`.
+Its locked macOS normal subtree is only `dirs-sys` 0.5.0, `libc` 0.2.189, and
+`option-ext` 0.2.0. Cargo also records target-specific Windows/Redox entries
+under `dirs-sys`; those are not selected for Umark's macOS target. The package
+already existed transitively in the locked GPUI graph, but Step 8B is the first
+Umark direct dependency and exact product use; no unrelated package version
+was updated.
+
+`umark-ui` directly reuses the existing Workspace pins `serde` 1.0.229
+(`derive`) and `serde_json` 1.0.151 for
+`PersistedApplicationStateV1`. Those package identities were introduced and
+noticed by Step 8A; Step 8B does not describe them as newly added crates.
+Application state contains structural paths and Shell preferences only, never
+document text, Undo, Recovery contents, clipboard, parse trees, or search
+results.
+
+No file-dialog dependency, Objective-C runtime wrapper, Tokio, async-std,
+`notify`, or new permanent thread pool is added. Open File/Open Folder and
+external-path drop use public APIs in the already locked GPUI dependency.
+
+### Application-state dependency upgrade procedure
+
+1. Review `dirs` release notes, license, MSRV, platform behavior, and complete
+   normal/build tree before changing the exact pin.
+2. Verify `data_dir()` still resolves the macOS Application Support boundary
+   without lossy path conversion or shell-environment assumptions.
+3. Update only `dirs` and its necessary lock entries; do not update GPUI,
+   Comrak, Tree-sitter, Rust, or the macOS deployment target.
+4. Re-run application-path, bounded-state, atomic-write, stale-generation,
+   corrupt-backup, restore, and final-flush tests.
+5. Confirm state JSON still excludes document text, Undo, Recovery data, and
+   clipboard and that `umark-ui` performs no persistence I/O.
+6. Re-run the crate-graph, Workspace, Rustdoc, FFI F1, and normal-close app
+   smoke gates, then update ADR 019, `APPLICATION_STATE.md`, notices, and this
+   inventory in the same commit.
+
 ## GPUI Upgrade Procedure
 
 1. Select one exact longbridge commit that contains both `gpui-component` and `gpui-base`.

@@ -2,19 +2,33 @@
 
 ## Current milestone
 
-M0 — Step 8A: Workspace Core, scan jobs, tree/tab models, and restore DTO —
-**implementation and automated quality gate complete; Step 8B integration is
-next**
+M0 — Step 8B: Workspace Shell integration, read-only real-file sessions, and
+application-state restoration — **implementation and independent automated
+quality gate complete; native visual/system verification pending**
 
 ## Outcome
 
-> **Step 8A establishes the renderer/executor-neutral Workspace Core: checked
-> process identities, canonical/display roots, bounded ignore-aware scans,
-> validated tree queries, canonical-path-deduplicated pure tab state, and a
-> bounded/versioned path-only restore DTO. It introduces no GPUI, AppKit,
-> Tokio, watcher, document contents, or application-state file I/O. Its 32
-> crate tests, 417-test Workspace gate, Rustdoc/Clippy gates, dependency checks,
-> and FFI F1 probe pass. Step 8B now owns Shell integration.**
+> **Step 8B connects the accepted Workspace Core to the formal Shell through
+> public GPUI panels/drop APIs, background generation-checked scans and UTF-8
+> loads, virtualized real tree rows, canonical-path-deduplicated tabs, exactly
+> one document entity per Ready tab, and a fail-closed read-only Source Editor.
+> Versioned path-only application state restores theme, sidebars, Workspace,
+> expansion, tabs, and active tab through bounded atomic background storage.
+> No watcher, save/dirty/autosave, Preview, Outline data, or fake document
+> state is introduced. The complete locked automated gate and FFI F1 probe
+> pass. Native panels, menu interaction, visual behavior, and a normal-close
+> exit remain pending user verification because the raw Cargo executable could
+> not be addressed by the available computer-control surface.**
+
+The prior milestone result remains accepted:
+
+- Step 8A establishes the renderer/executor-neutral Workspace Core: checked
+  process identities, canonical/display roots, bounded ignore-aware scans,
+  validated tree queries, canonical-path-deduplicated pure tab state, and a
+  bounded/versioned path-only restore DTO. It introduces no GPUI, AppKit,
+  Tokio, watcher, document contents, or application-state file I/O. Its 32
+  crate tests, 417-test Workspace gate, Rustdoc/Clippy gates, dependency checks,
+  and FFI F1 probe pass.
 
 The prior milestone result remains accepted:
 
@@ -92,6 +106,8 @@ The prior milestone results remain accepted:
 
 ## Baseline and locked environment
 
+- Step 8B baseline: `e06bee5aaff2ae2868daa97fda47440e8ffb535b`.
+- Baseline subject: `feat(workspace): add workspace tree and session core`.
 - Step 8A baseline: `a461f838ae123da5cc089e51162d9c15ae11cfe4`.
 - Baseline subject: `feat(ui): add formal Umark application shell`.
 - Step 7 baseline: `12e1a1c9d83d8b9b2a1db21adc0dec1f8031676f`.
@@ -137,9 +153,53 @@ Release-sensitive builds continue to use the official rustup toolchain. The
 Homebrew Rust installation remains present but is not used to produce Umark
 release artifacts.
 
+## Step 8B Workspace Shell integration
+
+The locked public GPUI path panel now supplies multi-select Open File and
+single-directory Open Folder. Public `ExternalPaths` handles Finder drops.
+Markdown extension validation and canonical path preparation run away from
+render; replacing a root clears the old tree while retaining open documents
+as loose tabs. The Step 8A scan remains ignore-aware, hidden-by-default,
+non-following for directory symlinks, bounded at 100,000 nodes/depth 128, and
+generation-checked. The sidebar uses `WorkspaceUiModel` plus GPUI
+`uniform_list`, so only visible rows become elements.
+
+`TabModel` remains the pure ordering/deduplication authority. A renderer-side
+load coordinator coalesces the same canonical path and rejects stale,
+foreign, duplicate, or closed-session completions. Each Ready tab verifies
+exactly one `Entity<DocumentBuffer>` shared with one formal Source Editor.
+Loading, strict UTF-8/64 MiB/file-I/O errors, Retry, tab close variants, and
+loose files have explicit states. Theme, tab, tree, and sidebar changes retain
+the existing document entity.
+
+Real files are fail-closed read-only: typing, IME mutation, deletion, history,
+Cut, Paste, and Replace cannot mutate, while Copy, Find, selection, scroll, and
+bounded viewport behavior remain. Native mutating Edit actions are unavailable
+in read-only render state. The development demo remains separately editable.
+There is no fake dirty dot and no claim that Source is the future Edit mode.
+
+`PersistedApplicationStateV1` contains `ShellUiPreferences` and path-only
+Workspace Restore V1. `umark-macos` resolves Application Support with exact
+`dirs` 6.0.0; `umark-app` owns 4 MiB-bounded reads, 400 ms-debounced
+generation-ordered background writes, same-directory temporary files, flush/
+sync/atomic rename, corrupt-state backup, and a finite final-close flush under
+GPUI's approximately 200 ms quit-hook ceiling. State contains no document
+text, Undo, Recovery data, clipboard, parse/search data, or runtime IDs and
+restores at most 100 tabs.
+
+The Step 8B gate passes with 32 Workspace Core tests, 60 UI tests, 147 Source
+Editor tests, 458 total Workspace unit tests, one theme doctest, warning-denied
+Clippy/Rustdoc, and FFI F1. The native window built and launched, but native
+panel/menu interaction and a normal-close exit could not be controlled by app
+identity; those checks, plus Step 7 and Step 8 visual acceptance, remain
+pending user manual verification. See
+`docs/WORKSPACE_UI.md`, `docs/APPLICATION_STATE.md`,
+`docs/adr/019-workspace-ui-and-restore.md`, and
+`docs/STEP_8B_HANDOFF.md`.
+
 ## Step 8A Workspace Core
 
-`umark-workspace` is being expanded into the renderer-neutral model for
+`umark-workspace` is the renderer-neutral model for
 workspace roots, indexed tree metadata, prepared blocking scan jobs, pure tab
 state, and Workspace Restore V1. Operational paths remain `PathBuf`/`OsString`;
 the canonical path defines containment and deduplication while the user's
@@ -178,20 +238,20 @@ state. Locked public `gpui-component::TitleBar` behavior retains genuine
 macOS traffic lights and normal native window drag/control behavior; no fake
 controls, private AppKit calls, Swift host, or unsafe bridge were introduced.
 
-The shell launches into an honest Welcome surface. File and outline sidebars
-show empty placeholders, Edit/Preview/Split chrome remains explicitly
-disabled, and no folder, file, tab session, heading, dirty state, or file
-operation is fabricated. The 236 px left and 220 px right panels resize within
-180–420 px and restore their last expanded widths. Responsive layout derives
-temporary right-first and then left collapse without overwriting the user's
-manual visibility preference.
+The Step 7 shell launched into an honest Welcome surface with file/outline
+placeholders. Step 8B replaces only the file/tree/tab/document placeholders;
+Edit/Preview/Split remains explicitly disabled and no heading, dirty state, or
+unsupported operation is fabricated. The 236 px left and 220 px right panels
+still resize within 180–420 px and restore their last expanded widths.
+Responsive layout retains temporary right-first and then left collapse
+without overwriting the user's manual visibility preference.
 
 `ThemePreference` resolves System/Light/Catppuccin Macchiato at the app/UI
 boundary. A single semantic adapter maps renderer-neutral Umark tokens into
 GPUI/gpui-component chrome and updates the existing Source Editor theme in
-place. Settings exposes only this live Appearance choice and real About data;
-it remains in memory. `ShellUiPreferences` is a future DTO with no serde or
-disk I/O.
+place. Settings exposes only this live Appearance choice and real About data.
+Step 8B serializes the existing `ShellUiPreferences` through the app-state
+boundary; Settings itself still performs no disk I/O.
 
 The development surface receives one shell-owned `Entity<DocumentBuffer>`;
 surface/theme switches do not recreate it. Formal editing stays in
@@ -202,8 +262,8 @@ tests, 385 total Workspace tests, strict Workspace Clippy/Rustdoc, and FFI
 F1 (arm64, macOS `minos 14.0`). Native-window appearance and interaction still
 await the user's visual acceptance.
 See `docs/APP_SHELL.md`, `docs/adr/017-formal-application-shell.md`, and
-`docs/STEP_7_HANDOFF.md`. Visual acceptance is intentionally pending and Step
-8 Workspace work has not begun.
+`docs/STEP_7_HANDOFF.md`. Step 7 visual acceptance remains intentionally
+pending; Step 8B extends rather than replaces its accepted Shell contracts.
 
 ## Step 6A semantic theme system
 
@@ -520,7 +580,7 @@ standard library only. Comrak remains only through `umark-markdown`,
 `umark-render-model` remains a zero-dependency leaf, and the locked GPUI
 revisions did not move.
 
-The Step 6D FFI rebuild returned exactly `F1`: arm64 static library and Swift
+The Step 8B FFI rebuild returned exactly `F1`: arm64 static library and Swift
 Probe, platform macOS, minos 14.0.
 
 ## Last accepted quality gate
@@ -530,23 +590,34 @@ Probe, platform macOS, minos 14.0.
 | GPUI revision check | Locked revisions unchanged |
 | Exact internal dependency graph check | 15-package graph passed |
 | Locked Cargo metadata | Passed |
-| `cargo tree -p umark-theme --locked` | Root only; standard library exclusively |
-| `cargo tree -p umark-markdown --locked` | Comrak 0.54.0 with no resolved features; no prohibited dependencies |
-| `cargo tree -p umark-ffi --locked` | Passed; Markdown/Comrak chain present without GPUI/AppKit |
+| `cargo tree -p umark-workspace --locked` | `ignore` 0.4.33, `serde` 1.0.229, `serde_json` 1.0.151, `thiserror` 2.0.20 plus existing internal core crates; no GPUI/AppKit/Tokio |
+| `cargo tree -p umark-ui --locked` | Passed; locked single GPUI source retained |
 | Workspace check | Passed |
 | Rustfmt check | Passed |
 | Workspace Clippy with `-D warnings` | Passed |
-| `cargo test -p umark-source-editor --locked` | 140 passed, 0 failed: 43 spike + Steps 6B/6C suites + 26 Step 6D tests |
-| `cargo tree -p umark-source-editor --locked` | tree-sitter 0.26.9 / tree-sitter-md 0.5.3 resolved; no CLI/Clap/Oniguruma/second-GPUI/network in the new trees |
-| `cargo tree -p umark-source-editor --locked` | unicode-segmentation pinned to exactly 1.12.0; source-editor only |
-| `cargo test -p umark-theme --locked` | 32 passed, 0 failed + 1 doc-test |
-| Workspace tests | 351 passed, 0 failed + 1 theme doc-test |
-| `cargo doc -p umark-theme --no-deps` with `RUSTDOCFLAGS=-D warnings` | Passed |
-| FFI Spike test | Rebuilt and returned exactly `F1` |
+| `cargo test -p umark-workspace --locked` | 32 passed, 0 failed |
+| `cargo test -p umark-ui --locked` | 60 passed, 0 failed |
+| Source Editor tests in full gate | 147 passed, 0 failed, including bounded 10 MiB cases |
+| Workspace tests | 458 unit tests passed, 0 failed + 1 theme doctest |
+| Warning-denied Rustdoc for Workspace Core and UI | Passed |
+| FFI Spike test | Rebuilt and returned exactly `F1`; staticlib and Swift Probe arm64 / macOS minos 14.0 |
+| Native application smoke | Built and window launched; panel/menu/normal-close exit pending user verification |
 | `git diff --check` | Passed |
 
 ## Documentation
 
+- Workspace UI contract: `docs/WORKSPACE_UI.md`.
+- Application-state contract: `docs/APPLICATION_STATE.md`.
+- Workspace UI/restore architecture decision:
+  `docs/adr/019-workspace-ui-and-restore.md`.
+- Step 8B completion record: `docs/STEP_8B_HANDOFF.md`.
+- Workspace Core contract: `docs/WORKSPACE_CORE.md`.
+- Workspace Restore V1 contract: `docs/WORKSPACE_RESTORE_STATE.md`.
+- Workspace tree/session architecture decision:
+  `docs/adr/018-workspace-tree-and-session-model.md`.
+- Step 8A completion record: `docs/STEP_8A_HANDOFF.md`.
+- Application Shell contract: `docs/APP_SHELL.md`.
+- Step 7 completion record: `docs/STEP_7_HANDOFF.md`.
 - Viewport contract: `docs/SOURCE_EDITOR_VIEWPORT.md`.
 - Highlighting contract: `docs/SOURCE_HIGHLIGHTING.md`.
 - Search contract: `docs/SOURCE_SEARCH.md`.
@@ -594,15 +665,16 @@ Probe, platform macOS, minos 14.0.
 
 ## Remaining scope boundary
 
-Step 6D deliberately leaves incremental tree reuse, Unicode case-folded
-search, regex/replace-all/global search, soft wrap, per-language fenced-code
-injection, and Comment-class refinement out of scope. CJK dictionary word
-grouping (Step 6C note), typing coalescing, and real-system manual
-verification items remain open. Earlier step limitations remain.
+Real files remain intentionally read-only. Step 8B has no save/dirty/autosave,
+watcher, external-change conflict handling, file mutation commands, Recovery
+UI, Preview, Outline data, Rich Editor, or functional Edit/Preview/Split
+modes. Tree freshness is explicit Refresh. Restore V1 intentionally rejects
+non-UTF-8 paths during JSON serialization rather than writing lossy identity.
+Native Step 7/8 visual interaction and the normal-close exit require user
+manual verification.
 
-Step 5C limitations (no parse debounce timer, no hard cancellation, no
-production executor, no incremental parsing) remain. The document and disk
-limitations recorded by Steps 4B–4D remain.
+Earlier editor, parser, document, and disk limitations remain as recorded in
+their handoffs.
 
-**Execution stops after the Step 6D commit per plan: Step 7 App Shell is not
-entered in this run.**
+**Execution stops after the independent Step 8B commit per plan. Step 9
+Preview/Outline and Step 10 File Lifecycle are not entered in this run.**

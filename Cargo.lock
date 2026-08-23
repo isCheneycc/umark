@@ -7191,6 +7191,9 @@ dependencies = [
 [[package]]
 name = "umark-macos"
 version = "0.1.0"
+dependencies = [
+ "dirs",
+]
 
 [[package]]
 name = "umark-markdown"
@@ -7259,6 +7262,8 @@ version = "0.1.0"
 dependencies = [
  "gpui",
  "gpui-component",
+ "serde",
+ "serde_json",
  "umark-document",
  "umark-macos",
  "umark-preview",

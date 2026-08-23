@@ -2,7 +2,7 @@
 
 use gpui::{
     AnyElement, App, ClickEvent, InteractiveElement as _, IntoElement as _, MouseButton,
-    ParentElement as _, Styled as _, Window, div, px,
+    ParentElement as _, SharedString, Styled as _, Window, div, px,
 };
 use gpui_component::{StyledExt as _, TitleBar, button::Button, h_flex};
 
@@ -19,6 +19,28 @@ pub const TITLE_BAR_HEIGHT: f32 = 42.0;
 #[must_use]
 pub fn render_title_bar(
     palette: &ShellPalette,
+    left_visible: bool,
+    right_visible: bool,
+    on_toggle_left: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    on_open_settings: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    on_toggle_right: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    render_workspace_title_bar(
+        palette,
+        "No workspace".into(),
+        left_visible,
+        right_visible,
+        on_toggle_left,
+        on_open_settings,
+        on_toggle_right,
+    )
+}
+
+/// Renders the title bar with the current real workspace or document label.
+#[must_use]
+pub fn render_workspace_title_bar(
+    palette: &ShellPalette,
+    workspace_title: SharedString,
     left_visible: bool,
     right_visible: bool,
     on_toggle_left: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
@@ -59,7 +81,7 @@ pub fn render_title_bar(
                         .text_center()
                         .text_xs()
                         .text_color(palette.text_muted)
-                        .child("No workspace"),
+                        .child(workspace_title),
                 )
                 .child(
                     h_flex()

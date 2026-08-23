@@ -107,7 +107,10 @@ pub struct SourceEditorState {
     /// Caret rectangle in window coordinates from the last paint.
     pub caret_bounds: Option<Bounds<Pixels>>,
     /// Whether editing is disabled.
-    pub read_only: bool,
+    ///
+    /// Only [`crate::SourceEditor`] may change this flag so every caller goes
+    /// through the public mode API and its redraw notification.
+    pub(crate) read_only: bool,
     /// The most recent recoverable error, for diagnostics display.
     pub last_error: Option<String>,
     /// Theme reference; adapters derive renderer colors from it.

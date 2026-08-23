@@ -1,9 +1,14 @@
 use gpui::{App, Menu, MenuItem, OsAction};
 use umark_ui::{
     actions::{
-        OpenAbout, OpenSettings, QuitUmark, ShowWelcome, ToggleFileSidebar, ToggleOutlineSidebar,
+        CloseCurrentTab, CloseOtherTabs, CloseTabsToRight, OpenAbout, OpenFile, OpenFolder,
+        OpenSettings, QuitUmark, RefreshWorkspace, RevealInFinder, ShowWelcome, ToggleFileSidebar,
+        ToggleOutlineSidebar,
     },
-    shell::{MenuCopy, MenuCut, MenuFind, MenuPaste, MenuRedo, MenuSelectAll, MenuUndo},
+    shell::{
+        MenuCopy, MenuCut, MenuFind, MenuFindNext, MenuFindPrevious, MenuPaste, MenuRedo,
+        MenuSelectAll, MenuUndo,
+    },
 };
 
 #[cfg(debug_assertions)]
@@ -24,6 +29,17 @@ pub fn run() {
                 MenuItem::separator(),
                 MenuItem::action("Quit Umark", QuitUmark),
             ]),
+            Menu::new("File").items([
+                MenuItem::action("Open File…", OpenFile),
+                MenuItem::action("Open Folder…", OpenFolder),
+                MenuItem::separator(),
+                MenuItem::action("Refresh Workspace", RefreshWorkspace),
+                MenuItem::action("Reveal in Finder", RevealInFinder),
+                MenuItem::separator(),
+                MenuItem::action("Close Tab", CloseCurrentTab),
+                MenuItem::action("Close Other Tabs", CloseOtherTabs),
+                MenuItem::action("Close Tabs to Right", CloseTabsToRight),
+            ]),
             Menu::new("Edit").items([
                 MenuItem::os_action("Undo", MenuUndo, OsAction::Undo),
                 MenuItem::os_action("Redo", MenuRedo, OsAction::Redo),
@@ -34,6 +50,8 @@ pub fn run() {
                 MenuItem::os_action("Select All", MenuSelectAll, OsAction::SelectAll),
                 MenuItem::separator(),
                 MenuItem::action("Find", MenuFind),
+                MenuItem::action("Find Next", MenuFindNext),
+                MenuItem::action("Find Previous", MenuFindPrevious),
             ]),
             Menu::new("View").items([
                 MenuItem::action("Toggle File Sidebar", ToggleFileSidebar),
@@ -66,8 +84,20 @@ pub fn run() {
         cx.activate(true);
 
         let open_window = crate::window::open(cx);
-        cx.spawn(async move |cx| {
-            if let Err(error) = open_window.await {
+        cx.spawn(async move |cx| match open_window.await {
+            Ok(opened) => cx.update(|cx| {
+                let diagnostic_root = opened.root.clone();
+                if let Err(error) = crate::persistence::install(opened, cx) {
+                    let message = format!(
+                        "Application-state persistence is unavailable: {error:#}. Umark will continue without saving session state."
+                    );
+                    eprintln!("Umark application state: {message}");
+                    diagnostic_root.update(cx, |root, cx| {
+                        root.report_application_diagnostic(message, cx);
+                    });
+                }
+            }),
+            Err(error) => {
                 eprintln!("failed to open the Umark window: {error:#}");
                 cx.update(|cx| cx.quit());
             }

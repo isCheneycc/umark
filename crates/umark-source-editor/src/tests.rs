@@ -608,6 +608,12 @@ fn read_production_source(file: &str) -> String {
         .to_string()
 }
 
+/// Returns the source between two stable declarations.
+fn source_section<'a>(source: &'a str, start: &str, end: &str) -> &'a str {
+    let after_start = some(source.split(start).nth(1), start);
+    after_start.split(end).next().unwrap_or(after_start)
+}
+
 #[test]
 fn production_modules_do_not_reference_spike_or_component_editor() {
     for module in PRODUCTION_MODULES {
@@ -756,7 +762,7 @@ fn source_editor_theme_setter_preserves_the_injected_document_boundary() {
         source.split("pub fn set_theme").nth(1),
         "set_theme implementation",
     )
-    .split("    /// Read access")
+    .split("    /// Enables or disables every document mutation entry point.")
     .next()
     .unwrap_or_default();
     assert!(setter.contains("replace_theme(theme)"));
@@ -769,6 +775,169 @@ fn source_editor_theme_setter_preserves_the_injected_document_boundary() {
         source.contains("cx.focus_handle().tab_stop(true)"),
         "the formal editor must participate in keyboard tab navigation"
     );
+}
+
+#[test]
+fn source_editor_exposes_one_notifying_read_only_mode_api() {
+    let source = read_source("editor.rs");
+    let setter = source_section(
+        &source,
+        "pub fn set_read_only",
+        "    /// Returns whether document mutation is disabled.",
+    );
+    assert!(setter.contains("self.state.read_only = read_only"));
+    assert!(setter.contains("cx.notify()"));
+    assert!(
+        !setter.contains("document"),
+        "changing access mode must preserve the injected document entity"
+    );
+
+    let getter = source_section(
+        &source,
+        "pub const fn is_read_only",
+        "    /// Read access to interactive state",
+    );
+    assert!(getter.contains("self.state.read_only"));
+}
+
+#[test]
+fn every_source_editor_mutation_is_guarded_before_document_update() {
+    let source = read_source("editor.rs");
+    let mutation_sections = [
+        ("pub fn replace_committed", "pub fn replace_marked"),
+        ("pub fn replace_marked", "pub fn commit_composition"),
+        ("pub fn commit_composition", "pub fn unmark"),
+        ("pub fn unmark", "pub fn perform_undo"),
+        ("fn perform_history", "pub fn move_caret"),
+        ("fn apply_delete", "pub fn copy"),
+        ("pub fn cut", "pub fn paste"),
+        ("pub fn paste", "// -- Step 6D"),
+        ("pub fn replace_current_match", "pub fn reveal_offset"),
+    ];
+
+    for (start, end) in mutation_sections {
+        let body = source_section(&source, start, end);
+        let guard = some(
+            body.find("reject_mutation_if_read_only"),
+            "read-only mutation guard",
+        );
+        let update = some(body.find(".update(cx"), "shared document update");
+        assert!(
+            guard < update,
+            "{start} must reject read-only access before borrowing the document mutably"
+        );
+        assert!(
+            body[guard..update].contains("return;"),
+            "{start} must return before the document update when read-only"
+        );
+    }
+}
+
+#[test]
+fn read_only_ime_routes_fail_closed_even_for_empty_marked_text() {
+    let editor = read_source("editor.rs");
+    let marked = source_section(
+        &editor,
+        "pub fn replace_marked",
+        "pub fn commit_composition",
+    );
+    assert!(marked.contains("reject_mutation_if_read_only"));
+    assert!(
+        !marked.contains("!new_text.is_empty"),
+        "an empty marked-text callback can still cancel composition and must be rejected"
+    );
+
+    let input = read_source("input_handler.rs");
+    for guarded_route in [
+        "SourceEditor::replace_committed",
+        "SourceEditor::replace_marked",
+        "SourceEditor::commit_composition",
+        "SourceEditor::unmark",
+    ] {
+        assert!(
+            input.contains(guarded_route),
+            "platform input must route through {guarded_route}"
+        );
+    }
+    assert!(
+        !input.contains(".update(cx"),
+        "the input handler must not mutate DocumentBuffer directly"
+    );
+}
+
+#[test]
+fn read_only_render_omits_mutating_actions_but_keeps_read_actions() {
+    let source = read_source("editor.rs");
+    let render = some(
+        source.split("impl Render for SourceEditor").nth(1),
+        "SourceEditor render",
+    );
+    let guarded_start = some(render.find(".when(!read_only"), "read-only action gate");
+    let guarded_end = some(
+        render.find("SourceEditorMoveLeft"),
+        "first non-mutating movement action",
+    );
+
+    for handler in [
+        "Self::on_undo_action",
+        "Self::on_redo_action",
+        "Self::on_backspace_action",
+        "Self::on_delete_forward_action",
+        "Self::on_cut_action",
+        "Self::on_paste_action",
+    ] {
+        let registration = some(render.find(handler), handler);
+        assert!(
+            registration > guarded_start && registration < guarded_end,
+            "{handler} must only be registered by the editable render branch"
+        );
+    }
+
+    for readable_handler in [
+        "Self::on_select_all_action",
+        "Self::on_copy_action",
+        "SourceEditorFindOpen",
+        "SourceEditorFindNext",
+        "SourceEditorPageDown",
+    ] {
+        let registration = some(render.find(readable_handler), readable_handler);
+        assert!(
+            registration > guarded_end,
+            "{readable_handler} must remain registered in read-only mode"
+        );
+    }
+}
+
+#[test]
+fn copy_failures_and_find_navigation_remain_observable_and_aligned() {
+    let source = read_source("editor.rs");
+    let copy = source_section(&source, "pub fn copy", "pub fn cut");
+    assert!(copy.contains("self.state.record_error(\"copy failed\", error)"));
+    assert!(copy.contains("self.state.clear_error()"));
+    assert!(!copy.contains("finish_effect"));
+    assert!(!copy.contains("let _ = effect"));
+
+    let render = some(
+        source.split("impl Render for SourceEditor").nth(1),
+        "SourceEditor render",
+    );
+    let next = source_section(render, "SourceEditorFindNext", "SourceEditorFindPrevious");
+    let previous = source_section(render, "SourceEditorFindPrevious", "SourceEditorPageDown");
+    for (label, action) in [("next", next), ("previous", previous)] {
+        let move_match = if label == "next" {
+            some(action.find("find_next(cx)"), "find next")
+        } else {
+            some(action.find("find_previous(cx)"), "find previous")
+        };
+        let selection = some(
+            action.find("select_current_match(cx)"),
+            "current match selection",
+        );
+        assert!(
+            move_match < selection,
+            "find {label} must move the current result before selecting it"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------

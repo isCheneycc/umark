@@ -27,6 +27,26 @@ actions!(
         ShowImeSpike,
         /// Opens the historical public low-level input spike in debug builds.
         ShowLowLevelInputSpike,
+        /// Opens one or more real Markdown files with the system panel.
+        OpenFile,
+        /// Replaces the current workspace root using the system folder panel.
+        OpenFolder,
+        /// Closes the active real document tab.
+        CloseCurrentTab,
+        /// Closes every real document tab except the active tab.
+        CloseOtherTabs,
+        /// Closes real document tabs to the right of the active tab.
+        CloseTabsToRight,
+        /// Activates the next real document tab.
+        NextTab,
+        /// Activates the previous real document tab.
+        PreviousTab,
+        /// Starts a new generation of the current workspace scan.
+        RefreshWorkspace,
+        /// Reveals the active UTF-8 path in Finder when supported.
+        RevealInFinder,
+        /// Opens or toggles the selected real workspace-tree entry.
+        OpenSelectedWorkspaceEntry,
         /// Cycles the built-in theme preference in debug builds.
         CycleTheme,
         /// Quits Umark through the normal GPUI application lifecycle.
@@ -36,6 +56,8 @@ actions!(
 
 /// The key context installed by the application shell root.
 pub const SHELL_KEY_CONTEXT: &str = "UmarkShell";
+/// Key context installed only while the real workspace tree has focus.
+pub const WORKSPACE_TREE_KEY_CONTEXT: &str = "UmarkWorkspaceTree";
 
 /// A testable description of one registered shell shortcut.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -47,7 +69,27 @@ pub struct ShellKeyBindingSpec {
 }
 
 /// The complete shell shortcut table.
-pub const SHELL_KEY_BINDINGS: [ShellKeyBindingSpec; 4] = [
+pub const SHELL_KEY_BINDINGS: [ShellKeyBindingSpec; 9] = [
+    ShellKeyBindingSpec {
+        keystroke: "cmd-o",
+        action: "OpenFile",
+    },
+    ShellKeyBindingSpec {
+        keystroke: "cmd-shift-o",
+        action: "OpenFolder",
+    },
+    ShellKeyBindingSpec {
+        keystroke: "cmd-w",
+        action: "CloseCurrentTab",
+    },
+    ShellKeyBindingSpec {
+        keystroke: "ctrl-tab",
+        action: "NextTab",
+    },
+    ShellKeyBindingSpec {
+        keystroke: "ctrl-shift-tab",
+        action: "PreviousTab",
+    },
     ShellKeyBindingSpec {
         keystroke: "cmd-,",
         action: "OpenSettings",
@@ -69,10 +111,20 @@ pub const SHELL_KEY_BINDINGS: [ShellKeyBindingSpec; 4] = [
 /// Registers shell key bindings exactly once during application bootstrap.
 pub fn init(cx: &mut App) {
     cx.bind_keys([
+        KeyBinding::new("cmd-o", OpenFile, Some(SHELL_KEY_CONTEXT)),
+        KeyBinding::new("cmd-shift-o", OpenFolder, Some(SHELL_KEY_CONTEXT)),
+        KeyBinding::new("cmd-w", CloseCurrentTab, Some(SHELL_KEY_CONTEXT)),
+        KeyBinding::new("ctrl-tab", NextTab, Some(SHELL_KEY_CONTEXT)),
+        KeyBinding::new("ctrl-shift-tab", PreviousTab, Some(SHELL_KEY_CONTEXT)),
         KeyBinding::new("cmd-,", OpenSettings, Some(SHELL_KEY_CONTEXT)),
         KeyBinding::new("cmd-shift-l", ToggleFileSidebar, Some(SHELL_KEY_CONTEXT)),
         KeyBinding::new("cmd-shift-r", ToggleOutlineSidebar, Some(SHELL_KEY_CONTEXT)),
         KeyBinding::new("escape", CloseSettings, Some(SHELL_KEY_CONTEXT)),
+        KeyBinding::new(
+            "enter",
+            OpenSelectedWorkspaceEntry,
+            Some(WORKSPACE_TREE_KEY_CONTEXT),
+        ),
     ]);
 }
 
@@ -92,8 +144,16 @@ mod tests {
     }
 
     #[test]
-    fn shell_does_not_claim_file_lifecycle_shortcuts() {
-        let forbidden = ["cmd-o", "cmd-shift-o", "cmd-s", "cmd-n"];
+    fn shell_claims_open_and_tab_shortcuts_but_not_write_lifecycle_shortcuts() {
+        assert!(
+            SHELL_KEY_BINDINGS
+                .iter()
+                .any(|binding| binding.keystroke == "cmd-o" && binding.action == "OpenFile")
+        );
+        assert!(SHELL_KEY_BINDINGS.iter().any(|binding| {
+            binding.keystroke == "cmd-shift-o" && binding.action == "OpenFolder"
+        }));
+        let forbidden = ["cmd-s", "cmd-n"];
         assert!(
             SHELL_KEY_BINDINGS
                 .iter()

@@ -23,6 +23,12 @@ They implement ignore-aware sequential scanning, versioned restore values,
 bounded JSON, and typed errors without adding GPUI, AppKit, Tokio, or a file
 watcher to the Workspace Core.
 
+Step 8B adds `dirs` 6.0.0 as a direct production dependency of
+`umark-macos`. It is used only to resolve the native per-user Application
+Support directory for `Umark/state.json`. Step 8B reuses the existing exact
+`serde` and `serde_json` pins for the combined application-state DTO; those are
+not new package identities.
+
 Step 4C adds `quickcheck` 1.1.0 only as a development dependency of
 `umark-document`, with default features disabled. It is used by tests and is
 not shipped in Umark product binaries or linked through the FFI release path.
@@ -39,6 +45,32 @@ license expressions are recorded below.
 The separately resolved `ropey` 2.0.0-beta.1 package is an existing upstream
 GPUI dependency. Step 4B does not select it for Umark's document model and
 does not change its version or source.
+
+## dirs 6.0.0
+
+- Package: `dirs`
+- Version: `6.0.0`
+- Role: resolve the macOS per-user Application Support directory in
+  `umark-macos`
+- Source: `https://crates.io/crates/dirs/6.0.0`
+- Repository: `https://github.com/dirs-dev/dirs-rs`
+- Authors: dirs-rs contributors
+- SPDX license expression: `MIT OR Apache-2.0`
+- Selected license: `MIT`
+- Cargo checksum: `c3e8aa94d75141228480295a7d0e7feb620b1a5ad9f12bc40be62411e38cce4e`
+
+Umark calls only `dirs::data_dir()` to locate
+`~/Library/Application Support` and appends the product-owned `Umark` and
+`state.json` path components. It does not use the crate for file reads,
+writes, directory creation, or policy. The exact locked macOS normal subtree
+is `dirs-sys` 0.5.0, `libc` 0.2.189, and `option-ext` 0.2.0. These package
+identities were already present transitively in the locked Workspace graph;
+Step 8B creates the first direct Umark product edge without changing their
+versions.
+
+The complete MIT license text selected for `dirs` is the standard text already
+reproduced below for Umark's other MIT-selected dependencies. The upstream
+`LICENSE-MIT` and `LICENSE-APACHE` files remain authoritative.
 
 ## ignore 0.4.33
 

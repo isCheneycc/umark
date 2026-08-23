@@ -136,14 +136,16 @@ impl SourceEditorDemo {
 
     fn find_next(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.editor.update(cx, |editor, cx| {
-            editor.select_current_match(cx);
             editor.find_next(cx);
+            editor.select_current_match(cx);
         });
     }
 
     fn find_previous(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
-        self.editor
-            .update(cx, |editor, cx| editor.find_previous(cx));
+        self.editor.update(cx, |editor, cx| {
+            editor.find_previous(cx);
+            editor.select_current_match(cx);
+        });
     }
 
     fn replace_current(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {

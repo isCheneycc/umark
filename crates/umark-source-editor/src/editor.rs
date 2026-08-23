@@ -163,6 +163,33 @@ impl SourceEditor {
         true
     }
 
+    /// Enables or disables every document mutation entry point.
+    ///
+    /// Read-only editors keep selection, copy, find, and scrolling available,
+    /// but reject typing, IME composition callbacks, history, deletion,
+    /// cut/paste, and search replacement before the shared document entity is
+    /// updated. The render path also omits mutating action handlers so native
+    /// menus report those commands as unavailable.
+    ///
+    /// Returns whether the mode changed.
+    pub fn set_read_only(&mut self, read_only: bool, cx: &mut Context<Self>) -> bool {
+        if self.state.read_only == read_only {
+            return false;
+        }
+        self.state.read_only = read_only;
+        if read_only {
+            self.drag_anchor = None;
+        }
+        cx.notify();
+        true
+    }
+
+    /// Returns whether document mutation is disabled.
+    #[must_use]
+    pub const fn is_read_only(&self) -> bool {
+        self.state.read_only
+    }
+
     /// Read access to interactive state for the element and input handler.
     pub(crate) fn state_ref(&self) -> &SourceEditorState {
         &self.state
@@ -214,6 +241,24 @@ impl SourceEditor {
         cx.notify();
     }
 
+    /// Rejects a document mutation before it can borrow the shared buffer.
+    ///
+    /// Keeping this guard at the editor boundary makes platform input,
+    /// programmatic calls, and actions fail closed even if a caller bypasses
+    /// the rendered action availability.
+    fn reject_mutation_if_read_only(
+        &mut self,
+        operation: &'static str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.state.read_only {
+            return false;
+        }
+        self.state.record_error(operation, "editor is read-only");
+        cx.notify();
+        true
+    }
+
     /// Applies one committed replacement at the platform-requested range.
     ///
     /// This is the single entry point shared by typing, paste-style
@@ -225,10 +270,7 @@ impl SourceEditor {
         replacement: &str,
         cx: &mut Context<Self>,
     ) {
-        if self.state.read_only {
-            self.state
-                .record_error("edit rejected", "editor is read-only");
-            cx.notify();
+        if self.reject_mutation_if_read_only("edit rejected", cx) {
             return;
         }
         let current_selection = self.state.selection;
@@ -262,10 +304,7 @@ impl SourceEditor {
         relative_selection_utf16: Option<Range<usize>>,
         cx: &mut Context<Self>,
     ) {
-        if self.state.read_only && !new_text.is_empty() {
-            self.state
-                .record_error("marked update rejected", "editor is read-only");
-            cx.notify();
+        if self.reject_mutation_if_read_only("marked update rejected", cx) {
             return;
         }
         let current_selection = self.state.selection;
@@ -304,6 +343,9 @@ impl SourceEditor {
         new_text: &str,
         cx: &mut Context<Self>,
     ) {
+        if self.reject_mutation_if_read_only("composition commit rejected", cx) {
+            return;
+        }
         let effect = self.document.update(cx, |buffer, _| {
             buffer_bridge::commit_active_composition(
                 buffer,
@@ -321,6 +363,9 @@ impl SourceEditor {
 
     /// Records an `unmark_text` signal without guessing its intent.
     pub fn unmark(&mut self, cx: &mut Context<Self>) {
+        if self.reject_mutation_if_read_only("composition unmark rejected", cx) {
+            return;
+        }
         let effect = self
             .document
             .update(cx, |buffer, _| match buffer_bridge::unmark(buffer) {
@@ -354,6 +399,13 @@ impl SourceEditor {
     }
 
     fn perform_history(&mut self, direction: HistoryDirection, cx: &mut Context<Self>) {
+        let operation = match direction {
+            HistoryDirection::Undo => "undo rejected",
+            HistoryDirection::Redo => "redo rejected",
+        };
+        if self.reject_mutation_if_read_only(operation, cx) {
+            return;
+        }
         let effect = self.document.update(cx, |buffer, _| {
             let result = match direction {
                 HistoryDirection::Undo => buffer_bridge::undo(buffer),
@@ -425,10 +477,7 @@ impl SourceEditor {
         ) -> Result<BridgeOutcome, crate::buffer_bridge::BridgeError>,
         cx: &mut Context<Self>,
     ) {
-        if self.state.read_only {
-            self.state
-                .record_error("delete rejected", "editor is read-only");
-            cx.notify();
+        if self.reject_mutation_if_read_only("delete rejected", cx) {
             return;
         }
         let selection = self.state.selection;
@@ -451,24 +500,21 @@ impl SourceEditor {
     /// Copies the selection as plain text.
     pub fn copy(&mut self, cx: &mut Context<Self>) {
         let selection = self.state.selection;
-        let effect = {
+        let result = {
             let clipboard = crate::clipboard::GpuiClipboard::new(cx);
             let document = self.document.read(cx);
-            match crate::clipboard::copy_selection(&clipboard, document, selection) {
-                Ok(_) => AppliedEffect::NothingChanged,
-                Err(error) => AppliedEffect::Failed(error.to_string()),
-            }
+            crate::clipboard::copy_selection(&clipboard, document, selection)
         };
-        let _ = effect;
+        match result {
+            Ok(_) => self.state.clear_error(),
+            Err(error) => self.state.record_error("copy failed", error),
+        }
         cx.notify();
     }
 
     /// Copies then deletes the selection; a failed write never deletes.
     pub fn cut(&mut self, cx: &mut Context<Self>) {
-        if self.state.read_only {
-            self.state
-                .record_error("cut rejected", "editor is read-only");
-            cx.notify();
+        if self.reject_mutation_if_read_only("cut rejected", cx) {
             return;
         }
         let selection = self.state.selection;
@@ -503,10 +549,7 @@ impl SourceEditor {
 
     /// Replaces the selection with clipboard plain text.
     pub fn paste(&mut self, cx: &mut Context<Self>) {
-        if self.state.read_only {
-            self.state
-                .record_error("paste rejected", "editor is read-only");
-            cx.notify();
+        if self.reject_mutation_if_read_only("paste rejected", cx) {
             return;
         }
         let selection = self.state.selection;
@@ -617,10 +660,7 @@ impl SourceEditor {
 
     /// Replaces the current match through one transaction, then re-queries.
     pub fn replace_current_match(&mut self, replacement: &str, cx: &mut Context<Self>) {
-        if self.state.read_only {
-            self.state
-                .record_error("replace rejected", "editor is read-only");
-            cx.notify();
+        if self.reject_mutation_if_read_only("replace rejected", cx) {
             return;
         }
         let Some(match_) = self.search.result().and_then(|result| result.current()) else {
@@ -1072,6 +1112,7 @@ impl VisualXProvider for EditorVisualXProvider {
 impl Render for SourceEditor {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let focus_handle = self.state.focus_handle.clone();
+        let read_only = self.state.read_only;
         div()
             .id("umark-source-editor")
             .key_context(crate::actions::KEY_CONTEXT)
@@ -1083,8 +1124,16 @@ impl Render for SourceEditor {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_scroll_wheel(cx.listener(Self::on_scroll_wheel))
-            .on_action(cx.listener(Self::on_undo_action))
-            .on_action(cx.listener(Self::on_redo_action))
+            // Omitting these listeners (instead of installing no-op handlers)
+            // makes native menu validation report mutation commands disabled.
+            .when(!read_only, |this| {
+                this.on_action(cx.listener(Self::on_undo_action))
+                    .on_action(cx.listener(Self::on_redo_action))
+                    .on_action(cx.listener(Self::on_backspace_action))
+                    .on_action(cx.listener(Self::on_delete_forward_action))
+                    .on_action(cx.listener(Self::on_cut_action))
+                    .on_action(cx.listener(Self::on_paste_action))
+            })
             .on_action(
                 cx.listener(|this, _: &crate::actions::SourceEditorMoveLeft, w, cx| {
                     this.on_movement_action(&(), MoveDirection::Left, false, w, cx);
@@ -1176,11 +1225,7 @@ impl Render for SourceEditor {
                 },
             ))
             .on_action(cx.listener(Self::on_select_all_action))
-            .on_action(cx.listener(Self::on_backspace_action))
-            .on_action(cx.listener(Self::on_delete_forward_action))
             .on_action(cx.listener(Self::on_copy_action))
-            .on_action(cx.listener(Self::on_cut_action))
-            .on_action(cx.listener(Self::on_paste_action))
             .on_action(
                 cx.listener(|this, _: &crate::actions::SourceEditorFindOpen, w, cx| {
                     this.set_find_open(true, w, cx);
@@ -1193,13 +1238,14 @@ impl Render for SourceEditor {
             )
             .on_action(
                 cx.listener(|this, _: &crate::actions::SourceEditorFindNext, _, cx| {
-                    this.select_current_match(cx);
                     this.find_next(cx);
+                    this.select_current_match(cx);
                 }),
             )
             .on_action(cx.listener(
                 |this, _: &crate::actions::SourceEditorFindPrevious, _, cx| {
                     this.find_previous(cx);
+                    this.select_current_match(cx);
                 },
             ))
             .on_action(
