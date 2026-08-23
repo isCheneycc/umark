@@ -145,6 +145,20 @@ impl SourceEditorState {
         self.last_error = None;
     }
 
+    /// Replaces the resolved theme when any semantic token changed.
+    ///
+    /// Comparing the complete value is intentional: a future runtime theme
+    /// may retain its identifier while changing colors or typography.
+    pub(crate) fn replace_theme(&mut self, theme: UmarkTheme) -> bool {
+        replace_theme_and_invalidate(
+            &mut self.theme,
+            &mut self.last_layouts,
+            &mut self.layout_cache,
+            &mut self.caret_bounds,
+            theme,
+        )
+    }
+
     /// Clamps the interactive selection into the document when its length
     /// shrank underneath it (shared-entity edits, undo from another view).
     pub(crate) fn clamp_selection_to(&mut self, len_bytes: usize) -> bool {
@@ -166,4 +180,26 @@ impl SourceEditorState {
     pub fn editor_line_height(&self) -> Pixels {
         px(self.theme.typography.editor.text.line_height)
     }
+}
+
+/// Applies one semantic-theme transition to layout-bearing editor state.
+///
+/// Kept independent of the GPUI focus handle so the complete-value and cache
+/// invalidation contract remains directly testable without GPUI's optional
+/// test-support feature.
+pub(crate) fn replace_theme_and_invalidate(
+    current: &mut UmarkTheme,
+    last_layouts: &mut Vec<LaidOutLine>,
+    layout_cache: &mut LayoutCache,
+    caret_bounds: &mut Option<Bounds<Pixels>>,
+    replacement: UmarkTheme,
+) -> bool {
+    if *current == replacement {
+        return false;
+    }
+    *current = replacement;
+    last_layouts.clear();
+    layout_cache.clear();
+    *caret_bounds = None;
+    true
 }

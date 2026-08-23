@@ -2,11 +2,23 @@
 
 ## Current milestone
 
-M0 — Step 6D: viewport, search, and tree-sitter highlighting — **accepted**
+M0 — Step 7: formal Umark application shell — **implementation complete;
+user visual verification pending**
 
 ## Outcome
 
-> **Step 6D completes the Step 6 arc: a formalized viewport (bounded shaped-
+> **Step 7 establishes the formal native macOS application shell: public
+> GPUI title-bar integration with genuine traffic lights, one semantic theme
+> adapter, honest Welcome/file/outline placeholders, responsive resizable
+> sidebars, in-memory Settings, native menus/actions, and a development-only
+> integration surface over one shell-owned formal Source Editor document.
+> Workspace/file/session data and persistence remain deliberately outside the
+> UI layer. Automated gate results are recorded in `docs/STEP_7_HANDOFF.md`;
+> user visual acceptance remains pending.**
+
+The prior milestone results remain accepted:
+
+- Step 6D completes the Step 6 arc: a formalized viewport (bounded shaped-
 > line cache, clamped vertical + horizontal scroll, page keys, gutter line
 > numbers with theme tokens, long-line degradation), a Tree-sitter Markdown
 > highlight side pipeline (official queries + supplement, deterministic
@@ -14,7 +26,7 @@ M0 — Step 6D: viewport, search, and tree-sitter highlighting — **accepted**
 > current-document search (wrap-around find, ASCII-insensitive option,
 > Replace Current through unified history) with a minimal Find bar; the full
 > locked quality gate and FFI F1 regression passed (140 source-editor tests,
-> 351 workspace tests).**
+> 351 workspace tests).
 
 The prior milestone results remain accepted:
 
@@ -69,6 +81,9 @@ The prior milestone results remain accepted:
 
 ## Baseline and locked environment
 
+- Step 7 baseline: `12e1a1c9d83d8b9b2a1db21adc0dec1f8031676f`.
+- Baseline subject:
+  `feat(source-editor): add viewport search and markdown highlighting`.
 - Step 6D baseline: `94962c1b333dd65d2585dccbd04ef01e4b5874a1`.
 - Baseline subject:
   `feat(source-editor): add grapheme-safe editing and selection`.
@@ -108,6 +123,41 @@ The prior milestone results remain accepted:
 Release-sensitive builds continue to use the official rustup toolchain. The
 Homebrew Rust installation remains present but is not used to produce Umark
 release artifacts.
+
+## Step 7 formal application shell
+
+`apps/umark-app` now owns the 1120 × 760 native window and Umark/Edit/View
+menus while `umark-ui` owns renderer-specific chrome and transient shell
+state. Locked public `gpui-component::TitleBar` behavior retains genuine
+macOS traffic lights and normal native window drag/control behavior; no fake
+controls, private AppKit calls, Swift host, or unsafe bridge were introduced.
+
+The shell launches into an honest Welcome surface. File and outline sidebars
+show empty placeholders, Edit/Preview/Split chrome remains explicitly
+disabled, and no folder, file, tab session, heading, dirty state, or file
+operation is fabricated. The 236 px left and 220 px right panels resize within
+180–420 px and restore their last expanded widths. Responsive layout derives
+temporary right-first and then left collapse without overwriting the user's
+manual visibility preference.
+
+`ThemePreference` resolves System/Light/Catppuccin Macchiato at the app/UI
+boundary. A single semantic adapter maps renderer-neutral Umark tokens into
+GPUI/gpui-component chrome and updates the existing Source Editor theme in
+place. Settings exposes only this live Appearance choice and real About data;
+it remains in memory. `ShellUiPreferences` is a future DTO with no serde or
+disk I/O.
+
+The development surface receives one shell-owned `Entity<DocumentBuffer>`;
+surface/theme switches do not recreate it. Formal editing stays in
+`umark-source-editor`. Debug builds retain Source Editor Demo, IME Spike, and
+Low-Level Input Spike entries without mixing them into Welcome or Settings.
+The locked automated gate passes with 32 `umark-ui` tests, 142 Source Editor
+tests, 385 total Workspace tests, strict Workspace Clippy/Rustdoc, and FFI
+F1 (arm64, macOS `minos 14.0`). Native-window appearance and interaction still
+await the user's visual acceptance.
+See `docs/APP_SHELL.md`, `docs/adr/017-formal-application-shell.md`, and
+`docs/STEP_7_HANDOFF.md`. Visual acceptance is intentionally pending and Step
+8 Workspace work has not begun.
 
 ## Step 6A semantic theme system
 

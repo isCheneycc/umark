@@ -689,6 +689,88 @@ fn theme_values_flow_through_the_adapter_palette() {
     );
 }
 
+#[test]
+fn source_editor_theme_transition_invalidates_layout_and_equal_values_are_a_noop() {
+    use crate::editor_state::{LayoutCache, replace_theme_and_invalidate};
+    use crate::layout::LayoutKey;
+
+    let revision = DocumentRevision::INITIAL;
+    let cache_key = LayoutKey::new(revision, 0, 13, 7);
+    let mut current = umark_theme::umark_light();
+    let mut last_layouts = Vec::new();
+    let mut layout_cache = LayoutCache::default();
+    let mut caret_bounds = Some(gpui::Bounds {
+        origin: point(px(4.), px(8.)),
+        size: gpui::size(px(1.), px(20.)),
+    });
+    layout_cache.insert(cache_key, gpui::ShapedLine::default());
+
+    let changed = replace_theme_and_invalidate(
+        &mut current,
+        &mut last_layouts,
+        &mut layout_cache,
+        &mut caret_bounds,
+        umark_theme::catppuccin_macchiato(),
+    );
+    assert!(changed);
+    assert_eq!(current.id.as_str(), "catppuccin.macchiato");
+    assert!(layout_cache.get(&cache_key).is_none());
+    assert!(caret_bounds.is_none());
+
+    layout_cache.insert(cache_key, gpui::ShapedLine::default());
+    caret_bounds = Some(gpui::Bounds {
+        origin: point(px(4.), px(8.)),
+        size: gpui::size(px(1.), px(20.)),
+    });
+    let identical = current.clone();
+    let changed = replace_theme_and_invalidate(
+        &mut current,
+        &mut last_layouts,
+        &mut layout_cache,
+        &mut caret_bounds,
+        identical,
+    );
+    assert!(!changed);
+    assert!(layout_cache.get(&cache_key).is_some());
+    assert!(caret_bounds.is_some());
+
+    // Identity alone is insufficient: changing a token under the same id
+    // must still invalidate renderer geometry and paint state.
+    let mut same_id_new_value = current.clone();
+    same_id_new_value.typography.editor.text.size_points += 1.0;
+    assert_eq!(same_id_new_value.id, current.id);
+    assert!(replace_theme_and_invalidate(
+        &mut current,
+        &mut last_layouts,
+        &mut layout_cache,
+        &mut caret_bounds,
+        same_id_new_value,
+    ));
+    assert!(layout_cache.get(&cache_key).is_none());
+}
+
+#[test]
+fn source_editor_theme_setter_preserves_the_injected_document_boundary() {
+    let source = read_source("editor.rs");
+    let setter = some(
+        source.split("pub fn set_theme").nth(1),
+        "set_theme implementation",
+    )
+    .split("    /// Read access")
+    .next()
+    .unwrap_or_default();
+    assert!(setter.contains("replace_theme(theme)"));
+    assert!(setter.contains("cx.notify()"));
+    assert!(
+        !setter.contains("document"),
+        "theme updates must preserve the injected document entity"
+    );
+    assert!(
+        source.contains("cx.focus_handle().tab_stop(true)"),
+        "the formal editor must participate in keyboard tab navigation"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Grapheme-safe deletion
 // ---------------------------------------------------------------------------

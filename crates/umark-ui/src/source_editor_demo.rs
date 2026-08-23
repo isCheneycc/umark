@@ -1,9 +1,10 @@
 //! Source Editor Core Demo: the formal product entry for Step 6B.
 //!
-//! Creates one `Entity<DocumentBuffer>` and hands it to the formal
-//! [`SourceEditor`]. The same entity could later drive a Rich Editor; the
-//! demo exists to exercise typing, IME, undo/redo, and viewport behavior on
-//! real macOS input.
+//! Receives one shell-owned `Entity<DocumentBuffer>` and hands it to the
+//! formal [`umark_source_editor::SourceEditor`]. The same entity could later
+//! drive a Rich Editor;
+//! the demo exists to exercise typing, IME, undo/redo, and viewport behavior
+//! on real macOS input.
 
 use gpui::{
     AppContext as _, ClickEvent, Context, Entity, Focusable as _, IntoElement, ParentElement as _,
@@ -15,9 +16,7 @@ use gpui_component::{
 
 use gpui_component::input::{Input, InputState};
 use umark_document::DocumentBuffer;
-use umark_theme::umark_light;
-
-const DEMO_DOCUMENT: &str = "# Umark Source Editor Core\n\nThis page is backed by **one** shared `Entity<DocumentBuffer>`.\n\n- Type English normally\n- 切换到中文拼音输入法测试 IME\n- Emoji 😀 and 🇨🇳 stay intact\n- cmd-z / cmd-shift-z use the unified history\n\n```\nfn hello() { println!(\"world\"); }\n```\n";
+use umark_theme::{ThemeId, UmarkTheme};
 
 /// The formal Source Editor demo surface.
 pub struct SourceEditorDemo {
@@ -30,12 +29,18 @@ pub struct SourceEditorDemo {
 }
 
 impl SourceEditorDemo {
-    /// Creates the demo with its own document entity.
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let document = cx.new(|_| DocumentBuffer::from_text(DEMO_DOCUMENT));
-        let editor = cx.new(|cx| {
-            umark_source_editor::SourceEditor::new(document.clone(), umark_light(), window, cx)
-        });
+    /// Creates the demo over a shell-owned document and resolved theme.
+    ///
+    /// The demo never creates a second buffer, and subsequent theme changes
+    /// update the existing editor entity in place.
+    pub fn new(
+        document: Entity<DocumentBuffer>,
+        theme: UmarkTheme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let editor = cx
+            .new(|cx| umark_source_editor::SourceEditor::new(document.clone(), theme, window, cx));
 
         let find_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Find (Cmd+G next, Cmd+Shift+G previous)")
@@ -65,14 +70,55 @@ impl SourceEditorDemo {
             editor,
             find_input,
             replace_input,
-            status: String::from("Formal editor over one shared DocumentBuffer"),
+            status: String::from("Development surface over one shell-owned DocumentBuffer"),
             _subscriptions: subscriptions,
         }
     }
 
-    fn focus_editor(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+    /// Returns the shell-owned document entity without exposing its storage.
+    #[must_use]
+    pub const fn document(&self) -> &Entity<DocumentBuffer> {
+        &self.document
+    }
+
+    /// Returns the formal editor entity for action routing by the shell.
+    #[must_use]
+    pub const fn editor(&self) -> &Entity<umark_source_editor::SourceEditor> {
+        &self.editor
+    }
+
+    /// Returns the editor's currently resolved theme identifier.
+    #[must_use]
+    pub fn resolved_theme_id(&self, cx: &gpui::App) -> ThemeId {
+        self.editor.read(cx).resolved_theme_id().clone()
+    }
+
+    /// Applies a resolved theme to the existing Source Editor in place.
+    ///
+    /// Returns whether any semantic theme value changed.
+    pub fn set_theme(&mut self, theme: UmarkTheme, cx: &mut Context<Self>) -> bool {
+        let changed = self
+            .editor
+            .update(cx, |editor, cx| editor.set_theme(theme, cx));
+        if changed {
+            cx.notify();
+        }
+        changed
+    }
+
+    /// Moves keyboard focus into the formal Source Editor.
+    pub fn focus_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.editor
             .update(cx, |editor, cx| editor.focus(window, cx));
+    }
+
+    fn on_focus_editor_click(
+        &mut self,
+        _: &ClickEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.focus_editor(window, cx);
     }
 
     fn button_undo(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -194,7 +240,7 @@ impl Render for SourceEditorDemo {
                         Button::new("focus-editor")
                             .primary()
                             .label("Focus Editor")
-                            .on_click(cx.listener(Self::focus_editor)),
+                            .on_click(cx.listener(Self::on_focus_editor_click)),
                     )
                     .child(
                         Button::new("demo-undo")

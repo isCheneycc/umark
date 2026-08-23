@@ -18,7 +18,7 @@ use gpui::{
 use umark_document::{
     AnchorBias, DocumentBuffer, DocumentRevision, HistoryDirection, Selection, Utf8Offset,
 };
-use umark_theme::UmarkTheme;
+use umark_theme::{ThemeId, UmarkTheme};
 
 use crate::buffer_bridge::{self, BridgeError, BridgeOutcome};
 use crate::clipboard::{ClipboardRead, ClipboardWrite};
@@ -80,7 +80,7 @@ impl SourceEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let focus_handle = cx.focus_handle();
+        let focus_handle = cx.focus_handle().tab_stop(true);
         let selection = Selection::collapsed_at(Utf8Offset::new(0), AnchorBias::After);
         let mut state = SourceEditorState::new(focus_handle.clone(), theme, selection);
 
@@ -138,6 +138,29 @@ impl SourceEditor {
     #[must_use]
     pub fn document(&self) -> &Entity<DocumentBuffer> {
         &self.document
+    }
+
+    /// Returns the identifier of the resolved semantic theme.
+    ///
+    /// The theme remains owned by the editor; callers receive no mutable
+    /// access to renderer state.
+    #[must_use]
+    pub fn resolved_theme_id(&self) -> &ThemeId {
+        &self.state.theme.id
+    }
+
+    /// Applies a resolved semantic theme in place.
+    ///
+    /// Equal complete theme values are a no-op. A changed value invalidates
+    /// all shaped-line geometry before notifying GPUI, while preserving the
+    /// injected document entity, selection, search state, and history.
+    /// Returns whether the theme changed.
+    pub fn set_theme(&mut self, theme: UmarkTheme, cx: &mut Context<Self>) -> bool {
+        if !self.state.replace_theme(theme) {
+            return false;
+        }
+        cx.notify();
+        true
     }
 
     /// Read access to interactive state for the element and input handler.
