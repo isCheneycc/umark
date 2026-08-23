@@ -1,9 +1,30 @@
-pub mod document_session;
-pub mod external_change;
-pub mod file_filter;
-pub mod file_tree;
-pub mod persistence;
-pub mod recent;
-pub mod tabs;
-pub mod watcher;
-pub mod workspace;
+//! Renderer-neutral workspace tree, scan, tab, and restore-state core.
+//!
+//! The crate deliberately owns no GPUI entities and performs no asynchronous
+//! runtime integration. Callers move scan jobs onto their blocking executor,
+//! then submit completions back through the generation-aware coordinator.
+
+#![forbid(unsafe_code)]
+
+mod file_filter;
+mod file_tree;
+mod persistence;
+mod tabs;
+mod workspace;
+
+pub use file_filter::{WorkspaceEntryKind, classify_workspace_entry};
+pub use file_tree::{
+    DEFAULT_MAX_DEPTH, DEFAULT_MAX_NODES, ScanOptions, WorkspaceDiagnostic, WorkspaceScanOptions,
+    WorkspaceTree, WorkspaceTreeNode,
+};
+pub use persistence::{
+    MAX_RESTORE_EXPANDED_DIRECTORIES, MAX_RESTORE_JSON_BYTES, MAX_RESTORE_TABS, RestoreDiagnostic,
+    RestoreDiagnosticKind, WORKSPACE_RESTORE_VERSION, WorkspaceRestoreLoad,
+    WorkspaceRestoreStateV1,
+};
+pub use tabs::{TabDescriptor, TabModel, TabOpenOutcome, TabOpenStatus};
+pub use workspace::{
+    DocumentSessionId, IdentityAllocator, ScanAcceptance, ScanPreparation, TreeNodeId,
+    WorkspaceError, WorkspaceId, WorkspaceRoot, WorkspaceScanCompletion, WorkspaceScanCoordinator,
+    WorkspaceScanGeneration, WorkspaceScanJob, WorkspaceScanTicket, WorkspaceStage,
+};

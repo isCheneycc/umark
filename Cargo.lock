@@ -7272,6 +7272,10 @@ dependencies = [
 name = "umark-workspace"
 version = "0.1.0"
 dependencies = [
+ "ignore",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.20",
  "umark-assets",
  "umark-document",
  "umark-markdown",

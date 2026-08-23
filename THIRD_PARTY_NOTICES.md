@@ -16,6 +16,13 @@ Step 6D adds `tree-sitter` 0.26.9 (default features disabled) and
 `tree-sitter-md` 0.5.3 (`parser` feature) as production dependencies of
 `umark-source-editor` for the Markdown source-highlighting side pipeline.
 
+Step 8A adds `ignore` 0.4.33 (default features disabled), `serde` 1.0.229
+(`derive`), and `serde_json` 1.0.151 as direct production dependencies of
+`umark-workspace`. It also reuses the existing exact `thiserror` 2.0.20 pin.
+They implement ignore-aware sequential scanning, versioned restore values,
+bounded JSON, and typed errors without adding GPUI, AppKit, Tokio, or a file
+watcher to the Workspace Core.
+
 Step 4C adds `quickcheck` 1.1.0 only as a development dependency of
 `umark-document`, with default features disabled. It is used by tests and is
 not shipped in Umark product binaries or linked through the FFI release path.
@@ -32,6 +39,62 @@ license expressions are recorded below.
 The separately resolved `ropey` 2.0.0-beta.1 package is an existing upstream
 GPUI dependency. Step 4B does not select it for Umark's document model and
 does not change its version or source.
+
+## ignore 0.4.33
+
+- Package: `ignore`
+- Version: `0.4.33`
+- Role: sequential ignore-aware Workspace directory walking
+- Default features: disabled
+- Source: `https://crates.io/crates/ignore/0.4.33`
+- Repository: `https://github.com/BurntSushi/ripgrep/tree/master/crates/ignore`
+- Author: Andrew Gallant and contributors
+- SPDX license expression: `Unlicense OR MIT`
+- Selected license: `MIT`
+- Declared MSRV: `1.88`
+- Cargo checksum: `00b69833ed729dc5aa7d19541d96d6cf8e9137194207a04916d658e43168402f`
+
+Umark uses `ignore` for `.gitignore`, `.ignore`, Git exclude, hidden-file, and
+directory-walk semantics. Descendant symlinks are not followed, and the
+blocking walker is scheduled by the caller rather than by a crate-owned async
+runtime or permanent thread pool. Its selected normal subtree contains
+`crossbeam-deque`, `globset`, `log`, `memchr`, `regex-automata`, `same-file`,
+`walkdir`, and target-specific `winapi-util`; the lockfile is authoritative
+for their exact versions and license metadata.
+
+## serde 1.0.229
+
+- Package: `serde`
+- Version: `1.0.229`
+- Role: derived serialization for versioned Workspace Restore DTOs
+- Enabled feature: `derive`
+- Source: `https://crates.io/crates/serde/1.0.229`
+- Repository: `https://github.com/serde-rs/serde`
+- Author: David Tolnay and Serde contributors
+- SPDX license expression: `MIT OR Apache-2.0`
+- Selected license: `MIT`
+- Cargo checksum: `4148590afebada386688f18773da617792bf2ef03ffc1e4cbd2b1d45b023e0ba`
+
+The locked derive path also selects `serde_core` 1.0.229 and `serde_derive`
+1.0.229 under the same `MIT OR Apache-2.0` licensing family. Serde is used
+only for state values; renderer and filesystem-handle types are not
+serialized.
+
+## serde_json 1.0.151
+
+- Package: `serde_json`
+- Version: `1.0.151`
+- Role: bounded Workspace Restore V1 JSON encode/decode
+- Source: `https://crates.io/crates/serde_json/1.0.151`
+- Repository: `https://github.com/serde-rs/json`
+- Author: David Tolnay and serde_json contributors
+- SPDX license expression: `MIT OR Apache-2.0`
+- Selected license: `MIT`
+- Cargo checksum: `c841b55ecdae098c80dcae9cf767f6f8a0c2cdb3416bbef72181df4d0fe73f14`
+
+Workspace JSON contains paths and structural restore intent only. It contains
+no document text, Undo, Recovery payload, clipboard, or renderer state.
+Application Support path selection and atomic writes are outside Step 8A.
 
 ## Comrak 0.54.0
 

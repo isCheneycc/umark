@@ -2,19 +2,30 @@
 
 ## Current milestone
 
-M0 — Step 7: formal Umark application shell — **implementation complete;
-user visual verification pending**
+M0 — Step 8A: Workspace Core, scan jobs, tree/tab models, and restore DTO —
+**implementation and automated quality gate complete; Step 8B integration is
+next**
 
 ## Outcome
 
-> **Step 7 establishes the formal native macOS application shell: public
-> GPUI title-bar integration with genuine traffic lights, one semantic theme
-> adapter, honest Welcome/file/outline placeholders, responsive resizable
-> sidebars, in-memory Settings, native menus/actions, and a development-only
-> integration surface over one shell-owned formal Source Editor document.
-> Workspace/file/session data and persistence remain deliberately outside the
-> UI layer. Automated gate results are recorded in `docs/STEP_7_HANDOFF.md`;
-> user visual acceptance remains pending.**
+> **Step 8A establishes the renderer/executor-neutral Workspace Core: checked
+> process identities, canonical/display roots, bounded ignore-aware scans,
+> validated tree queries, canonical-path-deduplicated pure tab state, and a
+> bounded/versioned path-only restore DTO. It introduces no GPUI, AppKit,
+> Tokio, watcher, document contents, or application-state file I/O. Its 32
+> crate tests, 417-test Workspace gate, Rustdoc/Clippy gates, dependency checks,
+> and FFI F1 probe pass. Step 8B now owns Shell integration.**
+
+The prior milestone result remains accepted:
+
+- Step 7 establishes the formal native macOS application shell: public GPUI
+  title-bar integration with genuine traffic lights, one semantic theme
+  adapter, honest Welcome/file/outline placeholders, responsive resizable
+  sidebars, in-memory Settings, native menus/actions, and a development-only
+  integration surface over one shell-owned formal Source Editor document.
+  Workspace/file/session data and persistence remain deliberately outside the
+  Step 7 UI layer. Its automated gate passed; user visual acceptance remains
+  pending.
 
 The prior milestone results remain accepted:
 
@@ -81,6 +92,8 @@ The prior milestone results remain accepted:
 
 ## Baseline and locked environment
 
+- Step 8A baseline: `a461f838ae123da5cc089e51162d9c15ae11cfe4`.
+- Baseline subject: `feat(ui): add formal Umark application shell`.
 - Step 7 baseline: `12e1a1c9d83d8b9b2a1db21adc0dec1f8031676f`.
 - Baseline subject:
   `feat(source-editor): add viewport search and markdown highlighting`.
@@ -123,6 +136,39 @@ The prior milestone results remain accepted:
 Release-sensitive builds continue to use the official rustup toolchain. The
 Homebrew Rust installation remains present but is not used to produce Umark
 release artifacts.
+
+## Step 8A Workspace Core
+
+`umark-workspace` is being expanded into the renderer-neutral model for
+workspace roots, indexed tree metadata, prepared blocking scan jobs, pure tab
+state, and Workspace Restore V1. Operational paths remain `PathBuf`/`OsString`;
+the canonical path defines containment and deduplication while the user's
+selected path remains available for display. A selected symlink root may
+resolve to a directory, but descendant directory symlinks are never followed.
+
+The sequential `ignore` walker honors repository ignore sources, hides dot
+entries by default, and always excludes `.git`. Scans are bounded at 100,000
+nodes and depth 128, use stable folder/Markdown/image/other natural ordering,
+and preserve usable partial results with typed diagnostics. The caller runs
+the prepared job on a background executor; coordinator generations reject
+stale, foreign, or duplicate completions and can coalesce identical work.
+
+Tree flattening is a virtual-list seam rather than a GPUI view allocation.
+`TabModel` deduplicates canonical paths without owning document/editor
+entities. Restore V1 contains only root/expanded/tab/active paths, is bounded,
+and contains no contents, runtime IDs, Undo, Recovery, or clipboard. Its
+standard JSON `PathBuf` encoding fails explicitly for a non-UTF-8 Unix path
+rather than persisting a lossy replacement.
+
+Exact new direct pins are `ignore` 0.4.33 (default features disabled), `serde`
+1.0.229 (`derive`), and `serde_json` 1.0.151; the crate reuses `thiserror`
+2.0.20. No GPUI, AppKit, Tokio/async-std, or `notify` dependency is introduced.
+Automated validation passed: 32 `umark-workspace` unit tests, 417 total
+Workspace tests (416 unit plus one doctest), warning-denied Clippy/Rustdoc,
+the locked dependency checks, and the arm64/macOS 14 FFI F1 probe. See
+`docs/WORKSPACE_CORE.md`, `docs/WORKSPACE_RESTORE_STATE.md`,
+`docs/adr/018-workspace-tree-and-session-model.md`, and
+`docs/STEP_8A_HANDOFF.md`.
 
 ## Step 7 formal application shell
 

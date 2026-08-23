@@ -254,6 +254,79 @@ document and renderer-neutral model are the stable crate boundary.
 7. Update ADR 011, this document, `Cargo.lock`, and third-party notices in the
    same commit.
 
+## Workspace Core Dependencies
+
+Step 8A selects four exact external dependencies for `umark-workspace` while
+retaining the crate's accepted internal edges:
+
+```text
+umark-workspace
+├── ignore = 0.4.33 (default features disabled)
+├── serde = 1.0.229 (derive)
+├── serde_json = 1.0.151
+├── thiserror = 2.0.20
+├── umark-assets
+├── umark-document
+└── umark-markdown
+```
+
+`ignore` supplies the sequential, ignore-aware directory walker. Its default
+features are disabled; the selected normal dependency subtree is limited to
+filesystem walking, ignore/glob matching, deterministic work-queue support,
+logging, and platform path helpers:
+
+```text
+ignore 0.4.33
+├── crossbeam-deque
+├── globset
+├── log
+├── memchr
+├── regex-automata
+├── same-file
+├── walkdir
+└── winapi-util (Windows target support)
+```
+
+The package is licensed `Unlicense OR MIT` and declares MSRV 1.88, below
+Umark's locked Rust 1.97.1. Umark uses the walker sequentially behind an
+executor-neutral `WorkspaceScanJob`; it does not enable a CLI, create a
+permanent pool, or introduce Tokio/async-std. `notify` is deliberately absent
+because filesystem watching belongs to the later file-lifecycle step.
+
+`serde` derives the versioned Workspace Restore V1 values. `serde_json`
+performs bounded JSON encode/decode at that model boundary. Both are licensed
+`MIT OR Apache-2.0`. Runtime workspace/path identity remains
+`PathBuf`/`OsString`; serialization never calls `to_string_lossy()` to make an
+otherwise non-UTF-8 path persist. `thiserror` is the already pinned typed-
+library-error dependency and stays free of `anyhow` in this core.
+
+None of these dependency types crosses into GPUI UI identity. The core remains
+free of GPUI, `umark-ui`, AppKit, Objective-C bindings, async runtimes, and
+file-watcher dependencies. The locked tree and selected features must be
+confirmed with:
+
+```bash
+cargo tree -p umark-workspace --locked
+cargo tree -e features -p umark-workspace --locked
+```
+
+### Workspace dependency upgrade procedure
+
+1. Review the candidate crate's release notes, license, MSRV, default
+   features, and complete normal/build dependency tree.
+2. Keep exact Workspace pins. Preserve `ignore`'s default-features-off policy
+   unless a named feature has a documented product requirement.
+3. Update only the selected packages and necessary lock entries; do not update
+   GPUI, Comrak, Tree-sitter, Rust, or the deployment target.
+4. Re-run ignore-source, hidden-file, symlink, natural-sort, limit,
+   generation, stale/foreign/duplicate, non-UTF-8 path, and Restore V1 tests.
+5. Confirm no GPUI/AppKit/async runtime/`notify` dependency or file contents
+   enter `umark-workspace` or persisted JSON.
+6. Re-run the internal dependency-graph check, complete Workspace gate,
+   public Rustdoc, and Rust/Swift FFI F1 probe.
+7. Update ADR 018, Workspace Core/Restore docs, this document, notices, and
+   `Cargo.lock` in the same independent commit.
+
 ## GPUI Upgrade Procedure
 
 1. Select one exact longbridge commit that contains both `gpui-component` and `gpui-base`.
