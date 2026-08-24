@@ -36,6 +36,12 @@ public AppKit cancellable-termination protocol, its native confirmation alert,
 and next-main-queue-turn dispatch. Their package identities and transitive
 versions were already present through the locked GPUI macOS backend.
 
+Step 10C adds `notify` 8.2.0 as an exact direct production dependency of
+`umark-workspace`, with default features disabled and only `macos_fsevent`
+enabled. The selected macOS backend reuses locked `fsevent-sys` 4.1.0 and adds
+`notify-types` 2.1.0 alongside the older versions already used by upstream
+GPUI dependencies. No Tokio, async-std, or async debouncer is selected.
+
 Step 4C adds `quickcheck` 1.1.0 only as a development dependency of
 `umark-document`, with default features disabled. It is used by tests and is
 not shipped in Umark product binaries or linked through the FFI release path.
@@ -52,6 +58,89 @@ license expressions are recorded below.
 The separately resolved `ropey` 2.0.0-beta.1 package is an existing upstream
 GPUI dependency. Step 4B does not select it for Umark's document model and
 does not change its version or source.
+
+## notify 8.2.0
+
+- Package: `notify`
+- Version: `8.2.0`
+- Role: native filesystem-event adapter inside `umark-workspace`
+- Default features: disabled
+- Enabled feature: `macos_fsevent`
+- Source: `https://crates.io/crates/notify/8.2.0`
+- Repository: `https://github.com/notify-rs/notify.git`
+- Authors: Félix Saparelli, Daniel Faust, Aron Heinecke, and contributors
+- SPDX license expression: `CC0-1.0`
+- Rust version: `1.77`
+- Cargo checksum: `4d3d07927151ff8575b7087f245456e549fea62edf0ec4e565a5ee50c8402bc3`
+
+Umark uses Notify only behind the renderer-neutral Workspace watcher service.
+Its native callback sends bounded path/event messages and performs no file
+read, hashing, UTF-8 decoding, or document mutation. On macOS the selected
+normal path is `notify-types` 2.1.0 and `fsevent-sys` 4.1.0 plus already locked
+common packages. Crossbeam/flume channel features and all async runtimes are
+disabled.
+
+The complete Creative Commons CC0 1.0 Universal legal code distributed
+upstream as `LICENSE-CC0` remains authoritative. CC0 imposes no attribution
+notice requirement; this inventory retains the exact package identity, SPDX
+expression, checksum, and source so the shipped dependency remains auditable.
+
+## notify-types 2.1.0
+
+- Package: `notify-types`
+- Version: `2.1.0`
+- Role: event value types selected by Notify 8.2.0
+- Source: `https://crates.io/crates/notify-types/2.1.0`
+- Repository: `https://github.com/notify-rs/notify.git`
+- Author: Daniel Faust and Notify contributors
+- SPDX license expression: `MIT OR Apache-2.0`
+- Selected license: `MIT`
+- Rust version: `1.85`
+- Cargo checksum: `42b8cfee0e339a0337359f3c88165702ac6e600dc01c0cc9579a92d62b08477a`
+
+Umark distributes `notify-types` under the MIT option. Its copyright notice is
+`Copyright (c) 2023 Notify Contributors`; the complete standard MIT license
+text is reproduced later in this file and the upstream `LICENSE-MIT` remains
+authoritative.
+
+## fsevent-sys 4.1.0
+
+- Package: `fsevent-sys`
+- Version: `4.1.0`
+- Role: macOS FSEvents binding selected by Notify's `macos_fsevent` feature
+- Source: `https://crates.io/crates/fsevent-sys/4.1.0`
+- Repository: `https://github.com/octplane/fsevent-rust/tree/master/fsevent-sys`
+- Author: Pierre Baillet and contributors
+- SPDX license expression: `MIT`
+- Cargo checksum: `76ee7a02da4d231650c7cea31349b889be2f45ddb3ef3032d2ec8185f6313fd2`
+
+This package identity already existed in the locked GPUI dependency graph;
+Step 10C reaches it through Notify 8.2.0 without changing its version. Its MIT
+notice is:
+
+```text
+The MIT License (MIT)
+
+Copyright (c) 2015 Pierre Baillet
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
 
 ## dirs 6.0.0
 

@@ -22,17 +22,22 @@ use gpui::{
 };
 use gpui_component::{WindowExt as _, h_flex, tooltip::Tooltip, v_flex};
 use umark_document::{
-    AnchorBias, DocumentBuffer, FileIoError, LoadedDocument, RecoveryId, SavePrecondition,
-    Selection, load_utf8_file_blocking, read_file_revision_blocking,
+    AnchorBias, DocumentBuffer, DocumentIdentity, DocumentRevision, FileIoError, FileRevision,
+    LoadedDocument, RecoveryId, SavePrecondition, Selection, load_utf8_file_blocking,
+    read_file_revision_blocking,
 };
 use umark_preview::{NativePreview, PreviewEvent, PreviewLink, PreviewLinkKind};
 use umark_workspace::{
     AnalysisCompletionAcceptance, AutosaveAcceptance, AutosavePreferences, AutosaveTrigger,
-    DocumentAnalysisState, DocumentOutlineEntry, DocumentPersistenceSession,
-    DocumentPersistenceState, DocumentSaveError, DocumentSessionId, PendingSaveDiscard,
+    ConfirmedFileWatchState, DocumentAnalysisState, DocumentOutlineEntry,
+    DocumentPersistenceSession, DocumentPersistenceState, DocumentSaveError, DocumentSessionId,
+    ExternalFileProbe, ExternalFileState, FileWatchActivation, FileWatchConfiguration,
+    FileWatchCoordinator, FileWatchService, FileWatchServiceStatus, FileWatchStopHandle,
+    FileWatchTarget, NormalizedFileEvent, NormalizedFileEventKind, PendingSaveDiscard,
     PreviewRevealRequest, SaveAcceptance, SaveCompletion, SaveJob, SavePreparation, ScanAcceptance,
-    ScanOptions, ScanPreparation, TabModel, TabOpenStatus, TreeNodeId, WorkspaceEntryKind,
-    WorkspaceRestoreStateV1, WorkspaceRoot, WorkspaceScanCoordinator,
+    ScanOptions, ScanPreparation, SelfSaveRegistry, TabModel, TabOpenStatus, TreeNodeId,
+    WorkspaceEntryKind, WorkspaceRestoreStateV1, WorkspaceRoot, WorkspaceScanCoordinator,
+    probe_external_file_blocking,
 };
 
 use crate::{
@@ -97,6 +102,9 @@ pub use umark_source_editor::actions::{
 
 /// Whether development-only shell actions are present in this build.
 pub const DEVELOPER_ACTIONS_ENABLED: bool = cfg!(debug_assertions);
+
+const FILE_WATCH_POLL_INTERVAL: Duration = Duration::from_millis(50);
+const FILE_WATCH_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Exact diagnostic shown when the native cancellable-termination safety gate
 /// prevents real-file mutation.
@@ -469,12 +477,14 @@ const fn persistence_reschedule_after_completion(
     }
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ConflictQueueContinuation {
     Immediate,
     AfterSaveAsPanel,
 }
 
+#[cfg(test)]
 fn conflict_queue_continuation<E>(answer: &Result<usize, E>) -> ConflictQueueContinuation {
     if matches!(answer, Ok(2)) {
         ConflictQueueContinuation::AfterSaveAsPanel
@@ -520,6 +530,189 @@ struct PreparedSaveAsTarget {
 struct SaveTargetRegistry {
     staged_by_session: HashMap<DocumentSessionId, PreparedSaveAsTarget>,
     reserved_by_path: HashMap<PathBuf, DocumentSessionId>,
+}
+
+/// Opaque, blocking shutdown work detached from the renderer and application
+/// crate dependency graph.
+///
+/// Normal application termination moves this job to a background executor
+/// after final state persistence. Dropping the shell remains a leak-prevention
+/// fallback, but the normal path never joins the native watcher on GPUI's main
+/// thread.
+pub struct FileWatchShutdownJob {
+    stops: Vec<FileWatchStopHandle>,
+}
+
+impl FileWatchShutdownJob {
+    /// Joins every active or already-retiring native owner thread.
+    ///
+    /// # Errors
+    ///
+    /// Returns a non-content diagnostic if native shutdown fails.
+    pub fn run(self) -> Result<(), String> {
+        let mut failures = Vec::new();
+        for stop in self.stops {
+            if let Err(error) = stop.join() {
+                failures.push(format!("native watcher stop/join failed: {error}"));
+            }
+        }
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(failures.join("; "))
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct FileWatchProbeIntent {
+    watch_generation: u64,
+    path: PathBuf,
+    expected_revision: FileRevision,
+}
+
+#[derive(Debug)]
+struct FileWatchProbeLane {
+    active_request: u64,
+    pending_latest: Option<FileWatchProbeIntent>,
+}
+
+#[derive(Debug)]
+struct FileWatchProbeCompletion {
+    session_id: DocumentSessionId,
+    request_generation: u64,
+    intent: FileWatchProbeIntent,
+    probe: ExternalFileProbe,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum FileWatchTargetPlanDecision {
+    Satisfied,
+    AwaitSubmitted,
+    SubmitDesired,
+}
+
+fn file_watch_target_plan_decision(
+    active: &[FileWatchTarget],
+    submitted: Option<&FileWatchConfiguration>,
+    desired: &[FileWatchTarget],
+) -> FileWatchTargetPlanDecision {
+    if submitted.is_some() {
+        FileWatchTargetPlanDecision::AwaitSubmitted
+    } else if active == desired {
+        FileWatchTargetPlanDecision::Satisfied
+    } else {
+        FileWatchTargetPlanDecision::SubmitDesired
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DiskReloadOrigin {
+    AutomaticCleanChange,
+    ExplicitConflictChoice,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct DiskReloadRequest {
+    generation: u64,
+    origin: DiskReloadOrigin,
+    ready_generation: u64,
+    canonical_path: PathBuf,
+    document_identity: DocumentIdentity,
+    document_revision: DocumentRevision,
+    expected_file_revision: FileRevision,
+    expected_external_state: ExternalFileState,
+}
+
+#[derive(Clone, Copy)]
+struct DiskReloadObservedState<'a> {
+    ready_generation: u64,
+    tab_canonical_path: Option<&'a Path>,
+    persistence_target: Option<&'a Path>,
+    document_identity: &'a DocumentIdentity,
+    document_revision: DocumentRevision,
+    file_revision: Option<FileRevision>,
+    external_state: ExternalFileState,
+    composition_active: bool,
+    saving: bool,
+    dirty: bool,
+    loaded_revision: FileRevision,
+}
+
+fn disk_reload_request_is_current(
+    request: &DiskReloadRequest,
+    observed: &DiskReloadObservedState<'_>,
+) -> bool {
+    let loaded_matches_evidence = matches!(
+        request.expected_external_state,
+        ExternalFileState::ChangedOnDisk { revision }
+            if observed.loaded_revision == revision
+    );
+    let automatic_policy_still_holds =
+        request.origin != DiskReloadOrigin::AutomaticCleanChange || !observed.dirty;
+    loaded_matches_evidence
+        && observed.ready_generation == request.ready_generation
+        && observed.tab_canonical_path == Some(request.canonical_path.as_path())
+        && observed.persistence_target == Some(request.canonical_path.as_path())
+        && observed.document_identity == &request.document_identity
+        && observed.document_revision == request.document_revision
+        && observed.file_revision == Some(request.expected_file_revision)
+        && observed.external_state == request.expected_external_state
+        && !observed.composition_active
+        && !observed.saving
+        && automatic_policy_still_holds
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct ExternalConflictPromptEvidence {
+    ready_generation: u64,
+    canonical_path: PathBuf,
+    document_identity: DocumentIdentity,
+    document_revision: DocumentRevision,
+    file_revision: Option<FileRevision>,
+    external_state: ExternalFileState,
+    dirty: bool,
+    composition_active: bool,
+    saving: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ExternalConflictPromptDisposition {
+    ApplyChoice,
+    ReconcileExactState,
+}
+
+fn external_conflict_prompt_disposition(
+    expected: &ExternalConflictPromptEvidence,
+    current: Option<&ExternalConflictPromptEvidence>,
+    deferred_reconciliation: bool,
+) -> ExternalConflictPromptDisposition {
+    if !deferred_reconciliation && current == Some(expected) {
+        ExternalConflictPromptDisposition::ApplyChoice
+    } else {
+        ExternalConflictPromptDisposition::ReconcileExactState
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DocumentChangeReconciliation {
+    None,
+    Defer,
+    Probe,
+}
+
+fn document_change_reconciliation(
+    dirty: bool,
+    external_state: ExternalFileState,
+    interaction_active: bool,
+) -> DocumentChangeReconciliation {
+    if dirty || external_state == ExternalFileState::InSync {
+        DocumentChangeReconciliation::None
+    } else if interaction_active {
+        DocumentChangeReconciliation::Defer
+    } else {
+        DocumentChangeReconciliation::Probe
+    }
 }
 
 impl SaveTargetRegistry {
@@ -585,6 +778,24 @@ pub struct UmarkRoot {
     scan_coordinator: Option<WorkspaceScanCoordinator>,
     load_coordinator: Option<DocumentLoadCoordinator>,
     image_load_coordinator: Option<LocalImageLoadCoordinator>,
+    file_watch_service: Option<FileWatchService>,
+    file_watch_coordinator: Option<FileWatchCoordinator>,
+    file_watch_submitted_configuration: Option<FileWatchConfiguration>,
+    file_watch_desired_targets: Vec<FileWatchTarget>,
+    file_watch_active_targets: Vec<FileWatchTarget>,
+    file_watch_retry_at: Option<Instant>,
+    file_watch_failure: Option<String>,
+    file_watch_fail_closed_sessions: HashSet<DocumentSessionId>,
+    file_watch_polling: bool,
+    file_watch_restart_generation: u64,
+    file_watch_restart_scheduled: bool,
+    file_watch_retirements: Vec<FileWatchStopHandle>,
+    file_watch_retirement_polling: bool,
+    file_watch_shutdown_committed: bool,
+    file_watch_probe_generation: u64,
+    file_watch_probes: HashMap<DocumentSessionId, FileWatchProbeLane>,
+    file_watch_deferred_sessions: HashSet<DocumentSessionId>,
+    self_save_registry: SelfSaveRegistry,
     workspace_root_request_loading: bool,
     workspace_root_request_error: Option<String>,
     workspace_scan_loading: bool,
@@ -623,7 +834,7 @@ pub struct UmarkRoot {
     native_termination_review_active: bool,
     deferred_conflict_sessions: HashSet<DocumentSessionId>,
     conflict_reload_generation: u64,
-    conflict_reload_requests: HashMap<DocumentSessionId, u64>,
+    conflict_reload_requests: HashMap<DocumentSessionId, DiskReloadRequest>,
     #[cfg(debug_assertions)]
     developer_surface: Option<DeveloperSurface>,
     #[cfg(debug_assertions)]
@@ -711,6 +922,24 @@ impl UmarkRoot {
             scan_coordinator,
             load_coordinator,
             image_load_coordinator,
+            file_watch_service: None,
+            file_watch_coordinator: None,
+            file_watch_submitted_configuration: None,
+            file_watch_desired_targets: Vec::new(),
+            file_watch_active_targets: Vec::new(),
+            file_watch_retry_at: None,
+            file_watch_failure: None,
+            file_watch_fail_closed_sessions: HashSet::new(),
+            file_watch_polling: false,
+            file_watch_restart_generation: 0,
+            file_watch_restart_scheduled: false,
+            file_watch_retirements: Vec::new(),
+            file_watch_retirement_polling: false,
+            file_watch_shutdown_committed: false,
+            file_watch_probe_generation: 0,
+            file_watch_probes: HashMap::new(),
+            file_watch_deferred_sessions: HashSet::new(),
+            self_save_registry: SelfSaveRegistry::default(),
             workspace_root_request_loading: false,
             workspace_root_request_error: None,
             workspace_scan_loading: false,
@@ -770,6 +999,41 @@ impl UmarkRoot {
     #[must_use]
     pub const fn demo_document(&self) -> &Entity<DocumentBuffer> {
         &self.demo_document
+    }
+
+    /// Detaches native file watching for the normal application-termination
+    /// path without blocking the GPUI main thread.
+    ///
+    /// A cancelled termination must not call this method. Once taken, this
+    /// shell permanently rejects runtime recreation, rejects all old
+    /// generations, and no longer polls native events. The returned barrier
+    /// includes both the active service and every earlier retirement whose
+    /// native owner thread has not finished yet.
+    #[must_use]
+    pub fn take_file_watch_shutdown_job(&mut self) -> Option<FileWatchShutdownJob> {
+        self.file_watch_shutdown_committed = true;
+        self.file_watch_polling = false;
+        self.file_watch_retirement_polling = false;
+        self.file_watch_restart_scheduled = false;
+        if let Some(mut coordinator) = self.file_watch_coordinator.take() {
+            coordinator.close();
+        }
+        self.file_watch_submitted_configuration = None;
+        self.file_watch_desired_targets.clear();
+        self.file_watch_active_targets.clear();
+        self.file_watch_retry_at = None;
+        self.file_watch_failure = None;
+        self.file_watch_probes.clear();
+        self.file_watch_deferred_sessions.clear();
+        let mut stops = std::mem::take(&mut self.file_watch_retirements);
+        if let Some(service) = self.file_watch_service.take() {
+            stops.push(service.begin_stop());
+        }
+        if stops.is_empty() {
+            None
+        } else {
+            Some(FileWatchShutdownJob { stops })
+        }
     }
 
     /// Configures the immutable Recovery directory without performing I/O.
@@ -899,13 +1163,7 @@ impl UmarkRoot {
             return;
         }
         self.safe_termination_gate_state = SafeTerminationGateState::Enabled;
-        if !self.native_termination_review_active {
-            for session in self.sessions.values_mut() {
-                if let DocumentLoadState::Ready { session, .. } = &mut session.load_state {
-                    session.set_editing_mode(RealFileEditingMode::Editable, cx);
-                }
-            }
-        }
+        self.restore_compound_editing_modes(cx);
         if self.last_shell_error.as_deref() == Some(SAFE_TERMINATION_UNAVAILABLE_DIAGNOSTIC) {
             self.last_shell_error = None;
         }
@@ -1335,7 +1593,7 @@ impl UmarkRoot {
         let editing_mode = if self.native_termination_review_active {
             RealFileEditingMode::SuspendedForTerminationReview
         } else {
-            self.safe_termination_availability().normal_editing_mode()
+            self.normal_editing_mode_for_path(Some(&path))
         };
         let editor = cx.new(|cx| {
             let mut editor =
@@ -1503,6 +1761,8 @@ impl UmarkRoot {
         cx: &mut Context<Self>,
     ) {
         self.sessions.insert(session_id, session);
+        self.reconfigure_file_watching(window, cx);
+        self.schedule_current_file_watch_probe(session_id, window, cx);
         let editor_for_subscription = editor.clone();
         let surface = cx.new(|cx| DocumentSourceSurface::new(editor, window, cx));
         self.source_surfaces.insert(session_id, surface);
@@ -1587,11 +1847,7 @@ impl UmarkRoot {
         }
 
         self.safe_termination_gate_state = SafeTerminationGateState::Enabled;
-        for session in self.sessions.values_mut() {
-            if let DocumentLoadState::Ready { session, .. } = &mut session.load_state {
-                session.set_editing_mode(RealFileEditingMode::Editable, cx);
-            }
-        }
+        self.restore_compound_editing_modes(cx);
         if self.last_shell_error.as_deref() == Some(SAFE_TERMINATION_UNAVAILABLE_DIAGNOSTIC) {
             self.last_shell_error = None;
         }
@@ -2101,12 +2357,7 @@ impl UmarkRoot {
         cx: &mut Context<Self>,
     ) {
         self.native_termination_review_active = false;
-        let mode = self.safe_termination_availability().normal_editing_mode();
-        for session in self.sessions.values_mut() {
-            if let DocumentLoadState::Ready { session, .. } = &mut session.load_state {
-                session.set_editing_mode(mode, cx);
-            }
-        }
+        self.restore_compound_editing_modes(cx);
         let dirty_sessions = self
             .sessions
             .iter()
@@ -2121,7 +2372,7 @@ impl UmarkRoot {
             })
             .collect::<Vec<_>>();
         for (session_id, file_backed) in dirty_sessions {
-            if file_backed {
+            if file_backed && !self.file_watch_fail_closed_sessions.contains(&session_id) {
                 self.schedule_debounced_autosave(session_id, window, cx);
             }
             self.schedule_debounced_recovery(session_id, window, cx);
@@ -3143,7 +3394,984 @@ impl UmarkRoot {
         if !restoring {
             self.mark_workspace_root_changed(cx);
         }
+        self.reconfigure_file_watching(window, cx);
         self.start_workspace_scan(root, false, window, cx);
+    }
+
+    fn reconfigure_file_watching(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.file_watch_shutdown_committed {
+            eprintln!("Umark file-watch ignored reconfiguration after terminal shutdown handoff");
+            return;
+        }
+        let targets = collect_file_watch_targets(self.workspace_ui.root(), &self.tabs);
+        self.file_watch_desired_targets = targets;
+        if self.file_watch_desired_targets.is_empty() && self.file_watch_service.is_none() {
+            return;
+        }
+        // A newly opened or retargeted file is not editable until the native
+        // service has confirmed a configuration which covers that exact path.
+        self.refresh_file_watch_editing_gate(cx);
+        if let Err(message) = self.ensure_file_watch_runtime(window, cx) {
+            self.handle_file_watch_configuration_failure(message, cx);
+            self.schedule_file_watch_runtime_retry(window, cx);
+            return;
+        }
+        match file_watch_target_plan_decision(
+            &self.file_watch_active_targets,
+            self.file_watch_submitted_configuration.as_ref(),
+            &self.file_watch_desired_targets,
+        ) {
+            FileWatchTargetPlanDecision::Satisfied => {
+                self.file_watch_retry_at = None;
+                self.file_watch_failure = None;
+                self.refresh_file_watch_editing_gate(cx);
+            }
+            FileWatchTargetPlanDecision::AwaitSubmitted => {}
+            FileWatchTargetPlanDecision::SubmitDesired => {
+                self.submit_desired_file_watch_configuration(cx);
+            }
+        }
+    }
+
+    fn submit_desired_file_watch_configuration(&mut self, cx: &mut Context<Self>) {
+        if self.file_watch_shutdown_committed {
+            eprintln!("Umark file-watch ignored target submission after terminal shutdown handoff");
+            return;
+        }
+        if file_watch_target_plan_decision(
+            &self.file_watch_active_targets,
+            self.file_watch_submitted_configuration.as_ref(),
+            &self.file_watch_desired_targets,
+        ) != FileWatchTargetPlanDecision::SubmitDesired
+        {
+            return;
+        }
+        let configuration =
+            match self.file_watch_coordinator.as_mut().map(|coordinator| {
+                coordinator.prepare_targets(self.file_watch_desired_targets.clone())
+            }) {
+                Some(Ok(configuration)) => configuration,
+                Some(Err(error)) => {
+                    self.handle_file_watch_configuration_failure(
+                        format!("File watching could not prepare its target set: {error}"),
+                        cx,
+                    );
+                    return;
+                }
+                None => {
+                    self.handle_file_watch_configuration_failure(
+                        String::from("File watching has no generation coordinator."),
+                        cx,
+                    );
+                    return;
+                }
+            };
+        let submit = self
+            .file_watch_service
+            .as_ref()
+            .map(|service| service.submit_configuration(configuration.clone()));
+        match submit {
+            Some(Ok(())) => {
+                self.file_watch_submitted_configuration = Some(configuration);
+                self.file_watch_retry_at = None;
+            }
+            Some(Err(error)) => self.handle_file_watch_configuration_failure(
+                format!("File watching could not queue native targets: {error}"),
+                cx,
+            ),
+            None => self.handle_file_watch_configuration_failure(
+                String::from("File watching stopped before target configuration."),
+                cx,
+            ),
+        }
+    }
+
+    fn handle_file_watch_configuration_failure(&mut self, message: String, cx: &mut Context<Self>) {
+        self.file_watch_failure = Some(message.clone());
+        self.file_watch_retry_at = Some(Instant::now() + FILE_WATCH_RETRY_INTERVAL);
+        self.fail_close_unwatched_sessions(message.clone(), cx);
+        self.record_shell_error(
+            format!(
+                "{message} Editing is disabled for files outside the last verified watcher configuration; retry is scheduled."
+            ),
+            cx,
+        );
+    }
+
+    fn ensure_file_watch_runtime(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        if self.file_watch_shutdown_committed {
+            return Err(String::from(
+                "Native file watching cannot restart after terminal shutdown handoff.",
+            ));
+        }
+        if !self.file_watch_retirements.is_empty() {
+            return Err(String::from(
+                "Native file watching cannot restart until the previous service reports stop/join completion.",
+            ));
+        }
+        if self.file_watch_service.is_some() && self.file_watch_coordinator.is_some() {
+            return Ok(());
+        }
+        let coordinator = FileWatchCoordinator::new()
+            .map_err(|error| format!("File watching coordinator could not start: {error}"))?;
+        let service = FileWatchService::start()
+            .map_err(|error| format!("Native file watching could not start: {error}"))?;
+        self.file_watch_coordinator = Some(coordinator);
+        self.file_watch_service = Some(service);
+        self.file_watch_restart_scheduled = false;
+        self.start_file_watch_poll_loop(window, cx);
+        Ok(())
+    }
+
+    fn schedule_file_watch_runtime_retry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.file_watch_shutdown_committed
+            || self.file_watch_restart_scheduled
+            || self.file_watch_desired_targets.is_empty()
+        {
+            return;
+        }
+        let Some(generation) = self.file_watch_restart_generation.checked_add(1) else {
+            self.record_shell_error(
+                String::from(
+                    "File-watch restart generation is exhausted; real files remain read-only.",
+                ),
+                cx,
+            );
+            return;
+        };
+        self.file_watch_restart_generation = generation;
+        self.file_watch_restart_scheduled = true;
+        cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor()
+                .timer(FILE_WATCH_RETRY_INTERVAL)
+                .await;
+            if let Err(error) = this.update_in(cx, |this, window, cx| {
+                if this.file_watch_restart_generation != generation {
+                    return;
+                }
+                this.file_watch_restart_scheduled = false;
+                if !this.file_watch_shutdown_committed
+                    && !this.file_watch_desired_targets.is_empty()
+                    && this.file_watch_service.is_none()
+                    && this.file_watch_retirements.is_empty()
+                {
+                    this.reconfigure_file_watching(window, cx);
+                }
+            }) {
+                eprintln!("Umark file-watch restart could not reach its window: {error}");
+            }
+        })
+        .detach();
+    }
+
+    fn retire_failed_file_watch_runtime(
+        &mut self,
+        message: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.file_watch_shutdown_committed {
+            eprintln!(
+                "Umark file-watch ignored runtime retirement after terminal shutdown handoff"
+            );
+            return;
+        }
+        self.file_watch_polling = false;
+        self.file_watch_submitted_configuration = None;
+        self.file_watch_active_targets.clear();
+        self.file_watch_retry_at = None;
+        if let Some(mut coordinator) = self.file_watch_coordinator.take() {
+            coordinator.close();
+        }
+        self.handle_file_watch_configuration_failure(message, cx);
+        let Some(service) = self.file_watch_service.take() else {
+            self.schedule_file_watch_runtime_retry(window, cx);
+            return;
+        };
+        // `begin_stop` only sends the native shutdown command. The renderer
+        // retains the unique join handle, making every retirement observable
+        // and transferable into the application termination barrier.
+        self.file_watch_retirements.push(service.begin_stop());
+        self.start_file_watch_retirement_poll_loop(window, cx);
+    }
+
+    fn start_file_watch_retirement_poll_loop(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.file_watch_shutdown_committed
+            || self.file_watch_retirement_polling
+            || self.file_watch_retirements.is_empty()
+        {
+            return;
+        }
+        self.file_watch_retirement_polling = true;
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(FILE_WATCH_POLL_INTERVAL)
+                    .await;
+                let keep_polling = match this.update_in(cx, |this, window, cx| {
+                    if this.file_watch_shutdown_committed {
+                        this.file_watch_retirement_polling = false;
+                        return false;
+                    }
+                    this.poll_file_watch_retirements(window, cx)
+                }) {
+                    Ok(keep_polling) => keep_polling,
+                    Err(error) => {
+                        eprintln!(
+                            "Umark file-watch retirement poll could not reach its window: {error}"
+                        );
+                        false
+                    }
+                };
+                if !keep_polling {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn poll_file_watch_retirements(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let mut index = 0;
+        while index < self.file_watch_retirements.len() {
+            if !self.file_watch_retirements[index].is_finished() {
+                index += 1;
+                continue;
+            }
+            let completion = self.file_watch_retirements.swap_remove(index).join();
+            match completion {
+                Ok(()) => {
+                    eprintln!("Umark retired native file watcher completed stop/join");
+                }
+                Err(error) => {
+                    self.record_shell_error(
+                        format!(
+                            "Native file-watcher retirement failed: {error} Real files remain read-only until a verified watcher can restart."
+                        ),
+                        cx,
+                    );
+                }
+            }
+        }
+        if self.file_watch_retirements.is_empty() {
+            self.file_watch_retirement_polling = false;
+            self.schedule_file_watch_runtime_retry(window, cx);
+            false
+        } else {
+            true
+        }
+    }
+
+    fn start_file_watch_poll_loop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.file_watch_shutdown_committed || self.file_watch_polling {
+            return;
+        }
+        self.file_watch_polling = true;
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(FILE_WATCH_POLL_INTERVAL)
+                    .await;
+                let keep_polling = match this.update_in(cx, |this, window, cx| {
+                    if this.file_watch_shutdown_committed
+                        || !this.file_watch_polling
+                        || this.file_watch_service.is_none()
+                    {
+                        this.file_watch_polling = false;
+                        return false;
+                    }
+                    this.poll_file_watch(window, cx);
+                    this.file_watch_polling && this.file_watch_service.is_some()
+                }) {
+                    Ok(keep_polling) => keep_polling,
+                    Err(error) => {
+                        eprintln!("Umark file-watch poll could not reach its window: {error}");
+                        false
+                    }
+                };
+                if !keep_polling {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn poll_file_watch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (statuses, events) = match self.file_watch_service.as_ref() {
+            Some(service) => {
+                let statuses = service.poll_statuses();
+                // Statuses are deliberately observed before callback events:
+                // native registration can enqueue a callback immediately
+                // before reporting the installed generation.
+                let events = service.poll_events();
+                (statuses, events)
+            }
+            None => return,
+        };
+        match statuses {
+            Ok(statuses) => {
+                for status in statuses {
+                    self.accept_file_watch_status(status, window, cx);
+                }
+            }
+            Err(error) => {
+                self.retire_failed_file_watch_runtime(
+                    format!("File-watch status polling failed: {error}"),
+                    window,
+                    cx,
+                );
+                return;
+            }
+        }
+        let events = match events {
+            Ok(events) => events,
+            Err(error) => {
+                self.retire_failed_file_watch_runtime(
+                    format!("File-watch event polling failed: {error}"),
+                    window,
+                    cx,
+                );
+                return;
+            }
+        };
+        let now = Instant::now();
+        if let Some(coordinator) = self.file_watch_coordinator.as_mut() {
+            for event in events {
+                let acceptance = coordinator.accept(event, now);
+                if matches!(
+                    acceptance,
+                    umark_workspace::FileWatchAcceptance::ForeignCoordinator
+                        | umark_workspace::FileWatchAcceptance::Closed
+                ) {
+                    eprintln!("Umark file-watch rejected callback: {acceptance:?}");
+                }
+            }
+        }
+        let ready = self
+            .file_watch_coordinator
+            .as_mut()
+            .map_or_else(Vec::new, |coordinator| coordinator.drain_ready(now));
+        for event in ready {
+            self.handle_normalized_file_event(event, window, cx);
+        }
+        if self
+            .file_watch_retry_at
+            .is_some_and(|retry_at| retry_at <= now)
+        {
+            self.file_watch_retry_at = None;
+            self.submit_desired_file_watch_configuration(cx);
+        }
+    }
+
+    fn accept_file_watch_status(
+        &mut self,
+        status: FileWatchServiceStatus,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match status {
+            FileWatchServiceStatus::Reconfigured { token } => {
+                let Some(configuration) = self.file_watch_submitted_configuration.take() else {
+                    eprintln!("Umark file-watch ignored an unknown/stale configuration status");
+                    return;
+                };
+                if configuration.token() != token {
+                    self.file_watch_submitted_configuration = Some(configuration);
+                    eprintln!("Umark file-watch ignored a status for a non-active submission");
+                    return;
+                }
+                let activation = self
+                    .file_watch_coordinator
+                    .as_mut()
+                    .map_or(FileWatchActivation::Closed, |coordinator| {
+                        coordinator.activate_configuration(&configuration)
+                    });
+                match activation {
+                    FileWatchActivation::Activated => {
+                        self.file_watch_active_targets = configuration.targets().to_vec();
+                        self.file_watch_retry_at = None;
+                        self.file_watch_failure = None;
+                        self.refresh_file_watch_editing_gate(cx);
+                        self.resume_autosave_after_file_watch_activation(window, cx);
+                        let generation = configuration.generation().get();
+                        for session_id in ready_file_session_ids(&self.sessions) {
+                            self.file_watch_deferred_sessions.remove(&session_id);
+                            self.schedule_file_watch_probe(session_id, generation, window, cx);
+                        }
+                        self.submit_desired_file_watch_configuration(cx);
+                    }
+                    FileWatchActivation::StaleConfiguration
+                    | FileWatchActivation::ForeignCoordinator
+                    | FileWatchActivation::Closed => self.retire_failed_file_watch_runtime(
+                        format!("File-watch configuration activation failed: {activation:?}"),
+                        window,
+                        cx,
+                    ),
+                }
+            }
+            FileWatchServiceStatus::ReconfigurationFailed { token, message } => {
+                let matches_submission = self
+                    .file_watch_submitted_configuration
+                    .as_ref()
+                    .is_some_and(|configuration| configuration.token() == token);
+                if !matches_submission {
+                    eprintln!("Umark file-watch ignored a stale reconfiguration failure");
+                    return;
+                }
+                self.file_watch_submitted_configuration = None;
+                self.handle_file_watch_configuration_failure(
+                    format!("Native file-watch reconfiguration failed: {message}"),
+                    cx,
+                );
+            }
+        }
+    }
+
+    fn fail_close_unwatched_sessions(&mut self, message: String, cx: &mut Context<Self>) {
+        let uncovered = self
+            .sessions
+            .iter()
+            .filter_map(|(session_id, ui_session)| match &ui_session.load_state {
+                DocumentLoadState::Ready { session, .. } => {
+                    let path = session.persistence().target()?;
+                    (!file_watch_targets_cover_path(&self.file_watch_active_targets, path))
+                        .then_some(*session_id)
+                }
+                DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+            })
+            .collect::<Vec<_>>();
+        for session_id in uncovered {
+            self.file_watch_fail_closed_sessions.insert(session_id);
+            self.autosave_tasks.remove(&session_id);
+            if !self.native_termination_review_active
+                && let Some(DocumentLoadState::Ready { session, .. }) = self
+                    .sessions
+                    .get_mut(&session_id)
+                    .map(|session| &mut session.load_state)
+            {
+                session.set_editing_mode(RealFileEditingMode::ReadOnlyFileWatchingUnavailable, cx);
+            }
+            eprintln!(
+                "Umark file-watch fail-closed session {}: {message}",
+                session_id.get()
+            );
+        }
+    }
+
+    fn refresh_file_watch_editing_gate(&mut self, cx: &mut Context<Self>) {
+        let session_ids = self
+            .sessions
+            .iter()
+            .filter_map(|(session_id, ui_session)| match &ui_session.load_state {
+                DocumentLoadState::Ready { session, .. }
+                    if session.persistence().target().is_some() =>
+                {
+                    Some(*session_id)
+                }
+                DocumentLoadState::Ready { .. }
+                | DocumentLoadState::Loading(_)
+                | DocumentLoadState::Failed { .. } => None,
+            })
+            .collect::<Vec<_>>();
+        for session_id in session_ids {
+            let covered = self.sessions.get(&session_id).is_some_and(|ui_session| {
+                matches!(
+                    &ui_session.load_state,
+                    DocumentLoadState::Ready { session, .. }
+                        if session.persistence().target().is_some_and(|path| {
+                            file_watch_targets_cover_path(&self.file_watch_active_targets, path)
+                        })
+                )
+            });
+            if covered {
+                self.file_watch_fail_closed_sessions.remove(&session_id);
+            } else {
+                self.file_watch_fail_closed_sessions.insert(session_id);
+                self.autosave_tasks.remove(&session_id);
+            }
+        }
+        self.restore_compound_editing_modes(cx);
+    }
+
+    fn normal_editing_mode_for_session(
+        &self,
+        session_id: DocumentSessionId,
+    ) -> RealFileEditingMode {
+        let target_is_uncovered = self.sessions.get(&session_id).is_some_and(|ui_session| {
+            matches!(
+                &ui_session.load_state,
+                DocumentLoadState::Ready { session, .. }
+                    if session.persistence().target().is_some_and(|path| {
+                        !file_watch_targets_cover_path(&self.file_watch_active_targets, path)
+                    })
+            )
+        });
+        if self.file_watch_fail_closed_sessions.contains(&session_id) || target_is_uncovered {
+            RealFileEditingMode::ReadOnlyFileWatchingUnavailable
+        } else {
+            self.safe_termination_availability().normal_editing_mode()
+        }
+    }
+
+    fn normal_editing_mode_for_path(&self, path: Option<&Path>) -> RealFileEditingMode {
+        if path.is_some_and(|path| {
+            !file_watch_targets_cover_path(&self.file_watch_active_targets, path)
+        }) {
+            RealFileEditingMode::ReadOnlyFileWatchingUnavailable
+        } else {
+            self.safe_termination_availability().normal_editing_mode()
+        }
+    }
+
+    fn restore_compound_editing_modes(&mut self, cx: &mut Context<Self>) {
+        if self.native_termination_review_active {
+            return;
+        }
+        let session_ids = self.sessions.keys().copied().collect::<Vec<_>>();
+        for session_id in session_ids {
+            let mode = self.normal_editing_mode_for_session(session_id);
+            if let Some(DocumentLoadState::Ready { session, .. }) = self
+                .sessions
+                .get_mut(&session_id)
+                .map(|session| &mut session.load_state)
+            {
+                session.set_editing_mode(mode, cx);
+            }
+        }
+    }
+
+    fn resume_autosave_after_file_watch_activation(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.native_termination_review_active {
+            return;
+        }
+        let session_ids = self
+            .sessions
+            .iter()
+            .filter_map(|(session_id, ui_session)| match &ui_session.load_state {
+                DocumentLoadState::Ready { session, .. }
+                    if session.persistence().target().is_some()
+                        && session.persistence().external_file_state()
+                            == ExternalFileState::InSync
+                        && session.is_dirty(cx)
+                        && session.document().read(cx).composition().is_none()
+                        && !self.file_watch_fail_closed_sessions.contains(session_id) =>
+                {
+                    Some(*session_id)
+                }
+                DocumentLoadState::Ready { .. }
+                | DocumentLoadState::Loading(_)
+                | DocumentLoadState::Failed { .. } => None,
+            })
+            .collect::<Vec<_>>();
+        for session_id in session_ids {
+            self.schedule_debounced_autosave(session_id, window, cx);
+        }
+    }
+
+    fn handle_normalized_file_event(
+        &mut self,
+        event: NormalizedFileEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let generation = event.generation().get();
+        if let NormalizedFileEventKind::BackendError { message } = event.kind() {
+            self.file_watch_active_targets.clear();
+            self.handle_file_watch_configuration_failure(
+                format!("Native file-watch backend error: {message}"),
+                cx,
+            );
+        }
+        let paths = normalized_file_event_paths(&event);
+        if normalized_event_requires_tree_refresh(&event)
+            && event_affects_workspace_root(&event, self.workspace_ui.root())
+            && self.workspace_ui.root().is_some()
+        {
+            self.refresh_workspace(window, cx);
+        }
+
+        let session_ids = if matches!(
+            event.kind(),
+            NormalizedFileEventKind::RescanRequired | NormalizedFileEventKind::BackendError { .. }
+        ) {
+            ready_file_session_ids(&self.sessions)
+        } else {
+            self.tabs
+                .tabs()
+                .iter()
+                .filter(|descriptor| {
+                    descriptor
+                        .canonical_path()
+                        .is_some_and(|path| paths.contains(&path))
+                })
+                .map(|descriptor| descriptor.id)
+                .collect()
+        };
+        for session_id in session_ids {
+            self.schedule_file_watch_probe(session_id, generation, window, cx);
+        }
+    }
+
+    fn schedule_file_watch_probe(
+        &mut self,
+        session_id: DocumentSessionId,
+        watch_generation: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((path, expected_revision)) =
+            self.sessions
+                .get(&session_id)
+                .and_then(|session| match &session.load_state {
+                    DocumentLoadState::Ready { session, .. } => Some((
+                        session.persistence().target()?.to_path_buf(),
+                        session.persistence().file_revision()?,
+                    )),
+                    DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+                })
+        else {
+            return;
+        };
+        let intent = FileWatchProbeIntent {
+            watch_generation,
+            path,
+            expected_revision,
+        };
+        if let Some(lane) = self.file_watch_probes.get_mut(&session_id) {
+            lane.pending_latest = Some(intent);
+            return;
+        }
+        self.spawn_file_watch_probe(session_id, intent, window, cx);
+    }
+
+    fn spawn_file_watch_probe(
+        &mut self,
+        session_id: DocumentSessionId,
+        intent: FileWatchProbeIntent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(request_generation) = self.file_watch_probe_generation.checked_add(1) else {
+            self.record_shell_error(
+                String::from("File-watch probe generation is exhausted."),
+                cx,
+            );
+            return;
+        };
+        self.file_watch_probe_generation = request_generation;
+        self.file_watch_probes.insert(
+            session_id,
+            FileWatchProbeLane {
+                active_request: request_generation,
+                pending_latest: None,
+            },
+        );
+        let background_intent = intent.clone();
+        let task = cx.background_executor().spawn(async move {
+            let probe = probe_external_file_blocking(
+                &background_intent.path,
+                background_intent.expected_revision,
+            );
+            FileWatchProbeCompletion {
+                session_id,
+                request_generation,
+                intent: background_intent,
+                probe,
+            }
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let completion = task.await;
+            if let Err(error) = this.update_in(cx, |this, window, cx| {
+                this.accept_file_watch_probe(completion, window, cx);
+            }) {
+                eprintln!("Umark file-watch probe could not reach its window: {error}");
+            }
+        })
+        .detach();
+    }
+
+    fn accept_file_watch_probe(
+        &mut self,
+        completion: FileWatchProbeCompletion,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(lane) = self.file_watch_probes.remove(&completion.session_id) else {
+            eprintln!(
+                "Umark file-watch rejected closed/stale probe: session={} request={}",
+                completion.session_id.get(),
+                completion.request_generation
+            );
+            return;
+        };
+        if lane.active_request != completion.request_generation {
+            eprintln!(
+                "Umark file-watch rejected superseded probe: session={} request={}",
+                completion.session_id.get(),
+                completion.request_generation
+            );
+            if let Some(pending) = lane.pending_latest {
+                self.spawn_file_watch_probe(completion.session_id, pending, window, cx);
+            }
+            return;
+        }
+
+        let current_generation = self
+            .file_watch_coordinator
+            .as_ref()
+            .map_or(0, FileWatchCoordinator::generation);
+        let current_identity = self
+            .sessions
+            .get(&completion.session_id)
+            .and_then(|session| match &session.load_state {
+                DocumentLoadState::Ready { session, .. } => Some((
+                    session.persistence().target()?.to_path_buf(),
+                    session.persistence().file_revision()?,
+                )),
+                DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+            });
+        let identity_is_current = current_generation == completion.intent.watch_generation
+            && current_identity.as_ref()
+                == Some(&(
+                    completion.intent.path.clone(),
+                    completion.intent.expected_revision,
+                ));
+
+        if identity_is_current {
+            let classification = self.self_save_registry.classify_probe(
+                &completion.intent.path,
+                &completion.probe,
+                Instant::now(),
+            );
+            match classification {
+                Ok(confirmed) => self.apply_confirmed_file_watch_state(
+                    completion.session_id,
+                    completion.intent.expected_revision,
+                    confirmed,
+                    completion.probe.diagnostic(),
+                    window,
+                    cx,
+                ),
+                Err(error) => self.record_shell_error(
+                    format!("File-watch self-save classification failed: {error}"),
+                    cx,
+                ),
+            }
+        } else {
+            eprintln!(
+                "Umark file-watch rejected stale probe identity: session={} request={} watch_generation={} current_generation={current_generation}",
+                completion.session_id.get(),
+                completion.request_generation,
+                completion.intent.watch_generation
+            );
+        }
+
+        let refreshed_identity = (!identity_is_current
+            && current_generation == completion.intent.watch_generation)
+            .then(|| {
+                current_identity.map(|(path, expected_revision)| FileWatchProbeIntent {
+                    watch_generation: current_generation,
+                    path,
+                    expected_revision,
+                })
+            })
+            .flatten();
+        if let Some(pending) = lane.pending_latest.or(refreshed_identity) {
+            self.spawn_file_watch_probe(completion.session_id, pending, window, cx);
+        }
+    }
+
+    fn apply_confirmed_file_watch_state(
+        &mut self,
+        session_id: DocumentSessionId,
+        expected_revision: FileRevision,
+        confirmed: ConfirmedFileWatchState,
+        diagnostic: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match confirmed {
+            ConfirmedFileWatchState::InSync | ConfirmedFileWatchState::SelfSave { .. } => {
+                let acknowledgement = self.sessions.get_mut(&session_id).and_then(|session| {
+                    match &mut session.load_state {
+                        DocumentLoadState::Ready { session, .. } => Some(
+                            session
+                                .persistence_mut()
+                                .acknowledge_external_in_sync(expected_revision),
+                        ),
+                        DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+                    }
+                });
+                if let Some(Err(error)) = acknowledgement
+                    && !matches!(error, DocumentSaveError::ExternalStateWhileSaving { .. })
+                {
+                    self.record_shell_error(
+                        format!("Exact in-sync watcher acknowledgement failed: {error}"),
+                        cx,
+                    );
+                }
+            }
+            ConfirmedFileWatchState::External(state) => {
+                self.apply_external_file_state(session_id, state, diagnostic, window, cx);
+            }
+        }
+        Self::emit_document_persistence_changed(session_id, cx);
+        cx.notify();
+    }
+
+    fn apply_external_file_state(
+        &mut self,
+        session_id: DocumentSessionId,
+        state: ExternalFileState,
+        diagnostic: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((dirty, composition_active, saving)) = self
+            .sessions
+            .get_mut(&session_id)
+            .and_then(|session| match &mut session.load_state {
+                DocumentLoadState::Ready { session, .. } => {
+                    let dirty = session.synchronize_document_dirty(cx);
+                    let composition_active = session.document().read(cx).composition().is_some();
+                    let saving = matches!(
+                        session.persistence().state(),
+                        DocumentPersistenceState::Saving { .. }
+                    ) || session.persistence().has_pending_latest();
+                    Some((dirty, composition_active, saving))
+                }
+                DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+            })
+        else {
+            return;
+        };
+
+        if saving {
+            self.file_watch_deferred_sessions.insert(session_id);
+            eprintln!(
+                "Umark file-watch deferred disk state during save: session={} state={state:?}",
+                session_id.get()
+            );
+            return;
+        }
+        let mark_result = self
+            .sessions
+            .get_mut(&session_id)
+            .and_then(|session| match &mut session.load_state {
+                DocumentLoadState::Ready { session, .. } => {
+                    Some(session.persistence_mut().mark_external_state(state))
+                }
+                DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+            });
+        if let Some(Err(error)) = mark_result {
+            if matches!(error, DocumentSaveError::ExternalStateWhileSaving { .. }) {
+                self.file_watch_deferred_sessions.insert(session_id);
+            } else {
+                self.record_shell_error(
+                    format!("External file state could not be recorded: {error}"),
+                    cx,
+                );
+            }
+            return;
+        }
+
+        // External uncertainty always pauses file autosave. Recovery remains
+        // registered and dirty Recovery writes are intentionally retained.
+        self.autosave_tasks.remove(&session_id);
+        if composition_active {
+            self.file_watch_deferred_sessions.insert(session_id);
+            self.record_shell_notice(
+                String::from(
+                    "The file changed on disk. Reconciliation waits for the active input-method composition to finish.",
+                ),
+                cx,
+            );
+            return;
+        }
+
+        match state {
+            ExternalFileState::ChangedOnDisk { .. } if !dirty => {
+                self.reload_document_from_disk(
+                    session_id,
+                    DiskReloadOrigin::AutomaticCleanChange,
+                    window,
+                    cx,
+                );
+            }
+            ExternalFileState::ChangedOnDisk { .. }
+            | ExternalFileState::DeletedOnDisk
+            | ExternalFileState::Inaccessible => {
+                if let Some(message) = diagnostic {
+                    eprintln!(
+                        "Umark file-watch diagnostic for session {}: {message}",
+                        session_id.get()
+                    );
+                }
+                if self.native_termination_review_active {
+                    self.deferred_conflict_sessions.insert(session_id);
+                } else {
+                    self.show_save_conflict_prompt(session_id, window, cx);
+                }
+            }
+            ExternalFileState::InSync => {}
+        }
+    }
+
+    fn resume_deferred_file_watch_session(
+        &mut self,
+        session_id: DocumentSessionId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.file_watch_deferred_sessions.remove(&session_id) {
+            return;
+        }
+        self.schedule_current_file_watch_probe(session_id, window, cx);
+    }
+
+    fn schedule_current_file_watch_probe(
+        &mut self,
+        session_id: DocumentSessionId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let path = self
+            .sessions
+            .get(&session_id)
+            .and_then(|session| match &session.load_state {
+                DocumentLoadState::Ready { session, .. } => {
+                    session.persistence().target().map(Path::to_path_buf)
+                }
+                DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+            });
+        let Some(path) = path else {
+            return false;
+        };
+        let generation = self
+            .file_watch_coordinator
+            .as_ref()
+            .map_or(0, FileWatchCoordinator::generation);
+        if generation == 0 || !file_watch_targets_cover_path(&self.file_watch_active_targets, &path)
+        {
+            self.file_watch_deferred_sessions.insert(session_id);
+            return false;
+        }
+        self.file_watch_deferred_sessions.remove(&session_id);
+        self.schedule_file_watch_probe(session_id, generation, window, cx);
+        true
     }
 
     fn refresh_workspace_action(
@@ -3440,6 +4668,7 @@ impl UmarkRoot {
             }
         };
         self.sessions.insert(outcome.id, session);
+        self.reconfigure_file_watching(window, cx);
         self.mark_tab_state_changed(cx);
         self.reveal_active_document(cx);
         self.spawn_document_load(ticket, document.display_path, window, cx);
@@ -3525,27 +4754,6 @@ impl UmarkRoot {
         match result {
             Ok(loaded) => {
                 let (buffer, file_revision) = loaded.into_parts();
-                let document = cx.new(|_| buffer);
-                let theme = self.state.resolved_theme.clone();
-                let editor_theme = theme.clone();
-                let editor_document = document.clone();
-                let editing_mode = if self.native_termination_review_active {
-                    RealFileEditingMode::SuspendedForTerminationReview
-                } else {
-                    self.safe_termination_availability().normal_editing_mode()
-                };
-                let editor = cx.new(|cx| {
-                    let mut editor = umark_source_editor::SourceEditor::new(
-                        editor_document.clone(),
-                        editor_theme.clone(),
-                        window,
-                        cx,
-                    );
-                    editor.set_read_only(editing_mode.is_read_only(), cx);
-                    editor
-                });
-                let preview =
-                    cx.new(move |cx| NativePreview::new(Arc::new(Default::default()), theme, cx));
                 let Some(descriptor) = self
                     .sessions
                     .get(&session_id)
@@ -3569,6 +4777,27 @@ impl UmarkRoot {
                     );
                     return;
                 };
+                let document = cx.new(|_| buffer);
+                let theme = self.state.resolved_theme.clone();
+                let editor_theme = theme.clone();
+                let editor_document = document.clone();
+                let editing_mode = if self.native_termination_review_active {
+                    RealFileEditingMode::SuspendedForTerminationReview
+                } else {
+                    self.normal_editing_mode_for_path(Some(&canonical_path))
+                };
+                let editor = cx.new(|cx| {
+                    let mut editor = umark_source_editor::SourceEditor::new(
+                        editor_document.clone(),
+                        editor_theme.clone(),
+                        window,
+                        cx,
+                    );
+                    editor.set_read_only(editing_mode.is_read_only(), cx);
+                    editor
+                });
+                let preview =
+                    cx.new(move |cx| NativePreview::new(Arc::new(Default::default()), theme, cx));
                 let recovery_id = match self.allocate_session_recovery_id() {
                     Ok(recovery_id) => recovery_id,
                     Err(error) => {
@@ -3639,6 +4868,7 @@ impl UmarkRoot {
                     .map(|session| session.apply_ready(generation, ready));
                 match transition {
                     Some(SessionTransition::Applied) => {
+                        self.refresh_file_watch_editing_gate(cx);
                         let editor_for_subscription = editor.clone();
                         let surface = cx.new(|cx| DocumentSourceSurface::new(editor, window, cx));
                         self.source_surfaces.insert(session_id, surface);
@@ -3657,6 +4887,7 @@ impl UmarkRoot {
                             },
                         );
                         self.schedule_initial_document_analysis(session_id, cx);
+                        self.schedule_current_file_watch_probe(session_id, window, cx);
                         Self::emit_document_persistence_changed(session_id, cx);
                         if self.tabs.active() == Some(session_id) {
                             self.focus_active_document(window, cx);
@@ -3704,24 +4935,103 @@ impl UmarkRoot {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.reload_document_from_disk(
+            session_id,
+            DiskReloadOrigin::ExplicitConflictChoice,
+            window,
+            cx,
+        );
+    }
+
+    fn reload_document_from_disk(
+        &mut self,
+        session_id: DocumentSessionId,
+        origin: DiskReloadOrigin,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.conflict_reload_requests.contains_key(&session_id) {
-            self.record_shell_notice(String::from("A disk reload is already in progress."), cx);
+            self.file_watch_deferred_sessions.insert(session_id);
+            if origin == DiskReloadOrigin::ExplicitConflictChoice {
+                self.record_shell_notice(String::from("A disk reload is already in progress."), cx);
+            }
             return;
         }
-        let Some(path) = self
-            .tabs
-            .descriptor(session_id)
-            .and_then(|descriptor| descriptor.canonical_path().map(Path::to_path_buf))
+        let Some((
+            ready_generation,
+            path,
+            document_identity,
+            document_revision,
+            expected_file_revision,
+            expected_external_state,
+            dirty,
+            composition_active,
+            saving,
+        )) = self
+            .sessions
+            .get(&session_id)
+            .and_then(|session| match &session.load_state {
+                DocumentLoadState::Ready {
+                    generation,
+                    session,
+                } => {
+                    let snapshot = session.document().read(cx).snapshot();
+                    Some((
+                        generation.get(),
+                        session.persistence().target()?.to_path_buf(),
+                        snapshot.document_identity().clone(),
+                        snapshot.revision(),
+                        session.persistence().file_revision()?,
+                        session.persistence().external_file_state(),
+                        session.is_dirty(cx),
+                        session.document().read(cx).composition().is_some(),
+                        matches!(
+                            session.persistence().state(),
+                            DocumentPersistenceState::Saving { .. }
+                        ) || session.persistence().has_pending_latest(),
+                    ))
+                }
+                DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+            })
         else {
-            self.record_shell_error(String::from("Reload target tab no longer exists."), cx);
+            self.record_shell_error(
+                String::from("Reload target session is no longer Ready."),
+                cx,
+            );
             return;
         };
+        if composition_active || saving {
+            self.file_watch_deferred_sessions.insert(session_id);
+            self.record_shell_notice(
+                String::from(
+                    "Disk reload is deferred until input-method composition and active saving finish.",
+                ),
+                cx,
+            );
+            return;
+        }
+        if origin == DiskReloadOrigin::AutomaticCleanChange && dirty {
+            self.show_save_conflict_prompt(session_id, window, cx);
+            return;
+        }
         let Some(generation) = self.conflict_reload_generation.checked_add(1) else {
             self.record_shell_error(String::from("Conflict reload generation is exhausted."), cx);
             return;
         };
         self.conflict_reload_generation = generation;
-        self.conflict_reload_requests.insert(session_id, generation);
+        self.conflict_reload_requests.insert(
+            session_id,
+            DiskReloadRequest {
+                generation,
+                origin,
+                ready_generation,
+                canonical_path: path.clone(),
+                document_identity,
+                document_revision,
+                expected_file_revision,
+                expected_external_state,
+            },
+        );
         let task = cx
             .background_executor()
             .spawn(async move { load_utf8_file_blocking(&path) });
@@ -3744,7 +5054,8 @@ impl UmarkRoot {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.conflict_reload_requests.get(&session_id) != Some(&generation) {
+        let request = self.conflict_reload_requests.get(&session_id).cloned();
+        if request.as_ref().map(|request| request.generation) != Some(generation) {
             eprintln!(
                 "Umark conflict reload rejected stale completion: session={} generation={generation}",
                 session_id.get()
@@ -3761,51 +5072,105 @@ impl UmarkRoot {
                     ),
                     cx,
                 );
+                if !self.schedule_current_file_watch_probe(session_id, window, cx)
+                    && request.as_ref().is_some_and(|request| {
+                        request.origin == DiskReloadOrigin::ExplicitConflictChoice
+                    })
+                {
+                    self.show_save_conflict_prompt(session_id, window, cx);
+                }
                 return;
             }
         };
-        let Some(recovery_id) =
+        let loaded_revision = loaded.file_revision();
+        let request_is_current = request.as_ref().is_some_and(|request| {
             self.sessions
                 .get(&session_id)
-                .and_then(|session| match &session.load_state {
-                    DocumentLoadState::Ready { session, .. } => Some(session.recovery_id()),
-                    DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+                .is_some_and(|session| match &session.load_state {
+                    DocumentLoadState::Ready {
+                        generation,
+                        session,
+                    } => {
+                        let snapshot = session.document().read(cx).snapshot();
+                        disk_reload_request_is_current(
+                            request,
+                            &DiskReloadObservedState {
+                                ready_generation: generation.get(),
+                                tab_canonical_path: self
+                                    .tabs
+                                    .descriptor(session_id)
+                                    .and_then(|descriptor| descriptor.canonical_path()),
+                                persistence_target: session.persistence().target(),
+                                document_identity: snapshot.document_identity(),
+                                document_revision: snapshot.revision(),
+                                file_revision: session.persistence().file_revision(),
+                                external_state: session.persistence().external_file_state(),
+                                composition_active: session
+                                    .document()
+                                    .read(cx)
+                                    .composition()
+                                    .is_some(),
+                                saving: matches!(
+                                    session.persistence().state(),
+                                    DocumentPersistenceState::Saving { .. }
+                                ) || session.persistence().has_pending_latest(),
+                                dirty: session.is_dirty(cx),
+                                loaded_revision,
+                            },
+                        )
+                    }
+                    DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => false,
                 })
-        else {
-            self.record_shell_error(
-                String::from("Reloaded document lost its Recovery session identity."),
+        });
+        if !request_is_current {
+            self.record_shell_notice(
+                String::from(
+                    "Disk reload was rejected because the document, path, composition, save state, or conflict evidence changed while loading. No local bytes were discarded.",
+                ),
                 cx,
             );
+            if !self.schedule_current_file_watch_probe(session_id, window, cx)
+                && request.as_ref().is_some_and(|request| {
+                    request.origin == DiskReloadOrigin::ExplicitConflictChoice
+                })
+            {
+                self.show_save_conflict_prompt(session_id, window, cx);
+            }
             return;
-        };
-        let (ready, editor) =
-            match self.build_ready_document_session(session_id, loaded, recovery_id, window, cx) {
-                Ok(ready) => ready,
-                Err(message) => {
-                    self.record_shell_error(
-                        format!(
-                            "Reloaded bytes were rejected; local text remains intact: {message}"
-                        ),
-                        cx,
-                    );
-                    return;
-                }
-            };
+        }
         let replacement = self
             .sessions
             .get_mut(&session_id)
-            .ok_or_else(|| String::from("Reloaded document session no longer exists."))
-            .and_then(|session| {
-                session
-                    .replace_ready_after_confirmed_reload(ready)
-                    .map_err(|error| error.to_string())
+            .and_then(|session| match &mut session.load_state {
+                DocumentLoadState::Ready { session: ready, .. } => {
+                    let selection_before = ready.source_editor().read(cx).selection();
+                    Some(ready.reload_in_place(loaded, selection_before, cx))
+                }
+                DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
             });
-        if let Err(message) = replacement {
-            self.record_shell_error(
-                format!("Reloaded bytes could not replace the live session: {message}"),
-                cx,
-            );
-            return;
+        match replacement {
+            Some(Ok(_)) => {}
+            Some(Err(error)) => {
+                self.record_shell_error(
+                    format!("Reloaded bytes were rejected; local text remains intact: {error}"),
+                    cx,
+                );
+                self.file_watch_deferred_sessions.remove(&session_id);
+                self.schedule_current_file_watch_probe(session_id, window, cx);
+                return;
+            }
+            None => {
+                self.record_shell_error(
+                    String::from("Reloaded document session is no longer ready."),
+                    cx,
+                );
+                self.file_watch_deferred_sessions.remove(&session_id);
+                self.schedule_current_file_watch_probe(session_id, window, cx);
+                return;
+            }
+        }
+        if let Some(session) = self.sessions.get_mut(&session_id) {
+            session.reset_analysis_after_in_place_reload();
         }
         // Reload is an explicit decision to discard the prior in-memory
         // candidate. Cancel ordinary timers first, then exact-clean the old
@@ -3814,36 +5179,26 @@ impl UmarkRoot {
         self.autosave_tasks.remove(&session_id);
         self.recovery_debounce_tasks.remove(&session_id);
         self.schedule_recovery_cleanup_current(session_id, window, cx);
-        let editor_for_subscription = editor.clone();
-        let surface = cx.new(|cx| DocumentSourceSurface::new(editor, window, cx));
-        self.source_surfaces.insert(session_id, surface);
-        let source_subscription = cx.subscribe_in(
-            &editor_for_subscription,
-            window,
-            move |this, _, event: &umark_source_editor::SourceEditorEvent, window, cx| {
-                this.handle_document_source_event(session_id, *event, window, cx);
-            },
-        );
-        self.session_subscriptions.insert(
-            session_id,
-            DocumentSessionSubscriptions {
-                _source: source_subscription,
-                preview: None,
-            },
-        );
         self.schedule_initial_document_analysis(session_id, cx);
         Self::emit_document_persistence_changed(session_id, cx);
         if self.tabs.active() == Some(session_id) {
             self.focus_active_document(window, cx);
         }
         self.synchronize_window_document_state(window, cx);
-        self.record_shell_notice(
-            String::from("Reloaded the current disk file after explicit confirmation."),
-            cx,
-        );
+        let notice = match request.map(|request| request.origin) {
+            Some(DiskReloadOrigin::AutomaticCleanChange) => {
+                "Reloaded an externally changed clean file without replacing its document entity."
+            }
+            Some(DiskReloadOrigin::ExplicitConflictChoice) | None => {
+                "Reloaded the current disk file after explicit confirmation."
+            }
+        };
+        self.record_shell_notice(String::from(notice), cx);
+        self.resume_deferred_file_watch_session(session_id, window, cx);
         cx.notify();
     }
 
+    #[cfg(test)]
     fn build_ready_document_session(
         &self,
         session_id: DocumentSessionId,
@@ -4098,15 +5453,49 @@ impl UmarkRoot {
     ) {
         match event {
             umark_source_editor::SourceEditorEvent::DocumentChanged { .. } => {
-                if let Some(DocumentLoadState::Ready { session, .. }) = self
+                let document_state = if let Some(DocumentLoadState::Ready { session, .. }) = self
                     .sessions
                     .get_mut(&session_id)
                     .map(|session| &mut session.load_state)
                 {
-                    session.synchronize_document_dirty(cx);
+                    let dirty = session.synchronize_document_dirty(cx);
+                    let external_state = session.persistence().external_file_state();
+                    let composition_active = session.document().read(cx).composition().is_some();
+                    let saving = matches!(
+                        session.persistence().state(),
+                        DocumentPersistenceState::Saving { .. }
+                    ) || session.persistence().has_pending_latest();
+                    Some((dirty, external_state, composition_active || saving))
+                } else {
+                    None
+                };
+                if let Some((dirty, external_state, persistence_interaction_active)) =
+                    document_state
+                {
+                    let interaction_active = persistence_interaction_active
+                        || self.conflict_prompt_sessions.contains(&session_id)
+                        || self.conflict_reload_requests.contains_key(&session_id);
+                    match document_change_reconciliation(dirty, external_state, interaction_active)
+                    {
+                        DocumentChangeReconciliation::None => {}
+                        DocumentChangeReconciliation::Defer => {
+                            self.file_watch_deferred_sessions.insert(session_id);
+                            self.autosave_tasks.remove(&session_id);
+                        }
+                        DocumentChangeReconciliation::Probe => {
+                            self.autosave_tasks.remove(&session_id);
+                            self.schedule_current_file_watch_probe(session_id, window, cx);
+                        }
+                    }
                 }
                 Self::emit_document_persistence_changed(session_id, cx);
-                self.schedule_debounced_autosave(session_id, window, cx);
+                let autosave_allowed = document_state.is_some_and(|(_, external_state, _)| {
+                    external_state == ExternalFileState::InSync
+                        && !self.file_watch_fail_closed_sessions.contains(&session_id)
+                });
+                if autosave_allowed {
+                    self.schedule_debounced_autosave(session_id, window, cx);
+                }
                 self.schedule_debounced_recovery(session_id, window, cx);
                 self.schedule_initial_document_analysis(session_id, cx);
                 self.synchronize_window_document_state(window, cx);
@@ -4149,6 +5538,7 @@ impl UmarkRoot {
                     )
                 });
                 if !composition_active {
+                    self.resume_deferred_file_watch_session(session_id, window, cx);
                     let dirty_file = self.sessions.get(&session_id).is_some_and(|session| {
                         matches!(
                             &session.load_state,
@@ -4924,7 +6314,16 @@ impl UmarkRoot {
                 DocumentLoadState::Ready { session, .. } if session.persistence().is_untitled()
             )
         });
-        if requires_save_as {
+        let requires_external_resolution = self.sessions.get(&id).is_some_and(|session| {
+            matches!(
+                &session.load_state,
+                DocumentLoadState::Ready { session, .. }
+                    if session.persistence().external_file_state() != ExternalFileState::InSync
+            )
+        });
+        if requires_external_resolution {
+            self.show_save_conflict_prompt(id, window, cx);
+        } else if requires_save_as {
             self.prompt_for_save_as(id, SaveAsConflictQueuePolicy::Independent, window, cx);
         } else {
             let _ = self.start_document_save(id, None, DocumentSaveOrigin::User, window, cx);
@@ -5423,6 +6822,19 @@ impl UmarkRoot {
         let target = completion.target().to_path_buf();
         let succeeded = completion.result().is_ok();
         let committed = completion.committed_revision().is_some();
+        if let Some(committed_revision) = completion.committed_revision()
+            && let Err(error) = self.self_save_registry.record_successful_save(
+                &target,
+                committed_revision,
+                completion.ticket().generation(),
+                Instant::now(),
+            )
+        {
+            self.record_shell_error(
+                format!("Exact self-save watcher evidence could not be recorded: {error}"),
+                cx,
+            );
+        }
         let completion_error = completion.error();
 
         if succeeded {
@@ -5472,6 +6884,9 @@ impl UmarkRoot {
                         session.descriptor = descriptor;
                     }
                     self.mark_tab_state_changed(cx);
+                    self.file_watch_probes.remove(&id);
+                    self.file_watch_deferred_sessions.remove(&id);
+                    self.reconfigure_file_watching(window, cx);
                     if self
                         .workspace_ui
                         .root()
@@ -5546,6 +6961,9 @@ impl UmarkRoot {
         if let Some(job) = follow_up {
             self.spawn_save_job(*job, window, cx);
         }
+        if self.file_watch_deferred_sessions.contains(&id) && !has_follow_up {
+            self.resume_deferred_file_watch_session(id, window, cx);
+        }
         if succeeded && !has_follow_up && !dirty {
             self.schedule_recovery_cleanup_current(id, window, cx);
         }
@@ -5563,7 +6981,7 @@ impl UmarkRoot {
             // into path-associated metadata without changing its session slot.
             self.schedule_debounced_recovery(id, window, cx);
         }
-        if reschedule.autosave {
+        if reschedule.autosave && !self.file_watch_fail_closed_sessions.contains(&id) {
             self.schedule_debounced_autosave(id, window, cx);
         }
         if succeeded && !has_follow_up && self.close_save_waiting == Some(id) {
@@ -5614,8 +7032,11 @@ impl UmarkRoot {
                 matches!(
                     &session.load_state,
                     DocumentLoadState::Ready { session, .. }
-                        if session.editing_mode()
-                            == RealFileEditingMode::ReadOnlySafeTerminationUnavailable
+                        if matches!(
+                            session.editing_mode(),
+                            RealFileEditingMode::ReadOnlySafeTerminationUnavailable
+                                | RealFileEditingMode::ReadOnlyFileWatchingUnavailable
+                        )
                             && !session.is_dirty(cx)
                             && !session.persistence().is_untitled()
                 )
@@ -5698,6 +7119,7 @@ impl UmarkRoot {
         cx: &mut Context<Self>,
     ) {
         if self.conflict_prompt_sessions.contains(&id) {
+            self.file_watch_deferred_sessions.insert(id);
             return;
         }
         if self.native_termination_review_active
@@ -5716,45 +7138,124 @@ impl UmarkRoot {
             .descriptor(id)
             .map(|descriptor| descriptor.title.to_string_lossy().into_owned())
             .unwrap_or_else(|| String::from("this document"));
-        let prompt = window.prompt(
-            PromptLevel::Warning,
-            &format!("{title} changed on disk"),
-            Some(
-                "Umark did not overwrite the disk file. Reload discards local changes; Keep Local preserves them without overwriting.",
+        let Some(prompt_evidence) = self.external_conflict_prompt_evidence(id, cx) else {
+            self.conflict_prompt_sessions.remove(&id);
+            self.record_shell_error(
+                String::from("External-file prompt lost its Ready document evidence."),
+                cx,
+            );
+            return;
+        };
+        let external_state = prompt_evidence.external_state;
+        let prompt = match external_state {
+            ExternalFileState::ChangedOnDisk { .. } | ExternalFileState::InSync => window.prompt(
+                PromptLevel::Warning,
+                &format!("{title} changed on disk"),
+                Some(
+                    "Umark did not overwrite the disk file. Reload discards local changes; Keep Local preserves them while Save and Autosave remain paused.",
+                ),
+                &["Reload from Disk", "Keep Local", "Save As", "Cancel"],
+                cx,
             ),
-            &["Reload from Disk", "Keep Local", "Save As", "Cancel"],
-            cx,
-        );
+            ExternalFileState::DeletedOnDisk => window.prompt(
+                PromptLevel::Warning,
+                &format!("{title} was deleted on disk"),
+                Some(
+                    "Umark kept the in-memory document. Recreate writes it back only after this explicit choice; Autosave will not recreate a deleted file.",
+                ),
+                &["Recreate", "Save As", "Close", "Cancel"],
+                cx,
+            ),
+            ExternalFileState::Inaccessible => window.prompt(
+                PromptLevel::Warning,
+                &format!("{title} cannot be accessed"),
+                Some(
+                    "Umark could not safely inspect the file. Local content is retained and automatic saving is paused.",
+                ),
+                &["Save As", "Close", "Cancel"],
+                cx,
+            ),
+        };
         cx.spawn_in(window, async move |this, cx| {
             let answer = prompt.await;
             if let Err(error) = this.update_in(cx, |this, window, cx| {
                 this.conflict_prompt_sessions.remove(&id);
-                let continuation = conflict_queue_continuation(&answer);
-                match answer {
-                    Ok(0) => this.reload_conflicted_document(id, window, cx),
-                    Ok(1) => this.record_shell_notice(
+                let deferred_reconciliation =
+                    this.file_watch_deferred_sessions.remove(&id);
+                let current_evidence = this.external_conflict_prompt_evidence(id, cx);
+                if external_conflict_prompt_disposition(
+                    &prompt_evidence,
+                    current_evidence.as_ref(),
+                    deferred_reconciliation,
+                ) == ExternalConflictPromptDisposition::ReconcileExactState
+                {
+                    this.record_shell_notice(
                         String::from(
-                            "Local changes remain in memory. Saving again will recheck the same disk conflict.",
+                            "The document or disk evidence changed while the conflict prompt was open. The stale choice was ignored and exact disk reconciliation was restarted.",
                         ),
                         cx,
-                    ),
-                    Ok(2) => this.prompt_for_save_as(
-                        id,
-                        SaveAsConflictQueuePolicy::AdvanceAfterPanel,
-                        window,
-                        cx,
-                    ),
-                    Ok(3) => {}
-                    Ok(other) => this.record_shell_error(
-                        format!("Conflict prompt returned unexpected choice {other}."),
-                        cx,
-                    ),
-                    Err(error) => this.record_shell_error(
-                        format!("Conflict prompt failed: {error}"),
-                        cx,
-                    ),
+                    );
+                    if !this.schedule_current_file_watch_probe(id, window, cx)
+                        && current_evidence.is_some()
+                    {
+                        this.show_save_conflict_prompt(id, window, cx);
+                    }
+                    this.advance_deferred_conflict_queue(window, cx);
+                    return;
                 }
-                if continuation == ConflictQueueContinuation::Immediate {
+                let starts_save_as = match (external_state, answer) {
+                    (ExternalFileState::ChangedOnDisk { .. } | ExternalFileState::InSync, Ok(0)) => {
+                        this.reload_conflicted_document(id, window, cx);
+                        false
+                    }
+                    (ExternalFileState::ChangedOnDisk { .. } | ExternalFileState::InSync, Ok(1)) => {
+                        this.record_shell_notice(
+                            String::from(
+                                "Local changes remain in memory. Save and Autosave remain paused until Reload or Save As resolves the disk conflict.",
+                            ),
+                            cx,
+                        );
+                        false
+                    }
+                    (ExternalFileState::ChangedOnDisk { .. } | ExternalFileState::InSync, Ok(2))
+                    | (ExternalFileState::DeletedOnDisk, Ok(1))
+                    | (ExternalFileState::Inaccessible, Ok(0)) => {
+                        this.prompt_for_save_as(
+                            id,
+                            SaveAsConflictQueuePolicy::AdvanceAfterPanel,
+                            window,
+                            cx,
+                        );
+                        true
+                    }
+                    (ExternalFileState::DeletedOnDisk, Ok(0)) => {
+                        this.recreate_deleted_document(id, window, cx);
+                        false
+                    }
+                    (ExternalFileState::DeletedOnDisk, Ok(2))
+                    | (ExternalFileState::Inaccessible, Ok(1)) => {
+                        this.close_tab(id, window, cx);
+                        false
+                    }
+                    (ExternalFileState::ChangedOnDisk { .. } | ExternalFileState::InSync, Ok(3))
+                    | (ExternalFileState::DeletedOnDisk, Ok(3))
+                    | (ExternalFileState::Inaccessible, Ok(2)) => false,
+                    (_, Ok(other)) => {
+                        this.record_shell_error(
+                            format!("External-file prompt returned unexpected choice {other}."),
+                            cx,
+                        );
+                        false
+                    }
+                    (_, Err(error)) => {
+                        this.record_shell_error(
+                            format!("External-file prompt failed: {error}"),
+                            cx,
+                        );
+                        false
+                    }
+                };
+                if !starts_save_as {
                     this.advance_deferred_conflict_queue(window, cx);
                 }
             }) {
@@ -5762,6 +7263,66 @@ impl UmarkRoot {
             }
         })
         .detach();
+    }
+
+    fn external_conflict_prompt_evidence(
+        &self,
+        id: DocumentSessionId,
+        cx: &Context<Self>,
+    ) -> Option<ExternalConflictPromptEvidence> {
+        self.sessions.get(&id).and_then(|ui_session| {
+            let DocumentLoadState::Ready {
+                generation,
+                session,
+            } = &ui_session.load_state
+            else {
+                return None;
+            };
+            let canonical_path = session.persistence().target()?.to_path_buf();
+            let snapshot = session.document().read(cx).snapshot();
+            Some(ExternalConflictPromptEvidence {
+                ready_generation: generation.get(),
+                canonical_path,
+                document_identity: snapshot.document_identity().clone(),
+                document_revision: snapshot.revision(),
+                file_revision: session.persistence().file_revision(),
+                external_state: session.persistence().external_file_state(),
+                dirty: session.is_dirty(cx),
+                composition_active: session.document().read(cx).composition().is_some(),
+                saving: matches!(
+                    session.persistence().state(),
+                    DocumentPersistenceState::Saving { .. }
+                ) || session.persistence().has_pending_latest(),
+            })
+        })
+    }
+
+    fn recreate_deleted_document(
+        &mut self,
+        id: DocumentSessionId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target = self.tabs.descriptor(id).and_then(|descriptor| {
+            Some(PreparedSaveAsTarget {
+                display_path: descriptor.path()?.to_path_buf(),
+                canonical_path: descriptor.canonical_path()?.to_path_buf(),
+                precondition: SavePrecondition::Missing,
+            })
+        });
+        let Some(target) = target else {
+            self.record_shell_error(
+                String::from("Deleted-file recreation lost its exact target identity."),
+                cx,
+            );
+            return;
+        };
+        if !self.start_document_save(id, Some(target), DocumentSaveOrigin::User, window, cx) {
+            self.record_shell_error(
+                String::from("Deleted-file recreation could not start safely."),
+                cx,
+            );
+        }
     }
 
     fn close_current_tab_action(
@@ -5813,6 +7374,16 @@ impl UmarkRoot {
                 self.conflict_prompt_sessions.remove(&id);
                 self.deferred_conflict_sessions.remove(&id);
                 self.conflict_reload_requests.remove(&id);
+                self.file_watch_probes.remove(&id);
+                self.file_watch_deferred_sessions.remove(&id);
+                self.file_watch_fail_closed_sessions.remove(&id);
+                if let Some(path) = closed.canonical_path()
+                    && let Err(error) = self.self_save_registry.remove(path)
+                {
+                    eprintln!(
+                        "Umark file-watch could not discard closed-path save evidence: {error}"
+                    );
+                }
                 if self
                     .save_as_interaction
                     .is_some_and(|interaction| interaction.ticket.session_id == id)
@@ -5824,6 +7395,7 @@ impl UmarkRoot {
                     );
                 }
                 self.release_save_target_reservation(id);
+                self.reconfigure_file_watching(window, cx);
                 if let Some(coordinator) = self.image_load_coordinator.as_mut() {
                     coordinator.close(id);
                 }
@@ -6480,6 +8052,7 @@ impl UmarkRoot {
                     cx,
                 );
             }
+            self.reconfigure_file_watching(window, cx);
             self.start_workspace_scan(root, false, window, cx);
         }
         if restore_tabs_are_current {
@@ -7135,8 +8708,11 @@ impl UmarkRoot {
                 let visual_state = match self.sessions.get(&id).map(|session| &session.load_state) {
                     Some(DocumentLoadState::Loading(_)) | None => DocumentTabVisualState::Loading,
                     Some(DocumentLoadState::Ready { session, .. }) => {
-                        DocumentTabVisualState::from_persistence(session.persistence().state())
-                            .unwrap_or(DocumentTabVisualState::SaveFailed)
+                        DocumentTabVisualState::from_persistence_and_external(
+                            session.persistence().state(),
+                            session.persistence().external_file_state(),
+                        )
+                        .unwrap_or(DocumentTabVisualState::SaveFailed)
                     }
                     Some(DocumentLoadState::Failed { .. }) => DocumentTabVisualState::LoadFailed,
                 };
@@ -7620,6 +9196,87 @@ impl Render for UmarkRoot {
 
         root
     }
+}
+
+fn collect_file_watch_targets(
+    workspace_root: Option<&WorkspaceRoot>,
+    tabs: &TabModel,
+) -> Vec<FileWatchTarget> {
+    let mut targets = Vec::new();
+    if let Some(root) = workspace_root {
+        targets.push(FileWatchTarget::workspace_root(
+            root.canonical_path().to_path_buf(),
+        ));
+    }
+    for descriptor in tabs.tabs() {
+        let Some(path) = descriptor.canonical_path() else {
+            continue;
+        };
+        if workspace_root.is_some_and(|root| root.contains(path)) {
+            continue;
+        }
+        targets.push(FileWatchTarget::loose_file(path.to_path_buf()));
+    }
+    targets.sort();
+    targets.dedup();
+    targets
+}
+
+fn file_watch_targets_cover_path(targets: &[FileWatchTarget], path: &Path) -> bool {
+    targets.iter().any(|target| match target {
+        FileWatchTarget::WorkspaceRoot(root) => path == root || path.starts_with(root),
+        FileWatchTarget::LooseFile(file) => path == file,
+    })
+}
+
+fn normalized_file_event_paths(event: &NormalizedFileEvent) -> Vec<&Path> {
+    let mut paths = event.primary_path().into_iter().collect::<Vec<_>>();
+    if let NormalizedFileEventKind::Renamed {
+        destination: Some(destination),
+        ..
+    } = event.kind()
+    {
+        paths.push(destination.as_path());
+    }
+    paths
+}
+
+const fn normalized_event_requires_tree_refresh(event: &NormalizedFileEvent) -> bool {
+    matches!(
+        event.kind(),
+        NormalizedFileEventKind::Created
+            | NormalizedFileEventKind::Removed
+            | NormalizedFileEventKind::Renamed { .. }
+            | NormalizedFileEventKind::RescanRequired
+            | NormalizedFileEventKind::BackendError { .. }
+    )
+}
+
+fn event_affects_workspace_root(event: &NormalizedFileEvent, root: Option<&WorkspaceRoot>) -> bool {
+    let Some(root) = root else {
+        return false;
+    };
+    let paths = normalized_file_event_paths(event);
+    paths.is_empty() || paths.into_iter().any(|path| root.contains(path))
+}
+
+fn ready_file_session_ids(
+    sessions: &HashMap<DocumentSessionId, UiDocumentSession>,
+) -> Vec<DocumentSessionId> {
+    sessions
+        .iter()
+        .filter_map(|(session_id, session)| match &session.load_state {
+            DocumentLoadState::Ready { session, .. }
+                if session.persistence().target().is_some()
+                    && session.persistence().file_revision().is_some() =>
+            {
+                Some(*session_id)
+            }
+            DocumentLoadState::Ready { .. }
+            | DocumentLoadState::Loading(_)
+            | DocumentLoadState::Failed { .. } => None,
+        })
+        .collect()
 }
 
 fn outline_status_for_analysis(
@@ -8181,7 +9838,8 @@ mod tests {
 
     use gpui::TestAppContext;
     use umark_document::{
-        EditKind, EditTransaction, RecoveryStore, SourceSpan, TextEdit, TransientEdit, Utf8Offset,
+        EditKind, EditTransaction, FileContentHash, RecoveryStore, SourceSpan, TextEdit,
+        TransientEdit, Utf8Offset,
     };
 
     use super::*;
@@ -8190,6 +9848,642 @@ mod tests {
         SourceEditorCopy, SourceEditorCut, SourceEditorFindOpen, SourceEditorPaste,
         SourceEditorRedo, SourceEditorSelectAll, SourceEditorUndo,
     };
+
+    #[test]
+    fn file_watch_targets_use_one_recursive_root_and_only_outside_loose_files()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root_path = scratch_directory("watch-target-root");
+        let loose_root = scratch_directory("watch-target-loose");
+        std::fs::create_dir_all(&root_path)?;
+        std::fs::create_dir_all(&loose_root)?;
+        let inside = root_path.join("inside.md");
+        let loose = loose_root.join("loose.md");
+        std::fs::write(&inside, b"inside")?;
+        std::fs::write(&loose, b"loose")?;
+        let root = WorkspaceRoot::from_path_blocking(&root_path)?;
+        let inside = std::fs::canonicalize(inside)?;
+        let loose = std::fs::canonicalize(loose)?;
+        let mut tabs = TabModel::new();
+        tabs.open_or_focus(inside.clone(), inside)?;
+        tabs.open_or_focus(loose.clone(), loose.clone())?;
+        tabs.open_or_focus(loose.clone(), loose.clone())?;
+
+        let targets = collect_file_watch_targets(Some(&root), &tabs);
+        assert_eq!(targets.len(), 2);
+        assert!(targets.contains(&FileWatchTarget::workspace_root(
+            root.canonical_path().to_path_buf()
+        )));
+        assert!(targets.contains(&FileWatchTarget::loose_file(loose)));
+
+        std::fs::remove_dir_all(root_path)?;
+        std::fs::remove_dir_all(loose_root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn file_watch_shutdown_job_is_send_for_background_join() {
+        fn assert_send<T: Send>() {}
+        assert_send::<FileWatchShutdownJob>();
+    }
+
+    #[test]
+    fn file_watch_shutdown_job_joins_every_owned_stop_handle() {
+        let stops = vec![
+            FileWatchService::start()
+                .unwrap_or_else(|error| panic!("first test watcher should start: {error}"))
+                .begin_stop(),
+            FileWatchService::start()
+                .unwrap_or_else(|error| panic!("second test watcher should start: {error}"))
+                .begin_stop(),
+        ];
+
+        FileWatchShutdownJob { stops }
+            .run()
+            .unwrap_or_else(|error| panic!("shutdown barrier should join every stop: {error}"));
+    }
+
+    #[gpui::test]
+    fn file_watch_shutdown_handoff_is_a_terminal_tombstone_and_includes_retirements(
+        cx: &mut TestAppContext,
+    ) {
+        let (_root, _cx) = cx.add_window_view(|window, cx| {
+            let mut root = UmarkRoot::new(window, cx);
+            root.begin_native_termination_review(cx)
+                .unwrap_or_else(|error| panic!("empty-shell review should start: {error}"));
+            root.cancel_native_termination_review(window, cx);
+            assert!(
+                !root.file_watch_shutdown_committed,
+                "Cancel before watcher handoff must leave the runtime restartable"
+            );
+            root.file_watch_service = Some(
+                FileWatchService::start()
+                    .unwrap_or_else(|error| panic!("active test watcher should start: {error}")),
+            );
+            let retiring = FileWatchService::start()
+                .unwrap_or_else(|error| panic!("retiring test watcher should start: {error}"));
+            root.file_watch_retirements.push(retiring.begin_stop());
+
+            let shutdown = root
+                .take_file_watch_shutdown_job()
+                .unwrap_or_else(|| panic!("active and retiring watchers require a barrier"));
+            assert_eq!(shutdown.stops.len(), 2);
+            assert!(root.file_watch_shutdown_committed);
+            assert!(root.file_watch_retirements.is_empty());
+            assert!(root.file_watch_service.is_none());
+            assert!(root.ensure_file_watch_runtime(window, cx).is_err());
+            assert!(root.take_file_watch_shutdown_job().is_none());
+            shutdown
+                .run()
+                .unwrap_or_else(|error| panic!("test shutdown barrier should join: {error}"));
+            root
+        });
+    }
+
+    #[test]
+    fn file_watch_target_plan_coalesces_latest_desired_and_preserves_active_coverage()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = PathBuf::from("/tmp/umark-watch-active");
+        let inside = root.join("notes/inside.md");
+        let loose = PathBuf::from("/tmp/umark-watch-loose.md");
+        let newer = PathBuf::from("/tmp/umark-watch-newer.md");
+        let active = vec![FileWatchTarget::workspace_root(root.clone())];
+        let desired = vec![
+            FileWatchTarget::workspace_root(root.clone()),
+            FileWatchTarget::loose_file(loose.clone()),
+        ];
+        let mut coordinator = FileWatchCoordinator::new()?;
+        let submitted = coordinator.prepare_targets(desired.clone())?;
+        let latest_desired = vec![
+            FileWatchTarget::workspace_root(root.clone()),
+            FileWatchTarget::loose_file(newer.clone()),
+        ];
+
+        assert_eq!(
+            file_watch_target_plan_decision(&active, Some(&submitted), &latest_desired),
+            FileWatchTargetPlanDecision::AwaitSubmitted,
+            "one native configuration must remain in flight while latest desired coalesces"
+        );
+        assert_eq!(
+            file_watch_target_plan_decision(&active, None, &latest_desired),
+            FileWatchTargetPlanDecision::SubmitDesired,
+            "a failed submission keeps active and latest desired distinct for retry"
+        );
+        assert_eq!(
+            file_watch_target_plan_decision(&active, None, &active),
+            FileWatchTargetPlanDecision::Satisfied
+        );
+        assert!(file_watch_targets_cover_path(&active, &inside));
+        assert!(!file_watch_targets_cover_path(&active, &loose));
+        assert!(file_watch_targets_cover_path(
+            &[FileWatchTarget::loose_file(loose.clone())],
+            &loose
+        ));
+        assert!(!file_watch_targets_cover_path(
+            &[FileWatchTarget::loose_file(loose)],
+            &newer
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn conflict_prompt_and_undo_to_clean_use_one_exact_reconciliation_lane() {
+        let path = PathBuf::from("/tmp/umark-conflict-evidence.md");
+        let buffer = DocumentBuffer::from_text("local");
+        let snapshot = buffer.snapshot();
+        let disk_revision = FileRevision::new(FileContentHash::from_bytes([7; 32]), 4);
+        let evidence = ExternalConflictPromptEvidence {
+            ready_generation: 3,
+            canonical_path: path,
+            document_identity: snapshot.document_identity().clone(),
+            document_revision: snapshot.revision(),
+            file_revision: Some(disk_revision),
+            external_state: ExternalFileState::ChangedOnDisk {
+                revision: disk_revision,
+            },
+            dirty: true,
+            composition_active: false,
+            saving: false,
+        };
+        assert_eq!(
+            external_conflict_prompt_disposition(&evidence, Some(&evidence), false),
+            ExternalConflictPromptDisposition::ApplyChoice
+        );
+        assert_eq!(
+            external_conflict_prompt_disposition(&evidence, Some(&evidence), true),
+            ExternalConflictPromptDisposition::ReconcileExactState,
+            "an event deferred behind the prompt invalidates its old choice"
+        );
+        let mut undone = evidence.clone();
+        undone.dirty = false;
+        assert_eq!(
+            external_conflict_prompt_disposition(&evidence, Some(&undone), false),
+            ExternalConflictPromptDisposition::ReconcileExactState
+        );
+        assert_eq!(
+            document_change_reconciliation(false, evidence.external_state, true),
+            DocumentChangeReconciliation::Defer,
+            "Undo-to-clean cannot race an active prompt or reload"
+        );
+        assert_eq!(
+            document_change_reconciliation(false, evidence.external_state, false),
+            DocumentChangeReconciliation::Probe
+        );
+        assert_eq!(
+            document_change_reconciliation(true, evidence.external_state, false),
+            DocumentChangeReconciliation::None
+        );
+    }
+
+    #[gpui::test]
+    fn loaded_file_is_read_only_until_active_watcher_coverage_exists(cx: &mut TestAppContext) {
+        let root_path = scratch_directory("watch-loading-pending");
+        std::fs::create_dir_all(&root_path)
+            .unwrap_or_else(|error| panic!("failed to create test directory: {error}"));
+        let file = root_path.join("pending.md");
+        std::fs::write(&file, b"pending")
+            .unwrap_or_else(|error| panic!("failed to write pending document: {error}"));
+        let canonical = std::fs::canonicalize(&file)
+            .unwrap_or_else(|error| panic!("failed to canonicalize pending document: {error}"));
+        let loaded = load_utf8_file_blocking(&canonical)
+            .unwrap_or_else(|error| panic!("failed to load pending document: {error}"));
+        let (root, cx) = cx.add_window_view(move |window, cx| {
+            let mut root = UmarkRoot::new(window, cx);
+            let (id, ticket) = prepare_loading_test_document(&mut root, file, canonical.clone());
+            root.file_watch_desired_targets = vec![FileWatchTarget::loose_file(canonical.clone())];
+            root.accept_document_load(ticket, Ok(loaded), window, cx);
+            let ready = root
+                .sessions
+                .get(&id)
+                .and_then(|session| match &session.load_state {
+                    DocumentLoadState::Ready { session, .. } => Some(session),
+                    DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+                })
+                .unwrap_or_else(|| panic!("pending Ready document missing"));
+            assert_eq!(
+                ready.editing_mode(),
+                RealFileEditingMode::ReadOnlyFileWatchingUnavailable
+            );
+            assert!(ready.source_editor().read(cx).is_read_only());
+            assert!(root.file_watch_fail_closed_sessions.contains(&id));
+            root
+        });
+        assert_eq!(root.read_with(cx, |root, _| root.sessions.len()), 1);
+        std::fs::remove_dir_all(root_path)
+            .unwrap_or_else(|error| panic!("failed to remove test directory: {error}"));
+    }
+
+    #[gpui::test]
+    fn ready_transition_after_active_watch_schedules_exact_probe_for_loading_race(
+        cx: &mut TestAppContext,
+    ) {
+        let root_path = scratch_directory("watch-loading-race");
+        std::fs::create_dir_all(&root_path)
+            .unwrap_or_else(|error| panic!("failed to create test directory: {error}"));
+        let file = root_path.join("race.md");
+        std::fs::write(&file, b"race")
+            .unwrap_or_else(|error| panic!("failed to write race document: {error}"));
+        let canonical = std::fs::canonicalize(&file)
+            .unwrap_or_else(|error| panic!("failed to canonicalize race document: {error}"));
+        let loaded = load_utf8_file_blocking(&canonical)
+            .unwrap_or_else(|error| panic!("failed to load race document: {error}"));
+        let (root, cx) = cx.add_window_view(move |window, cx| {
+            let mut root = UmarkRoot::new(window, cx);
+            let (id, ticket) = prepare_loading_test_document(&mut root, file, canonical.clone());
+            let mut coordinator = FileWatchCoordinator::new()
+                .unwrap_or_else(|error| panic!("failed to create watch coordinator: {error}"));
+            let configuration = coordinator
+                .prepare_targets([FileWatchTarget::loose_file(canonical.clone())])
+                .unwrap_or_else(|error| panic!("failed to prepare watch target: {error}"));
+            assert_eq!(
+                coordinator.activate_configuration(&configuration),
+                FileWatchActivation::Activated
+            );
+            root.file_watch_active_targets = configuration.targets().to_vec();
+            root.file_watch_desired_targets = configuration.targets().to_vec();
+            root.file_watch_coordinator = Some(coordinator);
+
+            root.accept_document_load(ticket, Ok(loaded), window, cx);
+            assert!(root.file_watch_probes.contains_key(&id));
+            assert!(!root.file_watch_fail_closed_sessions.contains(&id));
+            root
+        });
+        assert_eq!(root.read_with(cx, |root, _| root.sessions.len()), 1);
+        std::fs::remove_dir_all(root_path)
+            .unwrap_or_else(|error| panic!("failed to remove test directory: {error}"));
+    }
+
+    #[gpui::test]
+    fn undo_to_savepoint_defers_probe_until_conflict_prompt_finishes(cx: &mut TestAppContext) {
+        let root_path = scratch_directory("watch-undo-clean-conflict");
+        std::fs::create_dir_all(&root_path)
+            .unwrap_or_else(|error| panic!("failed to create test directory: {error}"));
+        let file = root_path.join("undo.md");
+        std::fs::write(&file, b"baseline")
+            .unwrap_or_else(|error| panic!("failed to write undo document: {error}"));
+        let canonical = std::fs::canonicalize(&file)
+            .unwrap_or_else(|error| panic!("failed to canonicalize undo document: {error}"));
+        let loaded = load_utf8_file_blocking(&canonical)
+            .unwrap_or_else(|error| panic!("failed to load undo document: {error}"));
+        let (root, cx) = cx.add_window_view(move |window, cx| {
+            let mut root = UmarkRoot::new(window, cx);
+            let id = install_ready_test_document(
+                &mut root,
+                file,
+                canonical.clone(),
+                loaded,
+                false,
+                window,
+                cx,
+            );
+            let mut coordinator = FileWatchCoordinator::new()
+                .unwrap_or_else(|error| panic!("failed to create watch coordinator: {error}"));
+            let configuration = coordinator
+                .prepare_targets([FileWatchTarget::loose_file(canonical)])
+                .unwrap_or_else(|error| panic!("failed to prepare watch target: {error}"));
+            assert_eq!(
+                coordinator.activate_configuration(&configuration),
+                FileWatchActivation::Activated
+            );
+            root.file_watch_active_targets = configuration.targets().to_vec();
+            root.file_watch_desired_targets = configuration.targets().to_vec();
+            root.file_watch_coordinator = Some(coordinator);
+
+            let document = root
+                .sessions
+                .get(&id)
+                .and_then(|session| match &session.load_state {
+                    DocumentLoadState::Ready { session, .. } => Some(session.document().clone()),
+                    DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+                })
+                .unwrap_or_else(|| panic!("undo Ready document missing"));
+            document.update(cx, |document, _| {
+                let at = Utf8Offset::new(document.len_bytes());
+                let selection = Selection::collapsed_at(at, AnchorBias::After);
+                let edit = EditTransaction::try_new(
+                    [TextEdit::new(SourceSpan::empty_at(at), " local")],
+                    selection,
+                    selection,
+                    EditKind::Insert,
+                    document.revision(),
+                )
+                .unwrap_or_else(|error| panic!("failed to prepare undo edit: {error}"));
+                document
+                    .apply_transaction(edit)
+                    .unwrap_or_else(|error| panic!("failed to apply undo edit: {error}"));
+            });
+            let changed_revision = FileRevision::new(FileContentHash::from_bytes([6; 32]), 8);
+            let ready = root
+                .sessions
+                .get_mut(&id)
+                .and_then(|session| match &mut session.load_state {
+                    DocumentLoadState::Ready { session, .. } => Some(session),
+                    DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+                })
+                .unwrap_or_else(|| panic!("undo persistence missing"));
+            assert!(ready.synchronize_document_dirty(cx));
+            ready
+                .persistence_mut()
+                .mark_external_state(ExternalFileState::ChangedOnDisk {
+                    revision: changed_revision,
+                })
+                .unwrap_or_else(|error| panic!("failed to mark undo conflict: {error}"));
+            document.update(cx, |document, _| {
+                assert!(
+                    document
+                        .undo()
+                        .unwrap_or_else(|error| panic!("failed to undo to savepoint: {error}"))
+                        .is_some()
+                );
+                assert!(!document.is_dirty());
+            });
+
+            root.conflict_prompt_sessions.insert(id);
+            let revision = document.read(cx).revision();
+            root.handle_document_source_event(
+                id,
+                umark_source_editor::SourceEditorEvent::DocumentChanged { revision },
+                window,
+                cx,
+            );
+            assert!(root.file_watch_deferred_sessions.contains(&id));
+            assert!(!root.file_watch_probes.contains_key(&id));
+            root.conflict_prompt_sessions.remove(&id);
+            root.resume_deferred_file_watch_session(id, window, cx);
+            assert!(!root.file_watch_deferred_sessions.contains(&id));
+            assert!(root.file_watch_probes.contains_key(&id));
+            root
+        });
+        assert_eq!(root.read_with(cx, |root, _| root.sessions.len()), 1);
+        std::fs::remove_dir_all(root_path)
+            .unwrap_or_else(|error| panic!("failed to remove test directory: {error}"));
+    }
+
+    #[test]
+    fn reload_ticket_rejects_new_edit_ime_save_as_and_second_disk_revision() {
+        let canonical_path = PathBuf::from("/tmp/umark-reload-ticket.md");
+        let retargeted_path = PathBuf::from("/tmp/umark-reload-retargeted.md");
+        let opened_revision = FileRevision::new(FileContentHash::from_bytes([1; 32]), 3);
+        let external_revision = FileRevision::new(FileContentHash::from_bytes([2; 32]), 4);
+        let second_external_revision = FileRevision::new(FileContentHash::from_bytes([3; 32]), 5);
+        let buffer = DocumentBuffer::from_text("old");
+        let snapshot = buffer.snapshot();
+        let mut edited_buffer = DocumentBuffer::from_text("old");
+        let insertion = Utf8Offset::new(edited_buffer.len_bytes());
+        let selection = Selection::collapsed_at(insertion, AnchorBias::After);
+        let transaction = EditTransaction::try_new(
+            [TextEdit::new(SourceSpan::empty_at(insertion), "!")],
+            selection,
+            selection,
+            EditKind::Insert,
+            edited_buffer.revision(),
+        )
+        .unwrap_or_else(|error| panic!("failed to create edit revision fixture: {error}"));
+        edited_buffer
+            .apply_transaction(transaction)
+            .unwrap_or_else(|error| panic!("failed to advance edit revision fixture: {error}"));
+        let request = DiskReloadRequest {
+            generation: 9,
+            origin: DiskReloadOrigin::AutomaticCleanChange,
+            ready_generation: 4,
+            canonical_path: canonical_path.clone(),
+            document_identity: snapshot.document_identity().clone(),
+            document_revision: snapshot.revision(),
+            expected_file_revision: opened_revision,
+            expected_external_state: ExternalFileState::ChangedOnDisk {
+                revision: external_revision,
+            },
+        };
+        let current = DiskReloadObservedState {
+            ready_generation: 4,
+            tab_canonical_path: Some(&canonical_path),
+            persistence_target: Some(&canonical_path),
+            document_identity: snapshot.document_identity(),
+            document_revision: snapshot.revision(),
+            file_revision: Some(opened_revision),
+            external_state: request.expected_external_state,
+            composition_active: false,
+            saving: false,
+            dirty: false,
+            loaded_revision: external_revision,
+        };
+        assert!(disk_reload_request_is_current(&request, &current));
+
+        assert!(!disk_reload_request_is_current(
+            &request,
+            &DiskReloadObservedState {
+                document_revision: edited_buffer.revision(),
+                ..current
+            }
+        ));
+        assert!(!disk_reload_request_is_current(
+            &request,
+            &DiskReloadObservedState {
+                composition_active: true,
+                ..current
+            }
+        ));
+        assert!(!disk_reload_request_is_current(
+            &request,
+            &DiskReloadObservedState {
+                tab_canonical_path: Some(&retargeted_path),
+                persistence_target: Some(&retargeted_path),
+                ..current
+            }
+        ));
+        assert!(!disk_reload_request_is_current(
+            &request,
+            &DiskReloadObservedState {
+                loaded_revision: second_external_revision,
+                ..current
+            }
+        ));
+        assert!(!disk_reload_request_is_current(
+            &request,
+            &DiskReloadObservedState {
+                dirty: true,
+                ..current
+            }
+        ));
+    }
+
+    #[gpui::test]
+    fn deleted_dirty_document_close_uses_the_normal_dirty_guard(cx: &mut TestAppContext) {
+        let root_path = scratch_directory("deleted-dirty-close-guard");
+        std::fs::create_dir_all(&root_path)
+            .unwrap_or_else(|error| panic!("failed to create test directory: {error}"));
+        let file = root_path.join("deleted.md");
+        std::fs::write(&file, b"disk")
+            .unwrap_or_else(|error| panic!("failed to write test document: {error}"));
+        let canonical = std::fs::canonicalize(&file)
+            .unwrap_or_else(|error| panic!("failed to canonicalize test document: {error}"));
+        let loaded = load_utf8_file_blocking(&canonical)
+            .unwrap_or_else(|error| panic!("failed to load test document: {error}"));
+        let (root, cx) = cx.add_window_view(move |window, cx| {
+            let mut root = UmarkRoot::new(window, cx);
+            let id =
+                install_ready_test_document(&mut root, file, canonical, loaded, true, window, cx);
+            let ready = root
+                .sessions
+                .get_mut(&id)
+                .and_then(|session| match &mut session.load_state {
+                    DocumentLoadState::Ready { session, .. } => Some(session),
+                    DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+                })
+                .unwrap_or_else(|| panic!("dirty Ready session missing"));
+            assert!(ready.synchronize_document_dirty(cx));
+            ready
+                .persistence_mut()
+                .mark_external_state(ExternalFileState::DeletedOnDisk)
+                .unwrap_or_else(|error| panic!("failed to mark deleted state: {error}"));
+
+            root.close_tab(id, window, cx);
+            assert!(root.sessions.contains_key(&id));
+            assert!(root.close_prompt_active);
+            assert_eq!(
+                root.pending_close_batch
+                    .as_ref()
+                    .and_then(|batch| batch.sessions.front().copied()),
+                Some(id)
+            );
+            root
+        });
+        assert_eq!(root.read_with(cx, |root, _| root.sessions.len()), 1);
+        std::fs::remove_dir_all(root_path)
+            .unwrap_or_else(|error| panic!("failed to remove test directory: {error}"));
+    }
+
+    #[gpui::test]
+    fn failed_reload_resumes_latest_deferred_exact_probe(cx: &mut TestAppContext) {
+        let root_path = scratch_directory("failed-reload-resumes-probe");
+        std::fs::create_dir_all(&root_path)
+            .unwrap_or_else(|error| panic!("failed to create test directory: {error}"));
+        let file = root_path.join("reload.md");
+        std::fs::write(&file, b"baseline")
+            .unwrap_or_else(|error| panic!("failed to write reload document: {error}"));
+        let canonical = std::fs::canonicalize(&file)
+            .unwrap_or_else(|error| panic!("failed to canonicalize reload document: {error}"));
+        let loaded = load_utf8_file_blocking(&canonical)
+            .unwrap_or_else(|error| panic!("failed to load reload document: {error}"));
+        let missing = root_path.join("missing.md");
+        let load_error = load_utf8_file_blocking(&missing)
+            .err()
+            .unwrap_or_else(|| panic!("missing reload fixture unexpectedly loaded"));
+        let (root, cx) = cx.add_window_view(move |window, cx| {
+            let mut root = UmarkRoot::new(window, cx);
+            let id = install_ready_test_document(
+                &mut root,
+                file,
+                canonical.clone(),
+                loaded,
+                false,
+                window,
+                cx,
+            );
+            let mut coordinator = FileWatchCoordinator::new()
+                .unwrap_or_else(|error| panic!("failed to create watch coordinator: {error}"));
+            let configuration = coordinator
+                .prepare_targets([FileWatchTarget::loose_file(canonical.clone())])
+                .unwrap_or_else(|error| panic!("failed to prepare watch target: {error}"));
+            assert_eq!(
+                coordinator.activate_configuration(&configuration),
+                FileWatchActivation::Activated
+            );
+            root.file_watch_active_targets = configuration.targets().to_vec();
+            root.file_watch_desired_targets = configuration.targets().to_vec();
+            root.file_watch_coordinator = Some(coordinator);
+
+            let (ready_generation, request) = root
+                .sessions
+                .get_mut(&id)
+                .and_then(|ui_session| match &mut ui_session.load_state {
+                    DocumentLoadState::Ready {
+                        generation,
+                        session,
+                    } => {
+                        let snapshot = session.document().read(cx).snapshot();
+                        let opened_revision = session
+                            .persistence()
+                            .file_revision()
+                            .unwrap_or_else(|| panic!("reload baseline revision missing"));
+                        let changed_revision = FileRevision::new(
+                            FileContentHash::from_bytes([9; 32]),
+                            opened_revision.byte_len(),
+                        );
+                        session
+                            .persistence_mut()
+                            .mark_external_state(ExternalFileState::ChangedOnDisk {
+                                revision: changed_revision,
+                            })
+                            .unwrap_or_else(|error| {
+                                panic!("failed to mark reload conflict: {error}")
+                            });
+                        Some((
+                            generation.get(),
+                            DiskReloadRequest {
+                                generation: 1,
+                                origin: DiskReloadOrigin::AutomaticCleanChange,
+                                ready_generation: generation.get(),
+                                canonical_path: canonical.clone(),
+                                document_identity: snapshot.document_identity().clone(),
+                                document_revision: snapshot.revision(),
+                                expected_file_revision: opened_revision,
+                                expected_external_state: ExternalFileState::ChangedOnDisk {
+                                    revision: changed_revision,
+                                },
+                            },
+                        ))
+                    }
+                    DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+                })
+                .unwrap_or_else(|| panic!("reload Ready session missing"));
+            assert_ne!(ready_generation, 0);
+            root.conflict_reload_requests.insert(id, request);
+            // Models event C arriving while the B reload is still in flight.
+            root.file_watch_deferred_sessions.insert(id);
+            root.accept_conflict_reload(id, 1, Err(load_error), window, cx);
+            assert!(!root.conflict_reload_requests.contains_key(&id));
+            assert!(!root.file_watch_deferred_sessions.contains(&id));
+            assert!(root.file_watch_probes.contains_key(&id));
+            root
+        });
+        assert_eq!(root.read_with(cx, |root, _| root.sessions.len()), 1);
+        std::fs::remove_dir_all(root_path)
+            .unwrap_or_else(|error| panic!("failed to remove test directory: {error}"));
+    }
+
+    fn prepare_loading_test_document(
+        root: &mut UmarkRoot,
+        display_path: PathBuf,
+        canonical_path: PathBuf,
+    ) -> (DocumentSessionId, DocumentLoadTicket) {
+        let outcome = root
+            .tabs
+            .open_or_focus(display_path, canonical_path.clone())
+            .unwrap_or_else(|error| panic!("failed to create loading test tab: {error}"));
+        let ticket = match root
+            .load_coordinator
+            .as_mut()
+            .unwrap_or_else(|| panic!("test shell has no load coordinator"))
+            .prepare(outcome.id, canonical_path)
+            .unwrap_or_else(|error| panic!("failed to prepare loading test document: {error}"))
+        {
+            DocumentLoadPreparation::Spawn(ticket) => ticket,
+            DocumentLoadPreparation::Coalesced(_) => {
+                panic!("loading test document unexpectedly coalesced")
+            }
+        };
+        let descriptor = root
+            .tabs
+            .descriptor(outcome.id)
+            .cloned()
+            .unwrap_or_else(|| panic!("loading test descriptor missing"));
+        root.sessions.insert(
+            outcome.id,
+            UiDocumentSession::loading(descriptor, ticket.clone())
+                .unwrap_or_else(|error| panic!("failed to create loading test session: {error}")),
+        );
+        (outcome.id, ticket)
+    }
 
     fn install_ready_test_document(
         root: &mut UmarkRoot,
@@ -8200,6 +10494,12 @@ mod tests {
         window: &mut Window,
         cx: &mut Context<UmarkRoot>,
     ) -> DocumentSessionId {
+        if !file_watch_targets_cover_path(&root.file_watch_active_targets, &canonical_path) {
+            root.file_watch_active_targets
+                .push(FileWatchTarget::loose_file(canonical_path.clone()));
+            root.file_watch_active_targets.sort();
+            root.file_watch_active_targets.dedup();
+        }
         if !root.durability.is_configured() {
             let recovery_directory = canonical_path
                 .parent()
@@ -8337,6 +10637,12 @@ mod tests {
         window: &mut Window,
         cx: &mut Context<UmarkRoot>,
     ) -> DocumentSessionId {
+        if !file_watch_targets_cover_path(&root.file_watch_active_targets, &canonical_path) {
+            root.file_watch_active_targets
+                .push(FileWatchTarget::loose_file(canonical_path.clone()));
+            root.file_watch_active_targets.sort();
+            root.file_watch_active_targets.dedup();
+        }
         let outcome = root
             .tabs
             .open_or_focus(display_path, canonical_path.clone())
@@ -9103,9 +11409,9 @@ mod tests {
             .unwrap_or_else(|error| panic!("failed to canonicalize test file: {error}"));
         let loaded = load_utf8_file_blocking(&canonical)
             .unwrap_or_else(|error| panic!("failed to load initial test file: {error}"));
-        let reloaded = load_utf8_file_blocking(&canonical)
-            .unwrap_or_else(|error| panic!("failed to load replacement test file: {error}"));
         let recovery_directory = root_path.join(".umark-test-recovery");
+        let identities = Rc::new(RefCell::new(None));
+        let identities_for_window = Rc::clone(&identities);
         let (root, cx) = cx.add_window_view(move |window, cx| {
             let mut root = UmarkRoot::new(window, cx);
             let id = install_ready_test_document(
@@ -9117,24 +11423,28 @@ mod tests {
                 window,
                 cx,
             );
-            let (document, source_revision) = root
+            let (document, editor_id, preview_id, source_revision) = root
                 .sessions
                 .get(&id)
                 .and_then(|session| match &session.load_state {
                     DocumentLoadState::Ready { session, .. } => Some((
                         session.document().clone(),
+                        session.source_editor().entity_id(),
+                        session.preview().entity_id(),
                         session.persistence().file_revision(),
                     )),
                     DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
                 })
                 .unwrap_or_else(|| panic!("Ready reload test document missing"));
+            *identities_for_window.borrow_mut() =
+                Some((document.clone(), editor_id, preview_id, id));
             let snapshot = document
                 .read(cx)
                 .committed_snapshot()
                 .unwrap_or_else(|error| panic!("failed to capture Recovery snapshot: {error}"));
             let write = root
                 .durability
-                .prepare_recovery_write(id, snapshot, Some(canonical), source_revision)
+                .prepare_recovery_write(id, snapshot, Some(canonical.clone()), source_revision)
                 .unwrap_or_else(|error| panic!("failed to prepare Recovery write: {error}"))
                 .into_job()
                 .unwrap_or_else(|| panic!("Recovery write was not runnable"));
@@ -9146,16 +11456,49 @@ mod tests {
             assert!(root.autosave_tasks.contains_key(&id));
             assert!(root.recovery_debounce_tasks.contains_key(&id));
 
-            let generation = 1;
-            root.conflict_reload_generation = generation;
-            root.conflict_reload_requests.insert(id, generation);
-            root.accept_conflict_reload(id, generation, Ok(reloaded), window, cx);
-            assert!(!root.autosave_tasks.contains_key(&id));
-            assert!(!root.recovery_debounce_tasks.contains_key(&id));
+            std::fs::write(&canonical, b"# external\n")
+                .unwrap_or_else(|error| panic!("failed to write external text: {error}"));
+            let disk_revision = read_file_revision_blocking(&canonical)
+                .unwrap_or_else(|error| panic!("failed to hash external text: {error}"));
+            if let Some(DocumentLoadState::Ready { session, .. }) = root
+                .sessions
+                .get_mut(&id)
+                .map(|session| &mut session.load_state)
+            {
+                session
+                    .persistence_mut()
+                    .mark_external_state(ExternalFileState::ChangedOnDisk {
+                        revision: disk_revision,
+                    })
+                    .unwrap_or_else(|error| panic!("failed to mark conflict: {error}"));
+            }
+            root.reload_conflicted_document(id, window, cx);
             root
         });
         cx.run_until_parked();
-        assert_eq!(root.read_with(cx, |root, _| root.sessions.len()), 1);
+        let (document, editor_id, preview_id, id) = identities
+            .borrow()
+            .as_ref()
+            .cloned()
+            .unwrap_or_else(|| panic!("reload identity fixture missing"));
+        root.read_with(cx, |root, cx| {
+            assert_eq!(root.sessions.len(), 1);
+            let ready = root
+                .sessions
+                .values()
+                .find_map(|session| match &session.load_state {
+                    DocumentLoadState::Ready { session, .. } => Some(session),
+                    DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+                })
+                .unwrap_or_else(|| panic!("reloaded session is not Ready"));
+            assert_eq!(ready.document().entity_id(), document.entity_id());
+            assert_eq!(ready.source_editor().entity_id(), editor_id);
+            assert_eq!(ready.preview().entity_id(), preview_id);
+            assert_eq!(ready.document().read(cx).materialize_text(), "# external\n");
+            assert!(!ready.document().read(cx).is_dirty());
+            assert!(!root.autosave_tasks.contains_key(&id));
+            assert!(!root.recovery_debounce_tasks.contains_key(&id));
+        });
         assert!(
             RecoveryStore::new(recovery_directory)
                 .list_blocking()
@@ -9270,7 +11613,12 @@ mod tests {
                 .unwrap_or_else(|| panic!("retargeted Ready session missing"));
             assert!(ready.persistence().file_revision().is_some());
             assert!(ready.is_dirty(cx));
-            assert!(root.autosave_tasks.contains_key(&id));
+            assert_eq!(
+                ready.editing_mode(),
+                RealFileEditingMode::ReadOnlyFileWatchingUnavailable
+            );
+            assert!(root.file_watch_fail_closed_sessions.contains(&id));
+            assert!(!root.autosave_tasks.contains_key(&id));
             assert!(root.recovery_debounce_tasks.contains_key(&id));
             root
         });
@@ -9381,6 +11729,29 @@ mod tests {
                         DocumentLoadState::Ready { session, .. }
                             if session.editing_mode() == RealFileEditingMode::Editable
                                 && !session.source_editor().read(cx).is_read_only()
+                    )
+                }));
+                root.file_watch_active_targets.clear();
+                root.refresh_file_watch_editing_gate(cx);
+                assert!(root.sessions.values().all(|session| {
+                    matches!(
+                        &session.load_state,
+                        DocumentLoadState::Ready { session, .. }
+                            if session.editing_mode()
+                                == RealFileEditingMode::ReadOnlyFileWatchingUnavailable
+                                && session.source_editor().read(cx).is_read_only()
+                    )
+                }));
+                root.begin_native_termination_review(cx)
+                    .unwrap_or_else(|error| panic!("second termination review failed: {error}"));
+                root.cancel_native_termination_review(window, cx);
+                assert!(root.sessions.values().all(|session| {
+                    matches!(
+                        &session.load_state,
+                        DocumentLoadState::Ready { session, .. }
+                            if session.editing_mode()
+                                == RealFileEditingMode::ReadOnlyFileWatchingUnavailable
+                                && session.source_editor().read(cx).is_read_only()
                     )
                 }));
                 assert!(matches!(

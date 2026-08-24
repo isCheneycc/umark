@@ -258,11 +258,14 @@ document and renderer-neutral model are the stable crate boundary.
 
 Step 8A selects four exact external dependencies for `umark-workspace`. Step
 9B adds only the renderer-neutral internal `umark-render-model` edge required
-by the analysis session's public Render Document and node-reveal values:
+by the analysis session's public Render Document and node-reveal values. Step
+10C adds one exact external watcher dependency without changing an internal
+Umark edge:
 
 ```text
 umark-workspace
 ├── ignore = 0.4.33 (default features disabled)
+├── notify = 8.2.0 (default features disabled; macos_fsevent)
 ├── serde = 1.0.229 (derive)
 ├── serde_json = 1.0.151
 ├── thiserror = 2.0.20
@@ -292,8 +295,36 @@ ignore 0.4.33
 The package is licensed `Unlicense OR MIT` and declares MSRV 1.88, below
 Umark's locked Rust 1.97.1. Umark uses the walker sequentially behind an
 executor-neutral `WorkspaceScanJob`; it does not enable a CLI, create a
-permanent pool, or introduce Tokio/async-std. `notify` is deliberately absent
-because filesystem watching belongs to the later file-lifecycle step.
+permanent pool, or introduce Tokio/async-std. It remains the sole authority for
+ignore-aware file-tree construction; the watcher added in Step 10C does not
+create a second directory scanner.
+
+`notify` is pinned exactly at 8.2.0 with default features disabled and only
+`macos_fsevent` enabled. Its selected macOS normal path is:
+
+```text
+notify 8.2.0 (CC0-1.0, MSRV 1.77)
+├── notify-types 2.1.0 (MIT OR Apache-2.0, MSRV 1.85)
+├── fsevent-sys 4.1.0 (MIT)
+│   └── libc 0.2.189
+├── bitflags 2.13.1
+├── log 0.4.33
+└── walkdir 2.5.0
+```
+
+`fsevent-sys`, `bitflags`, `log`, `walkdir`, and `libc` package identities
+already existed in the locked Workspace graph. Step 10C adds the direct
+`notify` 8.2.0 identity and its `notify-types` 2.1.0 generation alongside the
+pre-existing upstream `notify` 7.0.0 / `notify-types` 1.0.1 instances. Cargo
+keeps those versions distinct; Umark code imports only its exact Workspace pin.
+The feature tree contains no crossbeam/flume async channel feature, Tokio,
+async-std, notify-debouncer runtime, or second GPUI source.
+
+The dedicated watcher owner thread lives in `umark-workspace` and is
+explicitly stoppable. Native callbacks send only bounded path/event messages;
+they do not read files, hash content, decode UTF-8, or mutate documents. Exact
+file probes run later on the caller's blocking executor. No `notify` type
+crosses into Umark's UI or document public identity.
 
 `serde` derives the versioned Workspace Restore V1 values. `serde_json`
 performs bounded JSON encode/decode at that model boundary. Both are licensed
@@ -303,9 +334,8 @@ otherwise non-UTF-8 path persist. `thiserror` is the already pinned typed-
 library-error dependency and stays free of `anyhow` in this core.
 
 None of these dependency types crosses into GPUI UI identity. The core remains
-free of GPUI, `umark-ui`, AppKit, Objective-C bindings, async runtimes, and
-file-watcher dependencies. The locked tree and selected features must be
-confirmed with:
+free of GPUI, `umark-ui`, AppKit, Objective-C bindings, and async runtimes.
+The locked tree and selected features must be confirmed with:
 
 ```bash
 cargo tree -p umark-workspace --locked
@@ -317,17 +347,21 @@ cargo tree -e features -p umark-workspace --locked
 1. Review the candidate crate's release notes, license, MSRV, default
    features, and complete normal/build dependency tree.
 2. Keep exact Workspace pins. Preserve `ignore`'s default-features-off policy
-   unless a named feature has a documented product requirement.
+   and `notify`'s default-features-off / explicit `macos_fsevent` policy unless
+   a named feature has a documented product requirement.
 3. Update only the selected packages and necessary lock entries; do not update
    GPUI, Comrak, Tree-sitter, Rust, or the deployment target.
 4. Re-run ignore-source, hidden-file, symlink, natural-sort, limit,
-   generation, stale/foreign/duplicate, non-UTF-8 path, and Restore V1 tests.
-5. Confirm no GPUI/AppKit/async runtime/`notify` dependency or file contents
-   enter `umark-workspace` or persisted JSON.
+   generation, stale/foreign/duplicate, non-UTF-8 path, and Restore V1 tests,
+   plus watcher start/stop, debounce, overflow, exact self-save, root switch,
+   clean reload, conflict, deletion, and 10 MiB fixtures.
+5. Confirm no GPUI/AppKit/async runtime, second scanner, or document contents
+   enter `umark-workspace` or persisted JSON. Confirm `notify` remains confined
+   to the Workspace watcher adapter.
 6. Re-run the internal dependency-graph check, complete Workspace gate,
    public Rustdoc, and Rust/Swift FFI F1 probe.
-7. Update ADR 018, Workspace Core/Restore docs, this document, notices, and
-   `Cargo.lock` in the same independent commit.
+7. Update the applicable Workspace/watcher ADRs and contracts, this document,
+   notices, and `Cargo.lock` in the same independent commit.
 
 ## Application State Dependencies
 

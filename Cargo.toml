@@ -33,6 +33,7 @@ gpui-base = { git = "https://github.com/longbridge/gpui-component.git", rev = "5
 gpui-component = { git = "https://github.com/longbridge/gpui-component.git", rev = "5e5a1a304b2a5a3d725c03b8759e9ba2b4ad58b3" }
 gpui_platform = { git = "https://github.com/zed-industries/zed", features = ["font-kit"] }
 ignore = { version = "=0.4.33", default-features = false }
+notify = { version = "=8.2.0", default-features = false, features = ["macos_fsevent"] }
 objc2 = { version = "=0.6.4", default-features = false, features = ["std"] }
 objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["NSAlert", "NSApplication", "NSButton", "NSControl", "NSResponder", "NSView"] }
 objc2-foundation = { version = "=0.3.2", default-features = false, features = ["NSString"] }

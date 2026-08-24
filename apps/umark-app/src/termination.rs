@@ -133,8 +133,47 @@ enum CoordinatorPhase {
     Discarding,
     EnsuringRecovery,
     Flushing,
+    StoppingFileWatcher,
+    FlushingAfterFileWatcher,
     ReplyingAllow,
     ReplyingCancel,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum FinalFlushStage {
+    BeforeFileWatcher,
+    AfterFileWatcher,
+}
+
+impl FinalFlushStage {
+    const fn phase(self) -> CoordinatorPhase {
+        match self {
+            Self::BeforeFileWatcher => CoordinatorPhase::Flushing,
+            Self::AfterFileWatcher => CoordinatorPhase::FlushingAfterFileWatcher,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum FileWatchShutdownLifecycle {
+    NotStarted,
+    InFlight {
+        request_epoch: u64,
+    },
+    Completed,
+    Failed {
+        request_epoch: u64,
+        diagnostic: String,
+        late_completion: Option<Result<(), String>>,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum FileWatchShutdownCompletion {
+    CurrentSucceeded,
+    CurrentFailed(String),
+    StaleObserved,
+    Ignored,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -218,6 +257,8 @@ enum FinalFlushRetryReason {
 #[derive(Debug)]
 enum FinalFlushCompletion {
     RetryLatest(FinalFlushRetryReason),
+    BeginFileWatchShutdown,
+    Allow,
     Prepared(RequestPreparation),
 }
 
@@ -226,6 +267,12 @@ enum RootAvailability {
     Ready,
     StartupWithoutShell,
     LostAfterAttachment,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum FileWatchShutdownRootAvailability {
+    Reachable,
+    AlreadyReleased,
 }
 
 /// Application-level owner of one native termination decision at a time.
@@ -241,6 +288,8 @@ pub(crate) struct ApplicationTerminationCoordinator {
     active_automatic_phase_deadline: Option<AutomaticPhaseDeadlineTicket>,
     handler_panic_recovery_reported: bool,
     reconcile_scheduled: bool,
+    file_watch_shutdown_failed: bool,
+    file_watch_shutdown_lifecycle: FileWatchShutdownLifecycle,
     _shell_subscription: Option<Subscription>,
 }
 
@@ -258,6 +307,8 @@ impl ApplicationTerminationCoordinator {
             active_automatic_phase_deadline: None,
             handler_panic_recovery_reported: false,
             reconcile_scheduled: false,
+            file_watch_shutdown_failed: false,
+            file_watch_shutdown_lifecycle: FileWatchShutdownLifecycle::NotStarted,
             _shell_subscription: None,
         }
     }
@@ -375,6 +426,12 @@ impl ApplicationTerminationCoordinator {
 
         self.active_automatic_phase_deadline = None;
         self.reconcile_scheduled = false;
+        if self.phase == CoordinatorPhase::StoppingFileWatcher {
+            // The service has already been moved out of the shell. If its
+            // background join stalls, cancellation must not re-enable real
+            // file editing without external-change protection.
+            self.file_watch_shutdown_failed = true;
+        }
         self.fail_closed(format!(
             "Application termination was cancelled because automatic work exceeded {} seconds while the coordinator was {:?}.",
             NATIVE_TERMINATION_AUTOMATIC_PHASE_TIMEOUT.as_secs(),
@@ -407,6 +464,11 @@ impl ApplicationTerminationCoordinator {
                 "Application termination request identity was exhausted; restart Umark before trying to quit again.",
             );
         };
+        let shutdown_block =
+            file_watch_shutdown_retry_diagnostic(&self.file_watch_shutdown_lifecycle);
+        if let Some(diagnostic) = shutdown_block {
+            return self.fail_closed(diagnostic);
+        }
 
         let upgraded_root = self.root.as_ref().and_then(WeakEntity::upgrade);
         let root = match root_availability(self.ever_attached, upgraded_root.is_some()) {
@@ -752,6 +814,14 @@ impl ApplicationTerminationCoordinator {
     }
 
     fn begin_final_flush(&mut self, cx: &mut Context<Self>) -> RequestPreparation {
+        self.begin_final_flush_stage(FinalFlushStage::BeforeFileWatcher, cx)
+    }
+
+    fn begin_final_flush_stage(
+        &mut self,
+        stage: FinalFlushStage,
+        cx: &mut Context<Self>,
+    ) -> RequestPreparation {
         if let Err(error) = self.ensure_automatic_phase_deadline(cx) {
             return self.fail_closed(error);
         }
@@ -786,7 +856,7 @@ impl ApplicationTerminationCoordinator {
             Err(error) => return self.fail_flush(error),
         };
 
-        self.transition(CoordinatorPhase::Flushing);
+        self.transition(stage.phase());
         let persistence_for_acceptance = persistence.clone();
         cx.spawn(async move |this, cx| {
             let result = flush.await;
@@ -798,15 +868,15 @@ impl ApplicationTerminationCoordinator {
             };
             let preparation = match this.update(cx, |coordinator, cx| {
                 if !coordinator.request_epoch_is_current(request_epoch)
-                    || coordinator.phase != CoordinatorPhase::Flushing
+                    || coordinator.phase != stage.phase()
                 {
                     eprintln!(
-                        "Umark termination: ignored final-flush completion for stale request epoch {request_epoch}"
+                        "Umark termination: ignored {stage:?} final-flush completion for stale request epoch {request_epoch}"
                     );
                     return RequestPreparation::None;
                 }
                 match coordinator
-                    .handle_final_flush_completion(result, flush_outcome_is_current)
+                    .handle_final_flush_completion(stage, result, flush_outcome_is_current)
                 {
                     FinalFlushCompletion::RetryLatest(reason) => {
                         match reason {
@@ -822,7 +892,14 @@ impl ApplicationTerminationCoordinator {
                                 "Umark termination: the final application-state outcome was superseded by newer state or restore progress; recapturing and retrying the latest snapshot"
                             ),
                         }
-                        coordinator.begin_final_flush(cx)
+                        coordinator.begin_final_flush_stage(stage, cx)
+                    }
+                    FinalFlushCompletion::BeginFileWatchShutdown => {
+                        coordinator.begin_file_watch_shutdown(cx)
+                    }
+                    FinalFlushCompletion::Allow => {
+                        coordinator.transition(CoordinatorPhase::ReplyingAllow);
+                        RequestPreparation::NativeEffect(NativeEffect::Allow)
                     }
                     FinalFlushCompletion::Prepared(preparation) => preparation,
                 }
@@ -843,6 +920,7 @@ impl ApplicationTerminationCoordinator {
 
     fn handle_final_flush_completion(
         &mut self,
+        stage: FinalFlushStage,
         result: Result<FinalFlushOutcome, FinalFlushError>,
         flush_outcome_is_current: bool,
     ) -> FinalFlushCompletion {
@@ -865,12 +943,189 @@ impl ApplicationTerminationCoordinator {
                         "Umark termination: final flush safely preserved the existing application state ({reason:?})"
                     ),
                 }
-                self.transition(CoordinatorPhase::ReplyingAllow);
-                FinalFlushCompletion::Prepared(RequestPreparation::NativeEffect(
-                    NativeEffect::Allow,
-                ))
+                match stage {
+                    FinalFlushStage::BeforeFileWatcher => {
+                        FinalFlushCompletion::BeginFileWatchShutdown
+                    }
+                    FinalFlushStage::AfterFileWatcher
+                        if self.file_watch_shutdown_lifecycle
+                            == FileWatchShutdownLifecycle::Completed =>
+                    {
+                        FinalFlushCompletion::Allow
+                    }
+                    FinalFlushStage::AfterFileWatcher => {
+                        FinalFlushCompletion::Prepared(self.fail_closed(
+                            "The post-watcher final state flush completed without a verified watcher shutdown barrier.",
+                        ))
+                    }
+                }
             }
             Err(error) => FinalFlushCompletion::Prepared(self.fail_flush(error)),
+        }
+    }
+
+    fn begin_file_watch_shutdown(&mut self, cx: &mut Context<Self>) -> RequestPreparation {
+        if let Err(error) = self.ensure_automatic_phase_deadline(cx) {
+            return self.fail_closed(error);
+        }
+        let Some(request_epoch) = self.active_request_epoch else {
+            return self.fail_closed(
+                "Native file-watcher shutdown was started without an active termination request.",
+            );
+        };
+        match &self.file_watch_shutdown_lifecycle {
+            FileWatchShutdownLifecycle::NotStarted => {}
+            FileWatchShutdownLifecycle::Completed => {
+                eprintln!(
+                    "Umark termination: native file watcher was already stopped; recapturing final state before allowing termination"
+                );
+                return self.begin_final_flush_stage(FinalFlushStage::AfterFileWatcher, cx);
+            }
+            FileWatchShutdownLifecycle::InFlight { .. } => {
+                return self.fail_closed(
+                    "Native file-watcher shutdown is already in flight; termination remains fail-closed.",
+                );
+            }
+            FileWatchShutdownLifecycle::Failed { diagnostic, .. } => {
+                let diagnostic = diagnostic.clone();
+                return self.fail_closed(format!(
+                    "Native file-watcher shutdown previously failed; termination remains fail-closed: {diagnostic}"
+                ));
+            }
+        }
+        self.transition(CoordinatorPhase::StoppingFileWatcher);
+        let upgraded_root = self.root.as_ref().and_then(WeakEntity::upgrade);
+        let root = match file_watch_shutdown_root_availability(upgraded_root.is_some()) {
+            FileWatchShutdownRootAvailability::Reachable => {
+                let Some(root) = upgraded_root else {
+                    return self.fail_closed(
+                        "Native file-watcher shutdown root availability changed unexpectedly.",
+                    );
+                };
+                root
+            }
+            FileWatchShutdownRootAvailability::AlreadyReleased => {
+                eprintln!(
+                    "Umark termination: the shell was already released, so no reachable native file watcher remains to stop"
+                );
+                self.file_watch_shutdown_lifecycle = FileWatchShutdownLifecycle::Completed;
+                return self.begin_final_flush_stage(FinalFlushStage::AfterFileWatcher, cx);
+            }
+        };
+        // This is the only call site that commits the one-way watcher handoff.
+        // It is reached only after the accepted first final-state flush, so
+        // Cancel and every earlier denial leave the watcher running.
+        let shutdown_job = root.update(cx, |root, _| root.take_file_watch_shutdown_job());
+        let Some(shutdown_job) = shutdown_job else {
+            eprintln!(
+                "Umark termination: no active native file watcher required background shutdown"
+            );
+            self.file_watch_shutdown_lifecycle = FileWatchShutdownLifecycle::Completed;
+            return self.begin_final_flush_stage(FinalFlushStage::AfterFileWatcher, cx);
+        };
+
+        self.file_watch_shutdown_lifecycle = FileWatchShutdownLifecycle::InFlight { request_epoch };
+
+        eprintln!(
+            "Umark termination: stopping and joining the native file watcher on the background executor"
+        );
+        let shutdown_task = cx.background_executor().spawn(async move {
+            catch_unwind(AssertUnwindSafe(|| shutdown_job.run())).unwrap_or_else(|_| {
+                Err(String::from(
+                    "the native file-watcher shutdown worker panicked",
+                ))
+            })
+        });
+        cx.spawn(async move |this, cx| {
+            let result = shutdown_task.await;
+            let preparation = match this.update(cx, |coordinator, cx| {
+                match coordinator.record_file_watch_shutdown_completion(request_epoch, result) {
+                    FileWatchShutdownCompletion::CurrentSucceeded => coordinator
+                        .begin_final_flush_stage(FinalFlushStage::AfterFileWatcher, cx),
+                    FileWatchShutdownCompletion::CurrentFailed(error) => {
+                        coordinator.file_watch_shutdown_failed = true;
+                        coordinator.fail_closed(format!(
+                            "Application termination was cancelled because the native file watcher could not stop cleanly: {error}"
+                        ))
+                    }
+                    FileWatchShutdownCompletion::StaleObserved => {
+                        eprintln!(
+                            "Umark termination: recorded a stale native file-watcher shutdown completion for request epoch {request_epoch} without issuing another native reply"
+                        );
+                        RequestPreparation::None
+                    }
+                    FileWatchShutdownCompletion::Ignored => {
+                        eprintln!(
+                            "Umark termination: ignored a duplicate or foreign native file-watcher shutdown completion for request epoch {request_epoch}"
+                        );
+                        RequestPreparation::None
+                    }
+                }
+            }) {
+                Ok(preparation) => preparation,
+                Err(error) => RequestPreparation::NativeEffect(NativeEffect::Deny {
+                    diagnostic: Some(format!(
+                        "The termination coordinator was released during native file-watcher shutdown: {error}"
+                    )),
+                    conflict: None,
+                }),
+            };
+            execute_request_preparation_weak(&this, preparation, cx);
+        })
+        .detach();
+        RequestPreparation::None
+    }
+
+    fn record_file_watch_shutdown_completion(
+        &mut self,
+        request_epoch: u64,
+        result: Result<(), String>,
+    ) -> FileWatchShutdownCompletion {
+        let current = self.request_epoch_is_current(request_epoch)
+            && self.phase == CoordinatorPhase::StoppingFileWatcher;
+        match self.file_watch_shutdown_lifecycle.clone() {
+            FileWatchShutdownLifecycle::InFlight {
+                request_epoch: expected,
+            } if expected == request_epoch => match result {
+                Ok(()) => {
+                    self.file_watch_shutdown_lifecycle = FileWatchShutdownLifecycle::Completed;
+                    eprintln!("Umark termination: native file watcher completed stop/join");
+                    if current {
+                        FileWatchShutdownCompletion::CurrentSucceeded
+                    } else {
+                        FileWatchShutdownCompletion::StaleObserved
+                    }
+                }
+                Err(error) => {
+                    let diagnostic = format!("native file-watcher stop/join failed: {error}");
+                    self.file_watch_shutdown_lifecycle = FileWatchShutdownLifecycle::Failed {
+                        request_epoch,
+                        diagnostic: diagnostic.clone(),
+                        late_completion: Some(Err(error.clone())),
+                    };
+                    if current {
+                        FileWatchShutdownCompletion::CurrentFailed(error)
+                    } else {
+                        FileWatchShutdownCompletion::StaleObserved
+                    }
+                }
+            },
+            FileWatchShutdownLifecycle::Failed {
+                request_epoch: expected,
+                diagnostic,
+                late_completion: None,
+            } if expected == request_epoch => {
+                self.file_watch_shutdown_lifecycle = FileWatchShutdownLifecycle::Failed {
+                    request_epoch,
+                    diagnostic,
+                    late_completion: Some(result),
+                };
+                FileWatchShutdownCompletion::StaleObserved
+            }
+            FileWatchShutdownLifecycle::NotStarted
+            | FileWatchShutdownLifecycle::InFlight { .. }
+            | FileWatchShutdownLifecycle::Completed
+            | FileWatchShutdownLifecycle::Failed { .. } => FileWatchShutdownCompletion::Ignored,
         }
     }
 
@@ -889,11 +1144,45 @@ impl ApplicationTerminationCoordinator {
         diagnostic: impl Into<String>,
         conflict: Option<TerminationDocumentSummary>,
     ) -> RequestPreparation {
+        let diagnostic = diagnostic.into();
+        self.poison_file_watch_shutdown_after_handoff(&diagnostic);
         self.transition(CoordinatorPhase::ReplyingCancel);
         RequestPreparation::NativeEffect(NativeEffect::Deny {
-            diagnostic: Some(diagnostic.into()),
+            diagnostic: Some(diagnostic),
             conflict,
         })
+    }
+
+    fn poison_file_watch_shutdown_after_handoff(&mut self, diagnostic: &str) {
+        let replacement = match self.file_watch_shutdown_lifecycle.clone() {
+            FileWatchShutdownLifecycle::NotStarted => None,
+            FileWatchShutdownLifecycle::InFlight { request_epoch } => {
+                Some(FileWatchShutdownLifecycle::Failed {
+                    request_epoch,
+                    diagnostic: diagnostic.to_owned(),
+                    late_completion: None,
+                })
+            }
+            FileWatchShutdownLifecycle::Completed => Some(FileWatchShutdownLifecycle::Failed {
+                request_epoch: self.active_request_epoch.unwrap_or(self.last_request_epoch),
+                diagnostic: diagnostic.to_owned(),
+                late_completion: Some(Ok(())),
+            }),
+            FileWatchShutdownLifecycle::Failed { .. } => None,
+        };
+        if let Some(replacement) = replacement {
+            self.file_watch_shutdown_lifecycle = replacement;
+        }
+        if !matches!(
+            self.file_watch_shutdown_lifecycle,
+            FileWatchShutdownLifecycle::NotStarted
+        ) {
+            // A watcher owner has already crossed the one-way shell handoff.
+            // If AppKit keeps the process alive, real-file editing must remain
+            // disabled because native external-change protection cannot be
+            // reconstructed safely.
+            self.file_watch_shutdown_failed = true;
+        }
     }
 
     fn on_shell_event(&mut self, event: UmarkShellEvent, cx: &mut Context<Self>) {
@@ -950,9 +1239,25 @@ impl ApplicationTerminationCoordinator {
         self.active_request_epoch = None;
         let root = self.root.as_ref().and_then(WeakEntity::upgrade);
         if let Some(root) = root {
+            let diagnostic_for_resume = if self.file_watch_shutdown_failed {
+                self.file_watch_shutdown_failed = false;
+                root.update(cx, |root, cx| {
+                    root.disable_safe_termination_editing(
+                        diagnostic.clone().unwrap_or_else(|| {
+                            String::from(
+                                "Editing was disabled because the native file watcher did not stop cleanly during a cancelled application termination.",
+                            )
+                        }),
+                        cx,
+                    );
+                });
+                None
+            } else {
+                diagnostic.clone()
+            };
             self.resume_after_native_cancellation(
                 &root,
-                diagnostic.clone(),
+                diagnostic_for_resume,
                 "termination denial",
                 cx,
             );
@@ -1296,6 +1601,18 @@ fn request_is_duplicate(phase: CoordinatorPhase) -> bool {
     phase != CoordinatorPhase::Idle
 }
 
+fn file_watch_shutdown_retry_diagnostic(lifecycle: &FileWatchShutdownLifecycle) -> Option<String> {
+    match lifecycle {
+        FileWatchShutdownLifecycle::InFlight { .. } => Some(String::from(
+            "Application termination remains fail-closed because the previous native file-watcher shutdown has not completed.",
+        )),
+        FileWatchShutdownLifecycle::Failed { diagnostic, .. } => Some(format!(
+            "Application termination remains fail-closed after a previous native file-watcher shutdown failure: {diagnostic}"
+        )),
+        FileWatchShutdownLifecycle::NotStarted | FileWatchShutdownLifecycle::Completed => None,
+    }
+}
+
 const fn phase_uses_automatic_deadline(phase: CoordinatorPhase) -> bool {
     matches!(
         phase,
@@ -1304,6 +1621,8 @@ const fn phase_uses_automatic_deadline(phase: CoordinatorPhase) -> bool {
             | CoordinatorPhase::Discarding
             | CoordinatorPhase::EnsuringRecovery
             | CoordinatorPhase::Flushing
+            | CoordinatorPhase::StoppingFileWatcher
+            | CoordinatorPhase::FlushingAfterFileWatcher
     )
 }
 
@@ -1312,6 +1631,16 @@ const fn root_availability(ever_attached: bool, root_available: bool) -> RootAva
         (true, true) => RootAvailability::Ready,
         (false, _) => RootAvailability::StartupWithoutShell,
         (true, false) => RootAvailability::LostAfterAttachment,
+    }
+}
+
+const fn file_watch_shutdown_root_availability(
+    root_available: bool,
+) -> FileWatchShutdownRootAvailability {
+    if root_available {
+        FileWatchShutdownRootAvailability::Reachable
+    } else {
+        FileWatchShutdownRootAvailability::AlreadyReleased
     }
 }
 
@@ -1346,12 +1675,14 @@ const fn blocking_state_description(state: BlockingDocumentState) -> &'static st
 mod tests {
     use super::{
         AcceptedFinalFlush, ApplicationTerminationCoordinator, AutomaticPhaseDeadlineTicket,
-        BlockingDocumentState, CoordinatorPhase, FinalFlushCompletion, FinalFlushRetryReason,
-        FlushAvailability, InitialReviewPlan, NativeEffect, RequestPreparation, RootAvailability,
-        SaveAllPlan, application_handler_panicked, blocking_state_description,
-        classify_accepted_final_flush, flush_availability, phase_uses_automatic_deadline,
-        plan_dont_save, plan_initial_review, plan_save_all, request_is_duplicate,
-        root_availability,
+        BlockingDocumentState, CoordinatorPhase, FileWatchShutdownCompletion,
+        FileWatchShutdownLifecycle, FileWatchShutdownRootAvailability, FinalFlushCompletion,
+        FinalFlushRetryReason, FinalFlushStage, FlushAvailability, InitialReviewPlan, NativeEffect,
+        RequestPreparation, RootAvailability, SaveAllPlan, application_handler_panicked,
+        blocking_state_description, classify_accepted_final_flush,
+        file_watch_shutdown_retry_diagnostic, file_watch_shutdown_root_availability,
+        flush_availability, phase_uses_automatic_deadline, plan_dont_save, plan_initial_review,
+        plan_save_all, request_is_duplicate, root_availability,
     };
     use crate::app_model::ApplicationStateWriteCoordinator;
     use crate::persistence::{FinalFlushError, FinalFlushOutcome, FinalFlushPreservationReason};
@@ -1593,6 +1924,8 @@ mod tests {
             CoordinatorPhase::Discarding,
             CoordinatorPhase::EnsuringRecovery,
             CoordinatorPhase::Flushing,
+            CoordinatorPhase::StoppingFileWatcher,
+            CoordinatorPhase::FlushingAfterFileWatcher,
             CoordinatorPhase::ReplyingAllow,
             CoordinatorPhase::ReplyingCancel,
         ] {
@@ -1608,6 +1941,8 @@ mod tests {
             CoordinatorPhase::Discarding,
             CoordinatorPhase::EnsuringRecovery,
             CoordinatorPhase::Flushing,
+            CoordinatorPhase::StoppingFileWatcher,
+            CoordinatorPhase::FlushingAfterFileWatcher,
         ] {
             assert!(phase_uses_automatic_deadline(phase));
         }
@@ -1638,6 +1973,7 @@ mod tests {
         let first = coordinator.handle_automatic_phase_timeout(ticket);
 
         assert_eq!(coordinator.phase, CoordinatorPhase::ReplyingCancel);
+        assert!(!coordinator.file_watch_shutdown_failed);
         assert_eq!(coordinator.active_automatic_phase_deadline, None);
         assert!(!coordinator.reconcile_scheduled);
         assert!(matches!(
@@ -1651,6 +1987,32 @@ mod tests {
         let duplicate = coordinator.handle_automatic_phase_timeout(ticket);
         assert!(matches!(duplicate, RequestPreparation::None));
         assert_eq!(coordinator.phase, CoordinatorPhase::ReplyingCancel);
+    }
+
+    #[test]
+    fn watcher_shutdown_timeout_cancels_and_keeps_real_file_editing_fail_closed() {
+        let ticket = AutomaticPhaseDeadlineTicket {
+            request_epoch: 8,
+            generation: 4,
+        };
+        let mut coordinator = ApplicationTerminationCoordinator::new();
+        coordinator.last_request_epoch = ticket.request_epoch;
+        coordinator.active_request_epoch = Some(ticket.request_epoch);
+        coordinator.last_deadline_generation = ticket.generation;
+        coordinator.active_automatic_phase_deadline = Some(ticket);
+        coordinator.phase = CoordinatorPhase::StoppingFileWatcher;
+
+        let preparation = coordinator.handle_automatic_phase_timeout(ticket);
+
+        assert_eq!(coordinator.phase, CoordinatorPhase::ReplyingCancel);
+        assert!(coordinator.file_watch_shutdown_failed);
+        assert!(matches!(
+            preparation,
+            RequestPreparation::NativeEffect(NativeEffect::Deny {
+                diagnostic: Some(message),
+                conflict: None,
+            }) if message.contains("StoppingFileWatcher")
+        ));
     }
 
     #[test]
@@ -1733,6 +2095,18 @@ mod tests {
     }
 
     #[test]
+    fn released_shell_has_no_reachable_watcher_to_join_during_final_shutdown() {
+        assert_eq!(
+            file_watch_shutdown_root_availability(false),
+            FileWatchShutdownRootAvailability::AlreadyReleased
+        );
+        assert_eq!(
+            file_watch_shutdown_root_availability(true),
+            FileWatchShutdownRootAvailability::Reachable
+        );
+    }
+
+    #[test]
     fn attached_shell_without_persistence_fails_closed() {
         assert_eq!(
             flush_availability(true, false),
@@ -1778,7 +2152,7 @@ mod tests {
     }
 
     #[test]
-    fn stale_final_flush_retries_latest_generation_then_allows() {
+    fn stale_final_flush_retries_latest_generation_then_starts_watcher_shutdown() {
         let path = PathBuf::from("state.json");
         let mut writer = ApplicationStateWriteCoordinator::new(path.clone());
         let stale = writer
@@ -1791,6 +2165,7 @@ mod tests {
         coordinator.phase = CoordinatorPhase::Flushing;
 
         let first = coordinator.handle_final_flush_completion(
+            FinalFlushStage::BeforeFileWatcher,
             Err(FinalFlushError::Stale {
                 generation: stale.generation(),
                 latest: latest.generation(),
@@ -1807,6 +2182,7 @@ mod tests {
         assert_eq!(coordinator.phase, CoordinatorPhase::Flushing);
 
         let second = coordinator.handle_final_flush_completion(
+            FinalFlushStage::BeforeFileWatcher,
             Ok(FinalFlushOutcome::Committed {
                 generation: latest.generation(),
                 path,
@@ -1816,9 +2192,9 @@ mod tests {
 
         assert!(matches!(
             second,
-            FinalFlushCompletion::Prepared(RequestPreparation::NativeEffect(NativeEffect::Allow))
+            FinalFlushCompletion::BeginFileWatchShutdown
         ));
-        assert_eq!(coordinator.phase, CoordinatorPhase::ReplyingAllow);
+        assert_eq!(coordinator.phase, CoordinatorPhase::Flushing);
     }
 
     #[test]
@@ -1836,6 +2212,7 @@ mod tests {
 
         for _ in 0..2 {
             let completion = coordinator.handle_final_flush_completion(
+                FinalFlushStage::BeforeFileWatcher,
                 Ok(FinalFlushOutcome::Committed {
                     generation: old.generation(),
                     path: path.clone(),
@@ -1850,6 +2227,7 @@ mod tests {
         }
 
         let completion = coordinator.handle_final_flush_completion(
+            FinalFlushStage::BeforeFileWatcher,
             Ok(FinalFlushOutcome::Committed {
                 generation: latest.generation(),
                 path,
@@ -1858,9 +2236,175 @@ mod tests {
         );
         assert!(matches!(
             completion,
-            FinalFlushCompletion::Prepared(RequestPreparation::NativeEffect(NativeEffect::Allow))
+            FinalFlushCompletion::BeginFileWatchShutdown
         ));
-        assert_eq!(coordinator.phase, CoordinatorPhase::ReplyingAllow);
+        assert_eq!(coordinator.phase, CoordinatorPhase::Flushing);
+    }
+
+    #[test]
+    fn watcher_shutdown_success_requires_a_second_current_flush_before_native_allow() {
+        let mut coordinator = ApplicationTerminationCoordinator::new();
+        coordinator.last_request_epoch = 7;
+        coordinator.active_request_epoch = Some(7);
+        coordinator.phase = CoordinatorPhase::StoppingFileWatcher;
+        coordinator.file_watch_shutdown_lifecycle =
+            FileWatchShutdownLifecycle::InFlight { request_epoch: 7 };
+
+        let completion = coordinator.record_file_watch_shutdown_completion(7, Ok(()));
+
+        assert_eq!(completion, FileWatchShutdownCompletion::CurrentSucceeded);
+        assert_eq!(coordinator.phase, CoordinatorPhase::StoppingFileWatcher);
+        assert_eq!(
+            coordinator.file_watch_shutdown_lifecycle,
+            FileWatchShutdownLifecycle::Completed
+        );
+        assert!(!coordinator.file_watch_shutdown_failed);
+
+        let path = PathBuf::from("state.json");
+        let mut writer = ApplicationStateWriteCoordinator::new(path.clone());
+        let latest = writer
+            .prepare(b"post-watcher snapshot".to_vec())
+            .unwrap_or_else(|error| panic!("post-watcher generation should prepare: {error}"));
+        let flush = coordinator.handle_final_flush_completion(
+            FinalFlushStage::AfterFileWatcher,
+            Ok(FinalFlushOutcome::Committed {
+                generation: latest.generation(),
+                path,
+            }),
+            true,
+        );
+        assert!(matches!(flush, FinalFlushCompletion::Allow));
+    }
+
+    #[test]
+    fn watcher_shutdown_failure_is_terminal_and_blocks_later_quit() {
+        let mut coordinator = ApplicationTerminationCoordinator::new();
+        coordinator.last_request_epoch = 11;
+        coordinator.active_request_epoch = Some(11);
+        coordinator.phase = CoordinatorPhase::StoppingFileWatcher;
+        coordinator.file_watch_shutdown_lifecycle =
+            FileWatchShutdownLifecycle::InFlight { request_epoch: 11 };
+
+        let completion = coordinator.record_file_watch_shutdown_completion(
+            11,
+            Err(String::from("intentional stop failure")),
+        );
+
+        assert!(matches!(
+            completion,
+            FileWatchShutdownCompletion::CurrentFailed(message)
+                if message.contains("intentional stop failure")
+        ));
+        assert!(matches!(
+            coordinator.file_watch_shutdown_lifecycle,
+            FileWatchShutdownLifecycle::Failed { .. }
+        ));
+        assert!(
+            file_watch_shutdown_retry_diagnostic(&coordinator.file_watch_shutdown_lifecycle)
+                .is_some_and(|message| message.contains("intentional stop failure"))
+        );
+    }
+
+    #[test]
+    fn watcher_shutdown_timeout_stays_failed_after_a_late_success_without_second_reply() {
+        let ticket = AutomaticPhaseDeadlineTicket {
+            request_epoch: 19,
+            generation: 5,
+        };
+        let mut coordinator = ApplicationTerminationCoordinator::new();
+        coordinator.last_request_epoch = ticket.request_epoch;
+        coordinator.active_request_epoch = Some(ticket.request_epoch);
+        coordinator.last_deadline_generation = ticket.generation;
+        coordinator.active_automatic_phase_deadline = Some(ticket);
+        coordinator.phase = CoordinatorPhase::StoppingFileWatcher;
+        coordinator.file_watch_shutdown_lifecycle = FileWatchShutdownLifecycle::InFlight {
+            request_epoch: ticket.request_epoch,
+        };
+
+        let timeout = coordinator.handle_automatic_phase_timeout(ticket);
+        assert!(matches!(
+            timeout,
+            RequestPreparation::NativeEffect(NativeEffect::Deny { .. })
+        ));
+        assert!(matches!(
+            coordinator.file_watch_shutdown_lifecycle,
+            FileWatchShutdownLifecycle::Failed {
+                request_epoch: 19,
+                late_completion: None,
+                ..
+            }
+        ));
+
+        coordinator.active_request_epoch = None;
+        coordinator.phase = CoordinatorPhase::Idle;
+        assert_eq!(
+            coordinator.record_file_watch_shutdown_completion(19, Ok(())),
+            FileWatchShutdownCompletion::StaleObserved
+        );
+        assert!(matches!(
+            coordinator.file_watch_shutdown_lifecycle,
+            FileWatchShutdownLifecycle::Failed {
+                request_epoch: 19,
+                late_completion: Some(Ok(())),
+                ..
+            }
+        ));
+        assert!(
+            file_watch_shutdown_retry_diagnostic(&coordinator.file_watch_shutdown_lifecycle)
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn failure_before_watcher_handoff_does_not_poison_a_cancelled_request() {
+        let mut coordinator = ApplicationTerminationCoordinator::new();
+        coordinator.last_request_epoch = 23;
+        coordinator.active_request_epoch = Some(23);
+        coordinator.phase = CoordinatorPhase::Flushing;
+
+        let preparation = coordinator.fail_flush(FinalFlushError::SnapshotSerialization(
+            anyhow::anyhow!("intentional pre-handoff failure"),
+        ));
+
+        assert!(matches!(
+            preparation,
+            RequestPreparation::NativeEffect(NativeEffect::Deny { .. })
+        ));
+        assert_eq!(
+            coordinator.file_watch_shutdown_lifecycle,
+            FileWatchShutdownLifecycle::NotStarted
+        );
+        assert!(!coordinator.file_watch_shutdown_failed);
+    }
+
+    #[test]
+    fn post_watcher_flush_cannot_allow_without_completed_barrier() {
+        let path = PathBuf::from("state.json");
+        let mut writer = ApplicationStateWriteCoordinator::new(path.clone());
+        let latest = writer
+            .prepare(b"post-watcher snapshot".to_vec())
+            .unwrap_or_else(|error| panic!("post-watcher generation should prepare: {error}"));
+        let mut coordinator = ApplicationTerminationCoordinator::new();
+        coordinator.last_request_epoch = 29;
+        coordinator.active_request_epoch = Some(29);
+        coordinator.phase = CoordinatorPhase::FlushingAfterFileWatcher;
+
+        let completion = coordinator.handle_final_flush_completion(
+            FinalFlushStage::AfterFileWatcher,
+            Ok(FinalFlushOutcome::Committed {
+                generation: latest.generation(),
+                path,
+            }),
+            true,
+        );
+
+        assert!(matches!(
+            completion,
+            FinalFlushCompletion::Prepared(RequestPreparation::NativeEffect(
+                NativeEffect::Deny { .. }
+            ))
+        ));
+        assert_eq!(coordinator.phase, CoordinatorPhase::ReplyingCancel);
     }
 
     #[test]

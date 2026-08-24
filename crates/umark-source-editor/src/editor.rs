@@ -779,6 +779,33 @@ impl SourceEditor {
         cx.notify();
     }
 
+    /// Rebinds editor-derived state after the shared document was reloaded.
+    ///
+    /// An external reload deliberately gives the `DocumentBuffer` a new
+    /// document identity while retaining this editor entity. Syntax and search
+    /// coordinators are identity-bound, so they must be recreated before new
+    /// snapshots are scheduled. The caller supplies the document core's
+    /// directional, UTF-8-boundary-safe selection suggestion.
+    pub fn sync_after_document_reload(&mut self, selection: Selection, cx: &mut Context<Self>) {
+        let revision = self.document.read(cx).revision();
+        self.state.selection = selection;
+        self.state.desired_visual_x = None;
+        self.drag_anchor = None;
+        self.syntax = SyntaxCoordinator::new();
+        self.search = SearchCoordinator::new();
+        self.invalidate_layout();
+        self.state.last_layout_revision = revision;
+        self.state.clear_error();
+        cx.emit(SourceEditorEvent::SelectionChanged { selection });
+        cx.emit(SourceEditorEvent::RequestRevealSelection);
+        self.schedule_highlight(cx);
+        if self.find_open && !self.find_query.is_empty() {
+            let needle = self.find_query.as_str().to_string();
+            self.set_find_query(&needle, cx);
+        }
+        cx.notify();
+    }
+
     /// Drops laid-out lines so the next frame replans against the current
     /// revision. Cached shaped lines are keyed by revision and evicted
     /// lazily; an explicit clear keeps memory bounded across large jumps.

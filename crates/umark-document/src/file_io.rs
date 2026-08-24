@@ -109,16 +109,17 @@ pub struct LoadedDocument {
 }
 
 impl LoadedDocument {
+    pub(crate) const fn from_parts(document: DocumentBuffer, file_revision: FileRevision) -> Self {
+        Self {
+            document,
+            file_revision,
+        }
+    }
+
     /// Borrows the decoded document.
     #[must_use]
     pub const fn document(&self) -> &DocumentBuffer {
         &self.document
-    }
-
-    /// Mutably borrows the decoded document.
-    #[must_use]
-    pub const fn document_mut(&mut self) -> &mut DocumentBuffer {
-        &mut self.document
     }
 
     /// Returns the exact source byte identity.
@@ -352,10 +353,10 @@ pub fn load_utf8_file_blocking(path: &Path) -> Result<LoadedDocument, FileIoErro
         detect_preferred_line_ending(payload),
     );
 
-    Ok(LoadedDocument {
-        document: DocumentBuffer::from_text_with_metadata(text, metadata),
+    Ok(LoadedDocument::from_parts(
+        DocumentBuffer::from_text_with_metadata(text, metadata),
         file_revision,
-    })
+    ))
 }
 
 /// Reads the exact byte identity of a regular file.
@@ -363,7 +364,36 @@ pub fn load_utf8_file_blocking(path: &Path) -> Result<LoadedDocument, FileIoErro
 /// The hash includes every byte, including a UTF-8 BOM. This function blocks
 /// on disk I/O and must not run on the UI thread.
 pub fn read_file_revision_blocking(path: &Path) -> Result<FileRevision, FileIoError> {
-    let mut opened = open_regular_file_blocking(path)?;
+    read_file_revision_capped_blocking(path, u64::MAX)
+}
+
+/// Reads the exact byte identity of a regular file with an enforced byte cap.
+///
+/// The size bound is checked both against metadata from the opened handle and
+/// after every read from that same handle. A file that grows or is atomically
+/// replaced around path inspection therefore cannot bypass the cap and cause
+/// an unbounded hash operation. This function blocks on disk I/O and must not
+/// run on the UI thread.
+pub fn read_file_revision_capped_blocking(
+    path: &Path,
+    max_bytes: u64,
+) -> Result<FileRevision, FileIoError> {
+    let opened = open_regular_file_blocking(path)?;
+    read_opened_file_revision_capped_blocking(opened, path, max_bytes)
+}
+
+fn read_opened_file_revision_capped_blocking(
+    mut opened: OpenedRegularFile,
+    path: &Path,
+    max_bytes: u64,
+) -> Result<FileRevision, FileIoError> {
+    if opened.initial_metadata.len() > max_bytes {
+        return Err(FileIoError::FileTooLarge {
+            path: path.to_path_buf(),
+            actual_bytes: opened.initial_metadata.len(),
+            max_bytes,
+        });
+    }
     let mut hasher = Sha256::new();
     let mut byte_len = 0u64;
     let mut buffer = [0u8; COPY_BUFFER_LENGTH];
@@ -376,10 +406,17 @@ pub fn read_file_revision_blocking(path: &Path) -> Result<FileRevision, FileIoEr
         if count == 0 {
             break;
         }
-        hasher.update(&buffer[..count]);
         byte_len = byte_len
             .checked_add(count as u64)
             .ok_or_else(|| io_failure("count regular-file bytes", path, file_too_large_io()))?;
+        if byte_len > max_bytes {
+            return Err(FileIoError::FileTooLarge {
+                path: path.to_path_buf(),
+                actual_bytes: byte_len,
+                max_bytes,
+            });
+        }
+        hasher.update(&buffer[..count]);
     }
     opened.verify_stable(path)?;
 
@@ -981,7 +1018,7 @@ fn metadata_changed(before: &Metadata, after: &Metadata) -> bool {
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::io;
+    use std::io::{self, Write as _};
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -992,9 +1029,10 @@ mod tests {
 
     use super::{
         FileContentHash, FileIoError, MAX_UTF8_FILE_BYTES, SavePrecondition,
-        detect_preferred_line_ending, load_utf8_file_blocking, read_file_revision_blocking,
-        save_snapshot_atomic_blocking, validate_snapshot_physical_length,
-        write_file_atomic_blocking,
+        detect_preferred_line_ending, load_utf8_file_blocking, open_regular_file_blocking,
+        read_file_revision_blocking, read_file_revision_capped_blocking,
+        read_opened_file_revision_capped_blocking, save_snapshot_atomic_blocking,
+        validate_snapshot_physical_length, write_file_atomic_blocking,
     };
 
     static TEST_DIRECTORY_SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -1201,6 +1239,45 @@ mod tests {
             FileContentHash::from_bytes(*plain_revision.content_hash().as_bytes()),
             plain_revision.content_hash()
         );
+    }
+
+    #[test]
+    fn capped_revision_hash_rejects_growth_on_the_same_open_handle() {
+        let directory = TestDirectory::create("revision-cap-open-handle");
+        let path = directory.file("growing.md");
+        must_ok(fs::write(&path, b"tiny"));
+        let opened = must_ok(open_regular_file_blocking(&path));
+        let mut writer = must_ok(fs::OpenOptions::new().append(true).open(&path));
+        must_ok(writer.write_all(b"-grew-beyond-cap"));
+        must_ok(writer.flush());
+        drop(writer);
+
+        assert!(matches!(
+            read_opened_file_revision_capped_blocking(opened, &path, 4),
+            Err(FileIoError::FileTooLarge {
+                actual_bytes,
+                max_bytes: 4,
+                ..
+            }) if actual_bytes > 4
+        ));
+    }
+
+    #[test]
+    fn public_capped_revision_hash_rejects_oversized_sparse_file() {
+        let directory = TestDirectory::create("revision-cap-sparse");
+        let path = directory.file("oversized.md");
+        let file = must_ok(fs::File::create(&path));
+        must_ok(file.set_len(9));
+        drop(file);
+
+        assert!(matches!(
+            read_file_revision_capped_blocking(&path, 8),
+            Err(FileIoError::FileTooLarge {
+                actual_bytes: 9,
+                max_bytes: 8,
+                ..
+            })
+        ));
     }
 
     #[test]

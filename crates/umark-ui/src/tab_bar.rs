@@ -14,7 +14,7 @@ use gpui_component::{
     menu::{ContextMenuExt as _, PopupMenuItem},
     tooltip::Tooltip,
 };
-use umark_workspace::DocumentPersistenceState;
+use umark_workspace::{DocumentPersistenceState, ExternalFileState};
 
 use crate::theme_adapter::ShellPalette;
 
@@ -36,6 +36,12 @@ pub enum DocumentTabVisualState {
     SaveFailed,
     /// Disk and memory both changed and require explicit user resolution.
     Conflict,
+    /// A clean document has newer bytes on disk and is being reconciled.
+    ChangedOnDisk,
+    /// The backing path disappeared while the tab remains open.
+    DeletedOnDisk,
+    /// The backing path cannot currently be inspected safely.
+    Inaccessible,
     /// File replacement succeeded but directory durability could not be proven.
     DurabilityUncertain,
     /// The file failed to load.
@@ -70,6 +76,28 @@ impl DocumentTabVisualState {
         }
     }
 
+    /// Maps persistence and watcher state to one honest tab indicator.
+    ///
+    /// Active save failures and dirty conflicts retain their stronger
+    /// persistence presentation. A clean session can still show a watched-file
+    /// change without pretending it has unsaved local edits.
+    #[must_use]
+    pub fn from_persistence_and_external(
+        persistence: &DocumentPersistenceState,
+        external: ExternalFileState,
+    ) -> Option<Self> {
+        let base = Self::from_persistence(persistence)?;
+        if base != Self::Clean {
+            return Some(base);
+        }
+        Some(match external {
+            ExternalFileState::InSync => Self::Clean,
+            ExternalFileState::ChangedOnDisk { .. } => Self::ChangedOnDisk,
+            ExternalFileState::DeletedOnDisk => Self::DeletedOnDisk,
+            ExternalFileState::Inaccessible => Self::Inaccessible,
+        })
+    }
+
     /// Returns stable, non-title status presentation for this state.
     ///
     /// Dirty state deliberately does not modify the filename with `*`; the
@@ -100,6 +128,18 @@ impl DocumentTabVisualState {
             Self::Conflict => DocumentTabStatusPresentation {
                 indicator: "!",
                 tooltip: "The file also changed on disk; resolve the conflict before saving",
+            },
+            Self::ChangedOnDisk => DocumentTabStatusPresentation {
+                indicator: "↻",
+                tooltip: "The file changed on disk and is being reconciled",
+            },
+            Self::DeletedOnDisk => DocumentTabStatusPresentation {
+                indicator: "!",
+                tooltip: "The file was deleted on disk",
+            },
+            Self::Inaccessible => DocumentTabStatusPresentation {
+                indicator: "!",
+                tooltip: "The file cannot currently be inspected",
             },
             Self::DurabilityUncertain => DocumentTabStatusPresentation {
                 indicator: "?",
@@ -255,7 +295,10 @@ pub fn render_document_tab(
                         DocumentTabVisualState::Dirty => palette.accent,
                         DocumentTabVisualState::SaveFailed
                         | DocumentTabVisualState::Conflict
+                        | DocumentTabVisualState::DeletedOnDisk
+                        | DocumentTabVisualState::Inaccessible
                         | DocumentTabVisualState::LoadFailed => palette.destructive,
+                        DocumentTabVisualState::ChangedOnDisk => palette.warning,
                         DocumentTabVisualState::DurabilityUncertain => palette.warning,
                         DocumentTabVisualState::Loading
                         | DocumentTabVisualState::Saving
@@ -302,7 +345,7 @@ mod tests {
     use std::sync::Arc;
 
     use umark_document::{FileContentHash, FileIoError, FileRevision};
-    use umark_workspace::{DocumentPersistenceState, DocumentSaveError};
+    use umark_workspace::{DocumentPersistenceState, DocumentSaveError, ExternalFileState};
 
     use super::{DocumentTabStatusPresentation, DocumentTabVisualState};
 
@@ -349,6 +392,27 @@ mod tests {
                 DocumentTabStatusPresentation {
                     indicator: "!",
                     tooltip: "The file also changed on disk; resolve the conflict before saving",
+                },
+            ),
+            (
+                DocumentTabVisualState::ChangedOnDisk,
+                DocumentTabStatusPresentation {
+                    indicator: "↻",
+                    tooltip: "The file changed on disk and is being reconciled",
+                },
+            ),
+            (
+                DocumentTabVisualState::DeletedOnDisk,
+                DocumentTabStatusPresentation {
+                    indicator: "!",
+                    tooltip: "The file was deleted on disk",
+                },
+            ),
+            (
+                DocumentTabVisualState::Inaccessible,
+                DocumentTabStatusPresentation {
+                    indicator: "!",
+                    tooltip: "The file cannot currently be inspected",
                 },
             ),
             (
@@ -422,6 +486,44 @@ mod tests {
         assert_eq!(
             DocumentTabVisualState::from_persistence(&DocumentPersistenceState::Closed),
             None
+        );
+    }
+
+    #[test]
+    fn clean_external_states_are_visible_without_claiming_local_dirty_content() {
+        let clean = DocumentPersistenceState::Clean;
+        assert_eq!(
+            DocumentTabVisualState::from_persistence_and_external(
+                &clean,
+                ExternalFileState::ChangedOnDisk {
+                    revision: FileRevision::new(FileContentHash::from_bytes([7; 32]), 9),
+                },
+            ),
+            Some(DocumentTabVisualState::ChangedOnDisk)
+        );
+        assert_eq!(
+            DocumentTabVisualState::from_persistence_and_external(
+                &clean,
+                ExternalFileState::DeletedOnDisk,
+            ),
+            Some(DocumentTabVisualState::DeletedOnDisk)
+        );
+        assert_eq!(
+            DocumentTabVisualState::from_persistence_and_external(
+                &clean,
+                ExternalFileState::Inaccessible,
+            ),
+            Some(DocumentTabVisualState::Inaccessible)
+        );
+        assert_eq!(
+            DocumentTabVisualState::from_persistence_and_external(
+                &DocumentPersistenceState::Conflict {
+                    disk_revision: None,
+                },
+                ExternalFileState::DeletedOnDisk,
+            ),
+            Some(DocumentTabVisualState::Conflict),
+            "dirty conflict presentation must remain stronger than clean disk status"
         );
     }
 }

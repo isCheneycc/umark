@@ -11,12 +11,15 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use gpui::{AppContext, Entity};
-use umark_document::{DocumentBuffer, DocumentRevision, FileIoError, RecoveryId, Utf8Offset};
+use umark_document::{
+    DocumentBuffer, DocumentReloadOutcome, DocumentRevision, FileIoError, LoadedDocument,
+    RecoveryId, Selection, Utf8Offset,
+};
 use umark_preview::NativePreview;
 use umark_source_editor::SourceEditor;
 use umark_workspace::{
-    DocumentAnalysisSession, DocumentOutlineEntry, DocumentPersistenceSession, DocumentSessionId,
-    PreviewRevealRequest, TabDescriptor,
+    DocumentAnalysisSession, DocumentOutlineEntry, DocumentPersistenceSession, DocumentSaveError,
+    DocumentSessionId, PreviewRevealRequest, TabDescriptor,
 };
 
 /// Per-tab product mode available during the Step 9 source/preview phase.
@@ -482,6 +485,9 @@ pub enum RealFileEditingMode {
     Editable,
     /// Editing is fail-closed because safe native termination is unavailable.
     ReadOnlySafeTerminationUnavailable,
+    /// Editing is fail-closed because the file is not covered by a verified
+    /// native watcher configuration after registration failure.
+    ReadOnlyFileWatchingUnavailable,
     /// Editing is frozen while an application termination request is reviewed.
     SuspendedForTerminationReview,
 }
@@ -717,6 +723,30 @@ impl ReadyDocumentSession {
         self.persistence.set_document_dirty(dirty);
         dirty
     }
+
+    /// Atomically adopts freshly loaded bytes without replacing UI entities.
+    ///
+    /// Every fallible persistence invariant is checked before the document
+    /// mutation. The document reload itself is atomic; after it succeeds, the
+    /// persistence commit and editor cache reset are infallible. This keeps
+    /// the document, Source Editor, Preview, and Recovery identities stable.
+    pub(crate) fn reload_in_place<C: AppContext>(
+        &mut self,
+        loaded: LoadedDocument,
+        selection_before: Selection,
+        cx: &mut C,
+    ) -> Result<DocumentReloadOutcome, Box<DocumentSaveError>> {
+        let persistence = &mut self.persistence;
+        let outcome = self.document.update(cx, |document, _| {
+            persistence
+                .reload_external_document(document, loaded, selection_before)
+                .map_err(Box::new)
+        })?;
+        self.source_editor.update(cx, |editor, cx| {
+            editor.sync_after_document_reload(outcome.selection_suggestion(), cx);
+        });
+        Ok(outcome)
+    }
 }
 
 /// Current loading state for a UI document session.
@@ -869,14 +899,11 @@ impl UiDocumentSession {
         SessionTransition::Applied
     }
 
-    /// Replaces a conflicted Ready lifecycle only after a background reload
-    /// has fully succeeded.
-    ///
-    /// The previous persistence coordinator is closed before the replacement
-    /// becomes visible, so any late save completion is rejected. Callers must
-    /// keep the existing Ready session untouched while disk loading is still
-    /// pending or has failed.
-    pub fn replace_ready_after_confirmed_reload(
+    /// Historical test-only replacement path retained to prove that stale
+    /// persistence completions are isolated. Product reloads must use
+    /// [`ReadyDocumentSession::reload_in_place`] and preserve every entity.
+    #[cfg(test)]
+    fn replace_ready_after_confirmed_reload(
         &mut self,
         session: ReadyDocumentSession,
     ) -> Result<(), DocumentSessionError> {
@@ -896,12 +923,19 @@ impl UiDocumentSession {
             generation,
             session: Box::new(session),
         };
+        Ok(())
+    }
+
+    /// Invalidates analysis projections after an in-place document reload.
+    ///
+    /// The Ready renderer entities are deliberately retained. Only derived
+    /// parse/outline state is reset so a fresh snapshot can repopulate it.
+    pub(crate) fn reset_analysis_after_in_place_reload(&mut self) {
         self.analysis = DocumentAnalysisSession::new(self.descriptor.id);
         self.projected_revision = None;
         self.outline_rows.clear();
         self.source_heading = None;
         self.preview_heading = None;
-        Ok(())
     }
 
     /// Applies a safe error only to the matching loading generation.
@@ -1117,7 +1151,8 @@ pub enum DocumentSessionError {
         /// Actual state observed on the Source Editor entity.
         actual_read_only: bool,
     },
-    /// A confirmed conflict reload was applied to a non-Ready session.
+    /// A test-only replacement candidate targeted a non-Ready state.
+    #[cfg(test)]
     ReloadRequiresReady,
 }
 
@@ -1170,6 +1205,7 @@ impl fmt::Display for DocumentSessionError {
                 formatter,
                 "real-file source editor mode {expected:?} disagrees with read_only={actual_read_only}"
             ),
+            #[cfg(test)]
             Self::ReloadRequiresReady => {
                 formatter.write_str("confirmed disk reload requires an existing Ready session")
             }

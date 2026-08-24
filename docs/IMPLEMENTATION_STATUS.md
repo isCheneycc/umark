@@ -2,31 +2,42 @@
 
 ## Current milestone
 
-M0 — Step 10B: Autosave, Untitled documents, and Crash Recovery — **accepted;
-complete automated/Rustdoc/FFI gates passed and ready for its independent
-commit, with current-build native visual interaction pending an unlocked Mac**
+M0 — Step 10C: File Watcher and External-Change Conflicts — **implementation
+and the official-rustup automated gate are accepted; native/manual watcher and
+conflict evidence remains pending user verification**
 
 ## Outcome
 
-> **Step 10B adds versioned enabled/800 ms Autosave preferences, checked
-> per-session timer generations, immediate tab-switch/window-blur saves,
-> pathless Cmd-N Untitled sessions, Save As promotion without rebuilding the
-> document, and an independent committed-snapshot Crash Recovery lane.
-> Recovery records use isolated per-session slot identities and exact physical
-> revision guards; startup isolates corrupt siblings and offers Restore,
-> Discard, or Later without putting document text in application state. A
-> background atomic-write/sync/remove probe must prove the real non-symlink
-> Recovery directory before the Step 10A native-termination authority can open
-> the editing gate. Normal quit orders exact file saves, Untitled Recovery,
-> and the final structural-state flush under request-qualified 30-second
-> noninteractive deadlines; failure, conflict, timeout, or stale lifecycle
-> state replies NO and resumes the app. The final gate passed 677 unit tests
-> plus one doctest, warning-denied Clippy/Rustdoc, locked dependency checks, and
-> FFI F1. The latest app launched and logged probe-before-unlock ordering; its
-> visible normal-close smoke remains user-manual because the Mac was locked.
-> Watcher/conflict reload, Split, and file operations remain subsequent steps.**
+> **Step 10C adds a renderer-neutral, generation-qualified native file watcher
+> over exact Notify 8.2.0 with only macOS FSEvents enabled. The native callback
+> sends bounded path/event hints; Workspace applies semantic debounce and the
+> UI confirms every matured event through a background SHA-256/length
+> `FileRevision` probe. Desired/submitted/active target state permits one native
+> replacement in flight, retries failures observably, and keeps every uncovered
+> real file fail-closed read-only. New-load and Save-As handoffs receive exact
+> identity-bound reconciliation; runtime channel loss retires and restarts the
+> watcher off the UI thread. Terminal ownership aggregates active and retiring
+> watchers behind a one-way tombstone; AppKit Allow requires a current flush,
+> background join of every handle, and an unconditional second current flush.
+> Self-save suppression requires the exact accepted save revision and
+> generation, never time alone. Clean changes reload through
+> a narrow document-core boundary while retaining the sole document, Source
+> Editor, Preview, tab, and Recovery entities; dirty changes pause Autosave and
+> enter an explicit Reload/Keep Local/Save As/Cancel conflict. Deletion never
+> triggers automatic recreate, inaccessible paths fail closed, and v0.1 does
+> not infer external moves by inode. The final gate passed 731 unit tests plus
+> one doctest, warning-denied Clippy/Rustdoc, exact dependency checks, and FFI
+> F1. Native/manual evidence remains pending in `STEP_10C_HANDOFF.md`. Split
+> and controlled file operations remain Steps 10D and 10E.**
 
-The prior milestone result remains accepted:
+The prior milestone results remain accepted:
+
+- Step 10B provides versioned enabled/800 ms Autosave preferences,
+  generation-checked timers, pathless Untitled sessions, Save As promotion
+  without rebuilding the document, and an independent committed-snapshot Crash
+  Recovery lane. Its official-rustup final gate passed 677 unit tests plus one
+  doctest, warning-denied Clippy/Rustdoc, dependency checks, and FFI F1. Its
+  accepted handoff is `docs/STEP_10B_HANDOFF.md`.
 
 - Step 10A and Step 10A-R provide the sole-document manual-save lifecycle,
   exact save points and physical preconditions, dirty tab/window/application
@@ -37,8 +48,6 @@ The prior milestone result remains accepted:
   `docs/BLOCKED_10A.md` and its accepted handoff is
   `docs/STEP_10A_HANDOFF.md`.
 
-The prior milestone result remains accepted:
-
 - Step 9C connects each Ready UI document session to one persistent native
   Preview and the Step 9B analysis authority. Source and Preview share the
   existing document and editor entities; accepted background parses drive both
@@ -48,8 +57,6 @@ The prior milestone result remains accepted:
   at that milestone; the accepted Step 10A/10B lifecycle now enables them only
   after native termination and writable Recovery validation succeed.
 
-The prior milestone result remains accepted:
-
 - Step 9B adds one renderer-neutral `DocumentAnalysisSession` per open
   document lifecycle. It reuses the Step 5C parse coordinator, shares one
   accepted `Arc<ParsedDocument>` and `Arc<RenderDocument>` with Preview and
@@ -58,8 +65,6 @@ The prior milestone result remains accepted:
   queries without reparsing. Step 9C now supplies the GPUI timer, executor,
   Preview, and Outline consumers while retaining those contracts.
 
-The prior milestone result remains accepted:
-
 - Step 9A adds a native, read-only GPUI renderer over the existing
   `Arc<RenderDocument>` authority. Locked GPUI's measured variable-height list
   virtualizes top-level blocks, while bounded fallbacks prevent a single giant
@@ -67,8 +72,6 @@ The prior milestone result remains accepted:
   construction or shaping. Preview never reparses Markdown, reads files,
   requests networks, executes raw content, or uses a WebView. Its independent
   locked Workspace and FFI F1 gate passed.
-
-The prior milestone result remains accepted:
 
 - Step 8B connects the accepted Workspace Core to the formal Shell through
   public GPUI panels/drop APIs, background generation-checked scans and UTF-8
@@ -82,8 +85,6 @@ The prior milestone result remains accepted:
   exit remain pending user verification because the raw Cargo executable could
   not be addressed by the available computer-control surface.
 
-The prior milestone result remains accepted:
-
 - Step 8A establishes the renderer/executor-neutral Workspace Core: checked
   process identities, canonical/display roots, bounded ignore-aware scans,
   validated tree queries, canonical-path-deduplicated pure tab state, and a
@@ -91,8 +92,6 @@ The prior milestone result remains accepted:
   Tokio, watcher, document contents, or application-state file I/O. Its 32
   crate tests, 417-test Workspace gate, Rustdoc/Clippy gates, dependency checks,
   and FFI F1 probe pass.
-
-The prior milestone result remains accepted:
 
 - Step 7 establishes the formal native macOS application shell: public GPUI
   title-bar integration with genuine traffic lights, one semantic theme
@@ -103,36 +102,30 @@ The prior milestone result remains accepted:
   Step 7 UI layer. Its automated gate passed; user visual acceptance remains
   pending.
 
-The prior milestone results remain accepted:
-
 - Step 6D completes the Step 6 arc: a formalized viewport (bounded shaped-
-> line cache, clamped vertical + horizontal scroll, page keys, gutter line
-> numbers with theme tokens, long-line degradation), a Tree-sitter Markdown
-> highlight side pipeline (official queries + supplement, deterministic
-> overlap priority, stale-rejection protocol, composition gate), and
-> current-document search (wrap-around find, ASCII-insensitive option,
-> Replace Current through unified history) with a minimal Find bar; the full
-> locked quality gate and FFI F1 regression passed (140 source-editor tests,
-> 351 workspace tests).
-
-The prior milestone results remain accepted:
+  line cache, clamped vertical + horizontal scroll, page keys, gutter line
+  numbers with theme tokens, long-line degradation), a Tree-sitter Markdown
+  highlight side pipeline (official queries + supplement, deterministic
+  overlap priority, stale-rejection protocol, composition gate), and
+  current-document search (wrap-around find, ASCII-insensitive option,
+  Replace Current through unified history) with a minimal Find bar; the full
+  locked quality gate and FFI F1 regression passed (140 source-editor tests,
+  351 workspace tests).
 
 - Step 6C makes the formal editor grapheme-safe: UAX #29 cluster and word
-> boundaries over a new O(log N) document chunk API, full macOS keyboard
-> navigation (arrows/Home/End/Cmd/Option with desired-x and anchor
-> preservation), cluster-atomic Backspace/Delete through single history
-> units, drag/double/triple-click mouse selection, and atomic Copy/Cut/Paste
-> over an injectable clipboard seam; the full locked quality gate and FFI F1
-> regression passed (114 source-editor tests, 325 workspace tests).**
-
-The prior milestone results remain accepted:
+  boundaries over a new O(log N) document chunk API, full macOS keyboard
+  navigation (arrows/Home/End/Cmd/Option with desired-x and anchor
+  preservation), cluster-atomic Backspace/Delete through single history
+  units, drag/double/triple-click mouse selection, and atomic Copy/Cut/Paste
+  over an injectable clipboard seam; the full locked quality gate and FFI F1
+  regression passed (114 source-editor tests, 325 workspace tests).
 
 - Step 6B ships the formal `SourceEditor`: one injected
-> `Entity<DocumentBuffer>` as the only text truth, checked UTF-16 bridging,
-> verified IME composition rules over the unified transaction/history layer,
-> a visible-lines-only GPUI viewport, Umark undo/redo actions, and the Step 6A
-> theme adapter as the default product page; the full locked quality gate and
-> FFI F1 regression passed (92 source-editor tests, 303 workspace tests).**
+  `Entity<DocumentBuffer>` as the only text truth, checked UTF-16 bridging,
+  verified IME composition rules over the unified transaction/history layer,
+  a visible-lines-only GPUI viewport, Umark undo/redo actions, and the Step 6A
+  theme adapter as the default product page; the full locked quality gate and
+  FFI F1 regression passed (92 source-editor tests, 303 workspace tests).
 
 The editor never owns text, history, or revisions. Production modules are
 statically tested to avoid `SpikeBuffer`, `gpui_component::input::Editor`,
@@ -140,8 +133,6 @@ and `materialize_text()`. The default app page is the formal demo; the Step 3C
 IME spike remains available behind an explicit dev action with all 43 of its
 tests running. Real-system IME behavior is recorded as **pending manual
 verification** per the handoff.
-
-The prior milestone results remain accepted:
 
 - Step 6A provides the zero-dependency semantic theme crate consumed through
   the new Source Editor adapter.
@@ -168,6 +159,8 @@ The prior milestone results remain accepted:
 
 ## Baseline and locked environment
 
+- Step 10C baseline: `f878cb2cb904f2194a7dc5358d51395601600dff`.
+- Baseline subject: `feat(workspace): add autosave and crash recovery`.
 - Step 10B baseline: `a7f2c9ab0b61003c190b98a4ea35c81e9497affe`.
 - Baseline subject: `feat(workspace): enable safe editing and manual save`.
 - Step 10A baseline: `4d1f76f5d5b297573b71e1247b557d76d4a06e25`.
@@ -227,6 +220,80 @@ Release-sensitive builds continue to use the official rustup toolchain. The
 Homebrew Rust installation remains present but is not used to produce Umark
 release artifacts.
 
+## Step 10C file watching and external conflicts
+
+Workspace now owns a renderer-neutral `FileWatchService`, checked complete
+target configurations, 150 ms semantic debounce, stale/foreign/root-switch
+rejection, bounded queue overflow evidence, exact external-file probing, and a
+short-lived `SelfSaveRegistry`. The sole new exact dependency is Notify 8.2.0
+with default features disabled and only `macos_fsevent`; the service uses one
+controlled native owner thread and no Tokio, async-std, async debouncer, GPUI,
+or second tree scanner.
+
+The current Workspace root is observed recursively, while exact loose files
+outside it are represented through non-recursive parent registrations. The UI
+tracks latest desired targets, one submitted replacement, and acknowledged
+active targets independently. A configuration activates only after native
+installation succeeds; in-flight changes coalesce into the next submission,
+and failure retains desired intent for a controlled observable retry. Active
+coverage is part of the real-file editing gate, so newly Ready or Save-As-
+retargeted sessions remain fail-closed read-only until covered. Callback events
+contain only lightweight paths and kinds. Every matured event is confirmed on
+a background executor with existence and exact SHA-256/physical-length
+`FileRevision`; event kind and mtime are never disk truth.
+
+Activation, a new Ready load, and a Save-As handoff each schedule exact
+reconciliation bound to current watcher generation, session, canonical path,
+and accepted file revision. A completion made stale by a newer path/revision is
+re-probed with current identity. Runtime backend errors invalidate coverage and
+schedule reconfiguration; disconnected status/event channels retire the old
+runtime, stop/join it in the background, and start a checked replacement.
+
+Successful saves register exact path, resulting revision, save generation,
+and a short validity window. A subsequent event is suppressed only when a
+fresh disk probe matches all content evidence. A same-window hash mismatch is
+external, preserving same-mtime detection.
+
+Clean external changes use `DocumentBuffer::reload_from_loaded_document` to
+replace committed text/metadata in the existing document entity, advance
+revision, invalidate old lifecycle identity, clear Undo/Redo, establish a clean
+save point, and return a valid directional selection. Active composition
+blocks reconciliation before mutation; after composition ends, an accepted
+reload starts the new lifecycle with no composition. The existing Source Editor
+and Native Preview entities remain; analysis is reset and rescheduled to
+refresh Preview/Outline. Active save work also defers reload, and reload failure
+resumes exact probing instead of silently accepting `InSync`.
+
+Dirty external changes enter unresolved conflict, pause Autosave, and retain
+Recovery. Reload from Disk, Keep Local, Save As, Cancel, and any separate
+double-confirmed Overwrite have explicit effects; neither ordinary Save nor
+Autosave can silently overwrite. Confirmed deletion requires explicit
+Recreate, Save As, or guarded Close and is never undone automatically by
+Autosave. Inaccessible files remain blocked. External Rename/Move is
+conservatively the old path's deletion plus normal scan discovery; no inode
+tracking is claimed.
+
+Undo returning a dirty session to its clean save point retains any pending
+external state and enters the same exact probe -> clean reload or one-prompt
+reconciliation lane; an active composition, save, prompt, or reload defers that
+work. Autosave and Recovery retain their prior safety boundaries.
+
+Workspace `begin_stop` returns a unique observable `FileWatchStopHandle`; UI
+retains every retirement and aggregates it with the active service when the
+terminal handoff installs its one-way shutdown tombstone. Cancel before that
+handoff does not set the tombstone. The application tracks `NotStarted`,
+`InFlight`, `Completed`, or `Failed` and requires: accepted current final flush
+-> background join of all active/retiring watcher handles -> unconditional
+second current final flush -> AppKit Allow. A join/flush timeout or failure
+after handoff permanently fail-closes editing and later Quit; late completion
+only updates lifecycle evidence and cannot reply twice. No callback,
+reconfiguration, probe, reload, or shutdown join performs filesystem I/O on the
+GPUI foreground thread.
+
+The final Step 10C automated, Rustdoc, FFI, commit, and manual evidence remains
+to be filled in `docs/STEP_10C_HANDOFF.md` after the complete gate. See
+`docs/FILE_WATCHING_AND_CONFLICTS.md` and ADR 026 for the contract.
+
 ## Step 10B Autosave, Untitled, and Crash Recovery
 
 Autosave defaults to enabled/800 ms, persists through application-state V2,
@@ -250,10 +317,11 @@ editing gate opens, the background job proves the Recovery root through an
 atomic write, sync, rename, removal, and directory sync. Root failure keeps
 real sessions read-only and is explicitly retryable after repair.
 
-Native termination now orders path saves, Untitled Recovery, and the latest
-application-state flush. Request-epoch/generation deadlines bound only
-automatic background segments; user time in the native alert is not charged.
-Timeout and every durability error deny termination exactly once. See
+Native termination orders path saves and Untitled Recovery before entering
+Step 10C's first-current-flush -> watcher barrier -> second-current-flush
+sequence. Request-epoch/generation deadlines bound only automatic background
+segments; user time in the native alert is not charged. Timeout and every
+durability error deny termination exactly once. See
 `docs/AUTOSAVE_AND_RECOVERY.md`, ADR 025, and
 `docs/STEP_10B_HANDOFF.md` for contracts and evidence.
 
@@ -322,9 +390,11 @@ All in exact sequence. Only Don't Save discards an unstarted pending-latest
 candidate; it never cancels an active writer. Failed/conflicted/uncertain Save
 and Cancel reply NO. Deferred conflicts drain sequentially after cancellation.
 Final structural-state persistence rechecks the committed generation and
-retries when superseded; unresolved/failed restore uses the explicit safe
-`PreservedExisting` policy instead of writing partial state. No direct process
-exit or `cx.quit()` bypasses the native route.
+retries when superseded; Step 10C now performs this current-state proof both
+before watcher ownership handoff and unconditionally after all watcher joins.
+Unresolved/failed restore uses the explicit safe `PreservedExisting` policy
+instead of writing partial state. No direct process exit or `cx.quit()`
+bypasses the native route.
 
 Step 10A adds no Autosave, untitled document, Recovery UI, watcher, Split,
 file operations, or relative Markdown navigation. Force Quit, `SIGKILL`, power
@@ -878,6 +948,54 @@ Probe, platform macOS, minos 14.0.
 The fresh Step 10A-R / Step 10A FFI rebuild returned exactly `F1`: staticlib
 and Swift Probe are arm64, the Probe platform is macOS, and minos is 14.0.
 
+The Step 10B and fresh Step 10C FFI rebuilds each returned exactly `F1`:
+staticlib and Swift Probe are arm64, the Probe platform is macOS, and minos is
+14.0. Notify changes the application dependency graph but does not enter the
+`umark-ffi -> umark-markdown -> umark-document` staticlib path; no FFI ABI
+changed.
+
+## Step 10C quality gate
+
+| Validation | Result |
+|---|---|
+| Official rustup Rust 1.97.1 / arm64 / macOS 14 | **Passed** |
+| GPUI revision / exact 15-package graph | **Passed; unchanged** |
+| `cargo tree -p umark-workspace --locked` | **Passed: Notify 8.2.0, macOS FSEvents only, no Tokio** |
+| Workspace check / Rustfmt / all-target Clippy `-D warnings` | **Passed** |
+| `umark-document` | **107 passed** |
+| `umark-workspace` | **119 passed** |
+| `umark-ui` | **140 passed** |
+| `umark-app` | **50 passed** |
+| Full Workspace | **731 unit tests plus 1 doctest passed** |
+| Warning-denied Rustdoc | **Passed** |
+| 10 MiB external reload | **Passed** |
+| FFI staticlib / Swift Probe | **F1; both arm64; Probe macOS minos 14.0** |
+| Native/manual watcher and conflict flows | **Needs user manual verification (pending)** |
+| `git diff --check` | **Passed** |
+
+The independent completion SHA is the commit containing
+`docs/STEP_10C_HANDOFF.md`; resolve it with `git rev-parse HEAD^0` after the
+Step 10C commit is checked out.
+
+## Step 10B quality gate
+
+| Validation | Result |
+|---|---|
+| Official rustup Rust 1.97.1 / arm64 / macOS 14 | Passed, exit 0 |
+| GPUI revision / exact crate graph | Passed; locked revision unchanged; 15 packages |
+| Workspace check / Rustfmt / all-target Clippy `-D warnings` | Passed, exit 0 |
+| `umark-document` | 100 passed, 0 failed |
+| `umark-workspace` | 92 passed, 0 failed |
+| `umark-ui` | 127 passed, 0 failed |
+| `umark-app` | 43 passed, 0 failed |
+| Full Workspace | 677 unit tests + 1 doctest passed, 0 failed |
+| Warning-denied Rustdoc | Passed, exit 0 |
+| FFI | Exit 0, exactly F1 |
+| Staticlib | `target/ffi-rustup-1.97.1/aarch64-apple-darwin/debug/libumark_ffi.a`, arm64 |
+| Swift Probe | `/tmp/umark-ffi-spike`, arm64 / macOS / minos 14.0 |
+| Latest app runtime | Recovery writable probe completed before editing gate; visible normal close manual-pending because Mac was locked |
+| `git diff --check` | Passed, exit 0 |
+
 ## Step 10A quality gate
 
 | Validation | Result |
@@ -923,6 +1041,15 @@ and Swift Probe are arm64, the Probe platform is macOS, and minos is 14.0.
 
 ## Documentation
 
+- File-watching and external-conflict contract:
+  `docs/FILE_WATCHING_AND_CONFLICTS.md`.
+- File-watching and conflict architecture decision:
+  `docs/adr/026-file-watcher-and-conflict-policy.md`.
+- Step 10C handoff: `docs/STEP_10C_HANDOFF.md`.
+- Autosave and Recovery contract: `docs/AUTOSAVE_AND_RECOVERY.md`.
+- Autosave and Recovery architecture decision:
+  `docs/adr/025-autosave-and-recovery-orchestration.md`.
+- Step 10B handoff: `docs/STEP_10B_HANDOFF.md`.
 - Native cancellable-termination contract:
   `docs/MACOS_TERMINATION_BRIDGE.md`.
 - Native termination architecture decision:
@@ -991,21 +1118,20 @@ and Swift Probe are arm64, the Probe platform is macOS, and minos is 14.0.
 
 ## Remaining scope boundary
 
-Step 10A enables safe real-file editing and manual save, but it still has no
-Autosave, untitled documents, Recovery scheduling/UI, watcher, clean external
-reload, deliberate overwrite, file mutation commands, relative Markdown tab
-navigation, Split, or Rich Editor. Tree freshness remains explicit Refresh.
-Restore V1 intentionally rejects non-UTF-8 paths during JSON serialization
-rather than writing lossy identity. Native termination and normal-close exit
-were exercised; literal Dock-menu and full Light/Macchiato visual acceptance
-remain user-manual.
+Step 10C adds observation and conflict policy but not inode-based external move
+tracking, a second realtime tree index, Split, New File/Folder,
+Umark-controlled Rename/Move/Trash, expanded Finder operations, relative
+Markdown tab navigation, or Rich Editor. Restore V1 intentionally rejects
+non-UTF-8 paths during JSON serialization rather than writing lossy identity.
+Literal Dock-menu and full Light/Macchiato visual acceptance remain
+user-manual, and Step 10C native watcher/conflict flows require their final
+recorded manual status.
 
 Earlier editor, parser, document, and disk limitations remain as recorded in
 their handoffs.
 
-**The original Step 10A lifecycle blocker has an implemented architectural
-resolution and the Step 10A automated/FFI/native gate passed. The literal Dock
-menu and full visual checks remain explicitly user-manual; the shared AppKit
-termination selector was exercised by an external native request. No Step 10A
-completion commit is recorded here yet. Step 10B–10E and Step 11 have not been
-entered.**
+**Steps 10A and 10B have accepted independent commits. Step 10C implementation
+and documentation are present, but acceptance remains pending until every
+placeholder in its handoff is replaced by the final gate/commit evidence.
+Step 10D and Step 10E have not been entered; Step 11 remains outside the
+current scope.**

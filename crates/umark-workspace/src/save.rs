@@ -15,11 +15,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use thiserror::Error;
 use umark_document::{
-    AtomicSaveOutcome, DocumentSavePoint, DocumentSnapshot, FileIoError, FileRevision,
-    SavePrecondition, save_snapshot_atomic_blocking,
+    AtomicSaveOutcome, DocumentBuffer, DocumentError, DocumentReloadOutcome, DocumentSavePoint,
+    DocumentSnapshot, FileIoError, FileRevision, LoadedDocument, SavePrecondition, Selection,
+    save_snapshot_atomic_blocking,
 };
 
 use crate::DocumentSessionId;
+use crate::file_watch::ExternalFileState;
 
 static NEXT_SAVE_COORDINATOR_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -86,6 +88,59 @@ pub enum DocumentSaveError {
         /// Pathless document session.
         session_id: DocumentSessionId,
     },
+
+    /// The current path has an unresolved external change, deletion, or
+    /// accessibility failure and cannot be saved with the normal precondition.
+    #[error(
+        "document session {session_id:?} cannot save while external file state is unresolved: {state:?}"
+    )]
+    UnresolvedExternalState {
+        /// Affected process-local session.
+        session_id: DocumentSessionId,
+        /// Exact disk-facing state awaiting an explicit user decision.
+        state: ExternalFileState,
+    },
+
+    /// An external reload cannot be adopted while a save candidate may still
+    /// write or complete against the prior document state.
+    #[error("document session {session_id:?} cannot adopt an external reload while saving")]
+    ExternalReloadWhileSaving {
+        /// Affected process-local session.
+        session_id: DocumentSessionId,
+    },
+
+    /// Watcher evidence arrived while a save job or queued candidate still
+    /// owns the prior disk identity and must be deferred by the caller.
+    #[error("document session {session_id:?} must defer external file state while saving")]
+    ExternalStateWhileSaving {
+        /// Affected process-local session.
+        session_id: DocumentSessionId,
+    },
+
+    /// A pathless Untitled document cannot receive disk-watch state.
+    #[error("untitled document session {session_id:?} has no external file state")]
+    ExternalStateForUntitled {
+        /// Affected process-local session.
+        session_id: DocumentSessionId,
+    },
+
+    /// An in-sync acknowledgement did not match the session's exact known
+    /// disk identity and therefore cannot clear conflict state.
+    #[error(
+        "document session {session_id:?} cannot acknowledge disk revision {observed:?} as in sync; expected {expected:?}"
+    )]
+    ExternalRevisionMismatch {
+        /// Affected process-local session.
+        session_id: DocumentSessionId,
+        /// Session's exact known disk revision, if any.
+        expected: Option<FileRevision>,
+        /// Newly probed exact disk revision.
+        observed: FileRevision,
+    },
+
+    /// The document core rejected a reload before persistence identity changed.
+    #[error(transparent)]
+    DocumentReload(#[from] DocumentError),
 
     /// The destination changed after it was loaded or last saved.
     #[error(
@@ -681,6 +736,7 @@ pub struct DocumentPersistenceSession {
     session_id: DocumentSessionId,
     target: Option<PathBuf>,
     file_revision: Option<FileRevision>,
+    external_file_state: ExternalFileState,
     document_dirty: bool,
     state: DocumentPersistenceState,
     coordinator: SaveCoordinator,
@@ -739,6 +795,7 @@ impl DocumentPersistenceSession {
             session_id,
             target,
             file_revision,
+            external_file_state: ExternalFileState::InSync,
             document_dirty: false,
             state: DocumentPersistenceState::Clean,
             coordinator: SaveCoordinator::new(session_id)?,
@@ -752,14 +809,19 @@ impl DocumentPersistenceSession {
     /// exact save point and then synchronized through this method.
     pub fn set_document_dirty(&mut self, dirty: bool) {
         self.document_dirty = dirty;
-        match self.state {
+        match &self.state {
             DocumentPersistenceState::Saving { .. }
             | DocumentPersistenceState::SaveFailed { .. }
             | DocumentPersistenceState::DurabilityUncertain { .. }
-            | DocumentPersistenceState::Conflict { .. }
             | DocumentPersistenceState::Closed => {}
-            DocumentPersistenceState::Clean | DocumentPersistenceState::Dirty => {
-                self.state = if dirty {
+            DocumentPersistenceState::Conflict { .. }
+            | DocumentPersistenceState::Clean
+            | DocumentPersistenceState::Dirty => {
+                self.state = if dirty && self.external_file_state != ExternalFileState::InSync {
+                    DocumentPersistenceState::Conflict {
+                        disk_revision: external_disk_revision(self.external_file_state),
+                    }
+                } else if dirty {
                     DocumentPersistenceState::Dirty
                 } else {
                     DocumentPersistenceState::Clean
@@ -778,6 +840,12 @@ impl DocumentPersistenceSession {
         snapshot: DocumentSnapshot,
         save_point: DocumentSavePoint,
     ) -> Result<SavePreparation, DocumentSaveError> {
+        if self.external_file_state != ExternalFileState::InSync {
+            return Err(DocumentSaveError::UnresolvedExternalState {
+                session_id: self.session_id,
+                state: self.external_file_state,
+            });
+        }
         let target = self
             .target
             .clone()
@@ -806,6 +874,24 @@ impl DocumentPersistenceSession {
         target: PathBuf,
         precondition: SavePrecondition,
     ) -> Result<SavePreparation, DocumentSaveError> {
+        let targets_current_path = self.target.as_ref() == Some(&target);
+        let explicitly_resolves_external = matches!(
+            (self.external_file_state, precondition),
+            (ExternalFileState::DeletedOnDisk, SavePrecondition::Missing)
+                | (
+                    ExternalFileState::ChangedOnDisk { .. },
+                    SavePrecondition::Any
+                )
+        );
+        if targets_current_path
+            && self.external_file_state != ExternalFileState::InSync
+            && !explicitly_resolves_external
+        {
+            return Err(DocumentSaveError::UnresolvedExternalState {
+                session_id: self.session_id,
+                state: self.external_file_state,
+            });
+        }
         let preparation = self
             .coordinator
             .prepare(snapshot, save_point, target, precondition)?;
@@ -832,11 +918,22 @@ impl DocumentPersistenceSession {
             follow_up,
         } = &acceptance
         {
+            let retargeted = self.target.as_ref() != Some(&completion.target);
+            let explicitly_overwrote = completion.precondition == SavePrecondition::Any;
+            let explicitly_recreated = self.external_file_state == ExternalFileState::DeletedOnDisk
+                && completion.precondition == SavePrecondition::Missing;
             match &completion.result {
                 Ok(outcome) => {
                     self.target = Some(completion.target().to_path_buf());
                     self.file_revision = Some(outcome.file_revision());
-                    self.state = if let Some(job) = follow_up {
+                    if retargeted || explicitly_overwrote || explicitly_recreated {
+                        self.external_file_state = ExternalFileState::InSync;
+                    }
+                    self.state = if self.external_file_state != ExternalFileState::InSync {
+                        DocumentPersistenceState::Conflict {
+                            disk_revision: external_disk_revision(self.external_file_state),
+                        }
+                    } else if let Some(job) = follow_up {
                         DocumentPersistenceState::Saving {
                             ticket: job.ticket().clone(),
                         }
@@ -848,6 +945,10 @@ impl DocumentPersistenceSession {
                 }
                 Err(error) => match error.as_ref() {
                     DocumentSaveError::Conflict { disk_revision, .. } => {
+                        self.external_file_state = disk_revision
+                            .map_or(ExternalFileState::DeletedOnDisk, |revision| {
+                                ExternalFileState::ChangedOnDisk { revision }
+                            });
                         self.state = DocumentPersistenceState::Conflict {
                             disk_revision: *disk_revision,
                         };
@@ -858,6 +959,9 @@ impl DocumentPersistenceSession {
                     } => {
                         self.target = Some(completion.target().to_path_buf());
                         self.file_revision = Some(*committed_revision);
+                        if retargeted || explicitly_overwrote || explicitly_recreated {
+                            self.external_file_state = ExternalFileState::InSync;
+                        }
                         self.document_dirty = true;
                         self.state = DocumentPersistenceState::DurabilityUncertain {
                             committed_revision: *committed_revision,
@@ -905,6 +1009,164 @@ impl DocumentPersistenceSession {
         self.file_revision
     }
 
+    /// Returns the exact disk-facing state last accepted from the watcher path.
+    #[must_use]
+    pub const fn external_file_state(&self) -> ExternalFileState {
+        self.external_file_state
+    }
+
+    /// Records an unresolved external change without touching document bytes.
+    ///
+    /// `InSync` is intentionally a no-op: an already presented conflict may be
+    /// cleared only by an exact same-entity reload, successful Save As, or
+    /// explicit overwrite. Dirty synchronization therefore cannot
+    /// accidentally resume autosave after a transient event.
+    pub fn mark_external_state(
+        &mut self,
+        state: ExternalFileState,
+    ) -> Result<(), DocumentSaveError> {
+        if matches!(self.state, DocumentPersistenceState::Closed) {
+            return Err(DocumentSaveError::Closed {
+                session_id: self.session_id,
+            });
+        }
+        if self.target.is_none() {
+            return Err(DocumentSaveError::ExternalStateForUntitled {
+                session_id: self.session_id,
+            });
+        }
+        if state == ExternalFileState::InSync {
+            return Ok(());
+        }
+        if self.coordinator.has_in_flight_job() || self.coordinator.has_pending_latest() {
+            return Err(DocumentSaveError::ExternalStateWhileSaving {
+                session_id: self.session_id,
+            });
+        }
+        self.external_file_state = state;
+        // A watcher observation is orthogonal to an already-visible save or
+        // durability failure. Preserve the original typed failure until an
+        // explicit successful retry, Save As, or external reload resolves it;
+        // `external_file_state()` remains separately observable and continues
+        // to block unsafe normal saves.
+        if !matches!(
+            self.state,
+            DocumentPersistenceState::SaveFailed { .. }
+                | DocumentPersistenceState::DurabilityUncertain { .. }
+        ) {
+            self.state = if self.document_dirty {
+                DocumentPersistenceState::Conflict {
+                    disk_revision: external_disk_revision(state),
+                }
+            } else {
+                DocumentPersistenceState::Clean
+            };
+        }
+        Ok(())
+    }
+
+    /// Clears external state only when a fresh exact probe matches the
+    /// session's current known disk revision.
+    ///
+    /// This handles an external editor changing a file and then restoring the
+    /// original bytes before Umark reloads. Merely receiving an `InSync` event
+    /// kind is insufficient; the SHA-256 plus byte length must match.
+    pub fn acknowledge_external_in_sync(
+        &mut self,
+        observed: FileRevision,
+    ) -> Result<(), DocumentSaveError> {
+        if matches!(self.state, DocumentPersistenceState::Closed) {
+            return Err(DocumentSaveError::Closed {
+                session_id: self.session_id,
+            });
+        }
+        if self.target.is_none() {
+            return Err(DocumentSaveError::ExternalStateForUntitled {
+                session_id: self.session_id,
+            });
+        }
+        if self.coordinator.has_in_flight_job() || self.coordinator.has_pending_latest() {
+            return Err(DocumentSaveError::ExternalStateWhileSaving {
+                session_id: self.session_id,
+            });
+        }
+        if self.file_revision != Some(observed) {
+            return Err(DocumentSaveError::ExternalRevisionMismatch {
+                session_id: self.session_id,
+                expected: self.file_revision,
+                observed,
+            });
+        }
+        self.external_file_state = ExternalFileState::InSync;
+        if matches!(
+            self.state,
+            DocumentPersistenceState::Clean
+                | DocumentPersistenceState::Dirty
+                | DocumentPersistenceState::Conflict { .. }
+        ) {
+            self.state = if self.document_dirty {
+                DocumentPersistenceState::Dirty
+            } else {
+                DocumentPersistenceState::Clean
+            };
+        }
+        Ok(())
+    }
+
+    /// Validates the persistence half of the unified external-reload operation.
+    fn validate_external_reload(&self) -> Result<(), DocumentSaveError> {
+        if matches!(self.state, DocumentPersistenceState::Closed) {
+            return Err(DocumentSaveError::Closed {
+                session_id: self.session_id,
+            });
+        }
+        if self.target.is_none() {
+            return Err(DocumentSaveError::ExternalStateForUntitled {
+                session_id: self.session_id,
+            });
+        }
+        if self.coordinator.has_in_flight_job() || self.coordinator.has_pending_latest() {
+            return Err(DocumentSaveError::ExternalReloadWhileSaving {
+                session_id: self.session_id,
+            });
+        }
+        Ok(())
+    }
+
+    /// Infallibly commits persistence identity inside the unified reload.
+    fn commit_external_reload(&mut self, revision: FileRevision) {
+        self.file_revision = Some(revision);
+        self.external_file_state = ExternalFileState::InSync;
+        self.document_dirty = false;
+        self.state = DocumentPersistenceState::Clean;
+    }
+
+    /// Atomically adopts freshly loaded disk bytes and their exact revision.
+    ///
+    /// This is the only public external-reload commit boundary. Every
+    /// persistence invariant is validated before the document mutation; the
+    /// persistence identity changes only after the document reload succeeds.
+    /// Callers therefore cannot clear Dirty/Conflict state without performing
+    /// the corresponding same-buffer reload.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed persistence error while saving, closed, or pathless, or
+    /// forwards the document core's atomic reload error. All failures preserve
+    /// both document bytes and persistence identity.
+    pub fn reload_external_document(
+        &mut self,
+        document: &mut DocumentBuffer,
+        loaded: LoadedDocument,
+        selection_before: Selection,
+    ) -> Result<DocumentReloadOutcome, DocumentSaveError> {
+        self.validate_external_reload()?;
+        let file_revision = loaded.file_revision();
+        let outcome = document.reload_from_loaded_document(loaded, selection_before)?;
+        self.commit_external_reload(file_revision);
+        Ok(outcome)
+    }
+
     /// Returns the current renderer-neutral presentation state.
     #[must_use]
     pub const fn state(&self) -> &DocumentPersistenceState {
@@ -931,6 +1193,15 @@ impl DocumentPersistenceSession {
     /// Repeated calls are safe and report [`PendingSaveDiscard::NonePending`].
     pub fn discard_pending_latest(&mut self) -> PendingSaveDiscard {
         self.coordinator.discard_pending_latest()
+    }
+}
+
+const fn external_disk_revision(state: ExternalFileState) -> Option<FileRevision> {
+    match state {
+        ExternalFileState::ChangedOnDisk { revision } => Some(revision),
+        ExternalFileState::InSync
+        | ExternalFileState::DeletedOnDisk
+        | ExternalFileState::Inaccessible => None,
     }
 }
 
@@ -1468,6 +1739,242 @@ mod tests {
     }
 
     #[test]
+    fn clean_external_state_stays_termination_clean_until_local_text_is_dirty()
+    -> Result<(), Box<dyn Error>> {
+        let path = scratch_path("external-clean.md");
+        let opened = FileRevision::new(FileContentHash::from_bytes([1; 32]), 6);
+        let changed = FileRevision::new(FileContentHash::from_bytes([2; 32]), 7);
+        let mut session =
+            DocumentPersistenceSession::for_loaded_file(session_id(30)?, path, opened)?;
+        session.mark_external_state(ExternalFileState::ChangedOnDisk { revision: changed })?;
+        assert!(matches!(session.state(), DocumentPersistenceState::Clean));
+        assert_eq!(
+            session.external_file_state(),
+            ExternalFileState::ChangedOnDisk { revision: changed }
+        );
+
+        session.set_document_dirty(true);
+        assert!(matches!(
+            session.state(),
+            DocumentPersistenceState::Conflict {
+                disk_revision: Some(observed)
+            } if *observed == changed
+        ));
+        session.set_document_dirty(false);
+        assert!(matches!(session.state(), DocumentPersistenceState::Clean));
+        assert_eq!(
+            session.external_file_state(),
+            ExternalFileState::ChangedOnDisk { revision: changed }
+        );
+        assert!(matches!(
+            session.acknowledge_external_in_sync(changed),
+            Err(DocumentSaveError::ExternalRevisionMismatch { .. })
+        ));
+        assert_eq!(
+            session.external_file_state(),
+            ExternalFileState::ChangedOnDisk { revision: changed }
+        );
+        session.acknowledge_external_in_sync(opened)?;
+        assert_eq!(session.external_file_state(), ExternalFileState::InSync);
+        assert!(matches!(session.state(), DocumentPersistenceState::Clean));
+
+        session.mark_external_state(ExternalFileState::ChangedOnDisk { revision: changed })?;
+        session.set_document_dirty(true);
+        session.acknowledge_external_in_sync(opened)?;
+        assert_eq!(session.external_file_state(), ExternalFileState::InSync);
+        assert!(matches!(session.state(), DocumentPersistenceState::Dirty));
+        Ok(())
+    }
+
+    #[test]
+    fn watcher_state_and_reload_are_deferred_while_save_is_in_flight() -> Result<(), Box<dyn Error>>
+    {
+        let path = scratch_path("external-saving.md");
+        fs::write(&path, "disk")?;
+        let loaded = load_utf8_file_blocking(&path)?;
+        let mut buffer = DocumentBuffer::from_text("candidate");
+        let revision = FileRevision::new(FileContentHash::from_bytes([3; 32]), 9);
+        let mut session =
+            DocumentPersistenceSession::for_loaded_file(session_id(31)?, path.clone(), revision)?;
+        session.set_document_dirty(true);
+        let (snapshot, point) = save_pair(&mut buffer)?;
+        let job = spawned(session.prepare_save(snapshot, point)?)?;
+        assert!(matches!(
+            session.mark_external_state(ExternalFileState::DeletedOnDisk),
+            Err(DocumentSaveError::ExternalStateWhileSaving { .. })
+        ));
+        assert!(matches!(
+            session.reload_external_document(&mut buffer, loaded, collapsed(0)),
+            Err(DocumentSaveError::ExternalReloadWhileSaving { .. })
+        ));
+        assert_eq!(buffer.materialize_text(), "candidate");
+        drop(job);
+        session.close();
+        fs::remove_file(path)?;
+        Ok(())
+    }
+
+    #[test]
+    fn unified_external_reload_commits_document_and_persistence_together()
+    -> Result<(), Box<dyn Error>> {
+        let path = scratch_path("external-reload.md");
+        fs::write(&path, "disk-new")?;
+        let loaded = load_utf8_file_blocking(&path)?;
+        let opened = FileRevision::new(FileContentHash::from_bytes([4; 32]), 5);
+        let reloaded = loaded.file_revision();
+        let mut buffer = DocumentBuffer::from_text("local-old");
+        replace_all(&mut buffer, "local-dirty")?;
+        let mut session =
+            DocumentPersistenceSession::for_loaded_file(session_id(32)?, path.clone(), opened)?;
+        session.set_document_dirty(true);
+        session.mark_external_state(ExternalFileState::ChangedOnDisk { revision: reloaded })?;
+        let revision_before = buffer.revision();
+        let outcome =
+            session.reload_external_document(&mut buffer, loaded, collapsed(usize::MAX))?;
+        assert_eq!(outcome.revision_before(), revision_before);
+        assert_eq!(outcome.file_revision(), reloaded);
+        assert_eq!(buffer.materialize_text(), "disk-new");
+        assert!(!buffer.is_dirty());
+        assert_eq!(session.file_revision(), Some(reloaded));
+        assert_eq!(session.external_file_state(), ExternalFileState::InSync);
+        assert!(!session.document_dirty());
+        assert!(matches!(session.state(), DocumentPersistenceState::Clean));
+        fs::remove_file(path)?;
+        Ok(())
+    }
+
+    #[test]
+    fn watcher_state_preserves_save_and_durability_failures_until_explicit_resolution()
+    -> Result<(), Box<dyn Error>> {
+        let path = scratch_path("external-preserves-failures.md");
+        fs::write(&path, "disk")?;
+        let opened = read_file_revision_blocking(&path)?;
+        let changed = FileRevision::new(FileContentHash::from_bytes([9; 32]), 99);
+        let save_failure = Arc::new(DocumentSaveError::FileOperation(FileIoError::Io {
+            operation: "test save failure",
+            path: path.clone(),
+            source: io::Error::new(io::ErrorKind::PermissionDenied, "test denial"),
+        }));
+        let mut failed =
+            DocumentPersistenceSession::for_loaded_file(session_id(35)?, path.clone(), opened)?;
+        failed.set_document_dirty(true);
+        failed.state = DocumentPersistenceState::SaveFailed {
+            error: Arc::clone(&save_failure),
+        };
+        failed.mark_external_state(ExternalFileState::ChangedOnDisk { revision: changed })?;
+        assert_eq!(
+            failed.external_file_state(),
+            ExternalFileState::ChangedOnDisk { revision: changed }
+        );
+        assert!(matches!(
+            failed.state(),
+            DocumentPersistenceState::SaveFailed { error }
+                if Arc::ptr_eq(error, &save_failure)
+        ));
+
+        let durability_failure = Arc::new(DocumentSaveError::CommittedButDirectorySyncFailed {
+            path: path.clone(),
+            committed_revision: opened,
+            source: io::Error::other("test directory sync failure"),
+        });
+        let mut uncertain =
+            DocumentPersistenceSession::for_loaded_file(session_id(36)?, path.clone(), opened)?;
+        uncertain.set_document_dirty(true);
+        uncertain.state = DocumentPersistenceState::DurabilityUncertain {
+            committed_revision: opened,
+            error: Arc::clone(&durability_failure),
+        };
+        uncertain.mark_external_state(ExternalFileState::DeletedOnDisk)?;
+        assert_eq!(
+            uncertain.external_file_state(),
+            ExternalFileState::DeletedOnDisk
+        );
+        assert!(matches!(
+            uncertain.state(),
+            DocumentPersistenceState::DurabilityUncertain {
+                committed_revision,
+                error,
+            } if *committed_revision == opened && Arc::ptr_eq(error, &durability_failure)
+        ));
+
+        // Explicitly adopting a successful reload resolves both orthogonal
+        // failure and watcher states instead of an observation hiding either.
+        let loaded = load_utf8_file_blocking(&path)?;
+        let mut buffer = DocumentBuffer::from_text("local");
+        let _ = failed.reload_external_document(&mut buffer, loaded, collapsed(0))?;
+        assert!(matches!(failed.state(), DocumentPersistenceState::Clean));
+        assert_eq!(failed.external_file_state(), ExternalFileState::InSync);
+
+        fs::remove_file(path)?;
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_recreate_and_overwrite_are_the_only_same_path_resolution_writes()
+    -> Result<(), Box<dyn Error>> {
+        let recreate_path = scratch_path("explicit-recreate.md");
+        let old_revision = FileRevision::new(FileContentHash::from_bytes([6; 32]), 3);
+        let mut recreate_buffer = DocumentBuffer::from_text("recreated");
+        let mut recreate = DocumentPersistenceSession::for_loaded_file(
+            session_id(33)?,
+            recreate_path.clone(),
+            old_revision,
+        )?;
+        recreate.set_document_dirty(true);
+        recreate.mark_external_state(ExternalFileState::DeletedOnDisk)?;
+        let (snapshot, point) = save_pair(&mut recreate_buffer)?;
+        assert!(matches!(
+            recreate.prepare_save_to(
+                snapshot,
+                point,
+                recreate_path.clone(),
+                SavePrecondition::Unmodified(old_revision),
+            ),
+            Err(DocumentSaveError::UnresolvedExternalState { .. })
+        ));
+        let (snapshot, point) = save_pair(&mut recreate_buffer)?;
+        let recreate_job = spawned(recreate.prepare_save_to(
+            snapshot,
+            point,
+            recreate_path.clone(),
+            SavePrecondition::Missing,
+        )?)?;
+        let (recreate_completion, _) = accepted(recreate.accept(recreate_job.run()))?;
+        assert!(recreate_completion.result().is_ok());
+        assert_eq!(recreate.external_file_state(), ExternalFileState::InSync);
+        assert_eq!(fs::read_to_string(&recreate_path)?, "recreated");
+
+        let overwrite_path = scratch_path("explicit-overwrite.md");
+        fs::write(&overwrite_path, "external")?;
+        let external_revision = read_file_revision_blocking(&overwrite_path)?;
+        let mut overwrite_buffer = DocumentBuffer::from_text("local");
+        let mut overwrite = DocumentPersistenceSession::for_loaded_file(
+            session_id(34)?,
+            overwrite_path.clone(),
+            old_revision,
+        )?;
+        overwrite.set_document_dirty(true);
+        overwrite.mark_external_state(ExternalFileState::ChangedOnDisk {
+            revision: external_revision,
+        })?;
+        let (snapshot, point) = save_pair(&mut overwrite_buffer)?;
+        let overwrite_job = spawned(overwrite.prepare_save_to(
+            snapshot,
+            point,
+            overwrite_path.clone(),
+            SavePrecondition::Any,
+        )?)?;
+        let (overwrite_completion, _) = accepted(overwrite.accept(overwrite_job.run()))?;
+        assert!(overwrite_completion.result().is_ok());
+        assert_eq!(overwrite.external_file_state(), ExternalFileState::InSync);
+        assert_eq!(fs::read_to_string(&overwrite_path)?, "local");
+
+        fs::remove_file(recreate_path)?;
+        fs::remove_file(overwrite_path)?;
+        Ok(())
+    }
+
+    #[test]
     fn failed_save_preserves_text_and_current_path() -> Result<(), Box<dyn Error>> {
         let root = scratch_path("failure");
         let target = root.join("missing-parent").join("note.md");
@@ -1505,6 +2012,9 @@ mod tests {
             revision,
         )?;
         session.set_document_dirty(true);
+        session.mark_external_state(ExternalFileState::ChangedOnDisk {
+            revision: FileRevision::new(FileContentHash::from_bytes([4; 32]), 8),
+        })?;
         let (snapshot, point) = save_pair(&mut buffer)?;
         let job = spawned(session.prepare_save_to(
             snapshot,
@@ -1582,6 +2092,9 @@ mod tests {
             original_revision,
         )?;
         session.set_document_dirty(true);
+        session.mark_external_state(ExternalFileState::ChangedOnDisk {
+            revision: FileRevision::new(FileContentHash::from_bytes([4; 32]), 8),
+        })?;
         let (snapshot, point) = save_pair(&mut buffer)?;
         let job = spawned(session.prepare_save_to(
             snapshot,
@@ -1615,6 +2128,7 @@ mod tests {
         assert_eq!(completion.committed_revision(), Some(committed_revision));
         assert_eq!(session.file_revision(), Some(committed_revision));
         assert_eq!(session.target(), Some(destination.as_path()));
+        assert_eq!(session.external_file_state(), ExternalFileState::InSync);
         assert!(session.document_dirty());
         assert!(matches!(
             session.state(),

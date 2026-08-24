@@ -10,6 +10,7 @@ mod autosave;
 mod document_session;
 mod file_filter;
 mod file_tree;
+mod file_watch;
 mod persistence;
 mod recovery;
 mod save;
@@ -30,6 +31,16 @@ pub use file_filter::{WorkspaceEntryKind, classify_workspace_entry};
 pub use file_tree::{
     DEFAULT_MAX_DEPTH, DEFAULT_MAX_NODES, ScanOptions, WorkspaceDiagnostic, WorkspaceScanOptions,
     WorkspaceTree, WorkspaceTreeNode,
+};
+pub use file_watch::{
+    ConfirmedFileWatchState, DEFAULT_FILE_WATCH_DEBOUNCE, DEFAULT_SELF_SAVE_WINDOW,
+    ExternalFileProbe, ExternalFileState, FILE_WATCH_EVENT_QUEUE_CAPACITY, FILE_WATCH_POLL_BATCH,
+    FileWatchAcceptance, FileWatchActivation, FileWatchConfiguration, FileWatchConfigurationToken,
+    FileWatchCoordinator, FileWatchError, FileWatchEvent, FileWatchEventKind, FileWatchGeneration,
+    FileWatchRenameMode, FileWatchService, FileWatchServiceStatus, FileWatchStopHandle,
+    FileWatchTarget, MAX_FILE_WATCH_DEBOUNCE, MIN_FILE_WATCH_DEBOUNCE, NormalizedFileEvent,
+    NormalizedFileEventKind, SelfSaveClassification, SelfSaveRegistry,
+    probe_external_file_blocking,
 };
 pub use persistence::{
     MAX_RESTORE_EXPANDED_DIRECTORIES, MAX_RESTORE_JSON_BYTES, MAX_RESTORE_TABS, RestoreDiagnostic,

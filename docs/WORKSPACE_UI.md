@@ -4,7 +4,9 @@ Step 8B connects the renderer-neutral Workspace Core from Step 8A to the
 formal GPUI application shell. Step 9C adds revision-aware background analysis,
 a native Preview, and a real Outline for those sessions. Step 10A enables safe
 editing and manual save while retaining the same document, editor, analysis,
-Preview, and Outline entities.
+Preview, and Outline entities. Step 10B adds Autosave, pathless Untitled
+sessions, and Crash Recovery. Step 10C adds generation-checked native file
+observation, exact external-state confirmation, and same-entity reload.
 
 ## Ownership and data flow
 
@@ -49,6 +51,11 @@ manual Save / Save As
   -> GPUI background executor
   -> atomic document writer
   -> accepted completion on sole document entity
+
+native file event
+  -> Workspace FileWatchCoordinator + semantic debounce
+  -> GPUI background exact FileRevision probe / UTF-8 load
+  -> exact self-save suppression, same-Entity reload, or explicit conflict
 ```
 
 `umark-workspace` remains renderer- and executor-neutral. It owns canonical
@@ -59,8 +66,10 @@ timers, worker dispatch, and view state. It invokes the established
 executor; it does not call `fs::read_to_string` or parse file bytes itself.
 It captures committed save snapshots from the sole document entity and
 dispatches prepared writes off the main thread; it never materializes editor
-text for saving. `umark-macos` resolves system boundaries, while `umark-app`
-owns persistent state I/O and lifecycle scheduling.
+text for saving. File-watch callbacks likewise do no disk I/O; UI dispatches
+their matured exact probes through the background executor. `umark-macos`
+resolves system boundaries, while `umark-app` owns persistent state I/O and
+lifecycle scheduling.
 
 ## Native path acquisition
 
@@ -143,8 +152,10 @@ The accepted tree is re-revealed after each scan, and the uniform-list scroll
 handle brings the selected active file into view. Empty accepted trees show a
 real empty state instead of an unexplained blank panel.
 
-There is still no filesystem watcher in Step 10A. Refresh Workspace is the only
-claim of freshness and always starts a new scan generation.
+Step 10C retains this scanner as the only tree-index authority. Native watcher
+events may request a normal generation-checked refresh, but do not mutate a
+second incremental tree model. The explicit Refresh Workspace action remains
+available and always starts a new scan generation.
 
 ## Real document sessions
 
@@ -193,16 +204,23 @@ does not add text ownership. Tab switching, theme/mode changes, save, Save As,
 sidebar changes, accepted reparses, and tree refreshes retain all entities; no
 second Rope, source text copy, or Undo stack is created.
 
+Step 10C extends the same invariant to external reload. Freshly loaded bytes
+are adopted by `DocumentBuffer::reload_from_loaded_document` inside the
+existing entity. Source Editor and Native Preview entities remain, while their
+identity-bound caches/analysis are reset and repopulated from the new committed
+snapshot. The tab and Recovery session identities also remain unchanged.
+
 ## Editable real-file contract
 
 A real file opens fail-closed. A Ready load with an initialized persistence
-session remains read-only until the application bootstrap has both installed
-the cancellable macOS termination bridge and attached its application
-coordinator. The Shell starts in a startup-pending gate state; only that
-successful proof sets the formal Source Editor editable. A permanent failure
-keeps Preview, Copy, Find, selection, and scrolling available but blocks real-
-file mutation with an explicit diagnostic. The formal mutation boundary then
-enables:
+session remains read-only until the application bootstrap has installed the
+cancellable macOS termination bridge, attached its application coordinator,
+validated the writable Recovery root, and obtained active native-watcher
+coverage for that file's current path. The Shell evaluates these as one
+compound gate; no individual success blindly sets the Source Editor editable.
+A permanent failure keeps Preview, Copy, Find, selection, and scrolling
+available but blocks real-file mutation with an explicit diagnostic. The
+formal mutation boundary then enables:
 
 - typing, marked-text/IME commit and cancel, Delete, Backspace, Cut, Paste,
   Replace Current, Undo, and Redo through the established transaction/history
@@ -343,6 +361,84 @@ I/O.
 See `PREVIEW_INTEGRATION.md` and `OUTLINE_SIDEBAR.md` for the complete
 generation, resource, virtualization, and navigation contracts.
 
+## File watching and external changes
+
+One renderer-neutral `FileWatchService` owns Notify's macOS FSEvents backend on
+a dedicated stoppable thread. The current Workspace root is watched
+recursively; loose files outside it are represented as exact targets whose
+parents are watched non-recursively. A complete target replacement receives a
+checked generation. The UI retains the latest `desired` targets, at most one
+`submitted` replacement, and the last acknowledged `active` targets. Native
+status, rather than submission, advances active coverage; changes during an
+in-flight replacement are coalesced into the next desired submission. Failure
+remains visible and retries at a controlled deadline instead of spinning.
+Closing/retargeting tabs and changing roots therefore make late events stale
+rather than allowing them to update a newer session.
+
+Active native coverage is part of the compound real-file editing gate. A newly
+Ready file, loose file, or Save-As destination stays fail-closed read-only
+until the active target set covers its current path. It then receives an exact
+probe bound to the current watcher generation, session, canonical path, and
+accepted file revision. Activation probes every Ready session; a completion
+made stale by a load or Save As is reissued with the current identity. Prior
+sessions that remain covered do not become read-only merely because an
+unrelated target replacement is pending.
+
+The callback emits only bounded path/event data. Workspace applies a 150 ms
+semantic debounce, coalesces duplicate Modify events, preserves structural
+event order, and turns queue overflow into explicit rescan evidence. The UI
+then probes existence and exact `FileRevision` on its background executor.
+Neither FSEvents kind nor modification time is treated as disk truth.
+
+A short-lived self-save record includes normalized path, exact committed
+revision, and save generation. Suppression requires a freshly probed
+SHA-256/length match; a time match alone cannot hide another process's write.
+
+Clean changed files reload through the unified persistence/document boundary
+without rebuilding document/editor/Preview entities. Active composition or
+save defers reconciliation before mutation; transient marked text is neither
+discarded nor adopted as disk state. After composition ends, an accepted
+reload begins the new lifecycle with no composition, clears Undo/Redo, makes
+the loaded revision the new clean persistence precondition, projects selection
+safely, and reparses analysis for Preview/Outline. A failed reload resumes an
+exact probe and, for an explicit choice, the same single conflict-prompt flow.
+
+Dirty changed files enter unresolved conflict. Autosave pauses and Recovery
+retains committed local content. Reload from Disk, Keep Local, Save As, Cancel,
+and any separate double-confirmed Overwrite have explicit semantics; ordinary
+Save and Autosave cannot silently overwrite. Confirmed deletion likewise
+requires explicit Recreate, Save As, or guarded Close. Autosave never recreates
+a removed path. Inaccessible paths stay blocked and diagnostic.
+
+If Undo returns a dirty session to its clean save point while an external
+state is pending, UI state is not cleared optimistically. With no active
+composition, save, prompt, or reload, Autosave is canceled and the session
+enters the same exact probe -> clean reload or one-prompt reconciliation lane.
+Otherwise that reconciliation is deferred, so Undo cannot create a second
+dialog or competing reload.
+
+Runtime backend errors invalidate active coverage, fail-close affected files,
+and schedule observable reconfiguration retries. A disconnected status/event
+channel retires the old runtime: polling stops, stop/join runs in the
+background, and a checked restart is scheduled. Workspace's `begin_stop`
+returns an observable `FileWatchStopHandle`; UI retains every such retirement
+until it is joined or transferred. Normal app termination installs a one-way
+shutdown tombstone only after its first accepted final-state flush, aggregates
+the active service and every retirement handle, and joins all of them off the
+GPUI thread. Cancel before that handoff leaves the watcher running and does not
+set the tombstone.
+
+The application-side watcher lifecycle is `NotStarted`, `InFlight`,
+`Completed`, or `Failed`. A successful join is followed by an unconditional
+second current final-state flush before AppKit Allow. Join/flush timeout or
+failure permanently fail-closes real-file editing and later Quit attempts once
+handoff occurred. A late join completion updates lifecycle evidence only; it
+cannot issue a second native reply.
+
+External Rename/Move is not inode-tracked in v0.1. The old path is treated as
+deleted and the normal Workspace scanner may discover the destination. See
+`FILE_WATCHING_AND_CONFLICTS.md` and ADR 026 for the full contract.
+
 ## Manual save and lifecycle guards
 
 The Workspace persistence coordinator owns checked session/generation state,
@@ -377,10 +473,13 @@ Existing active/pending save work settles before the native choice. Only
 Don't Save discards an unstarted pending-latest candidate, never an active
 writer. Save failure/conflict, uncertain durability, invalid session state,
 and Cancel reply NO. Deferred conflicts are presented sequentially after the
-native reply, and the final path-only application-state flush is allowed only
-when its committed generation is still current; superseded results retry.
-During unresolved/failed restore, the explicit `PreservedExisting` outcome
-keeps the prior state rather than serializing partial state.
+native reply. Step 10C surrounds the watcher ownership handoff with two current
+path-only application-state flushes: the first must be accepted before the
+one-way tombstone, every active/retiring watcher must then join, and a second
+unconditional current flush must be accepted before AppKit Allow. Superseded
+flush results recapture and retry. During unresolved/failed restore, the
+explicit `PreservedExisting` outcome keeps the prior state rather than
+serializing partial state.
 
 The architecture resolves the blocker recorded in `BLOCKED_10A.md`. Native
 interaction passed menu/Cmd-Q/developer/external terminate, final-window close,
@@ -394,10 +493,10 @@ See `FILE_EDITING_AND_MANUAL_SAVE.md` and ADR 023 for the exact flow.
 
 ## Deliberate boundaries
 
-Step 10A does not implement Autosave, untitled documents, Recovery UI, file
-watching, clean external reload, deliberate conflict overwrite,
-rename/move/trash, relative Markdown tab navigation, Split, WYSIWYG Edit, file
-associations, `.app` packaging, or DMG work. Preview remains native and uses
-no WebView; raw HTML and diagrams remain inert. Parse/render/Outline/mode/
-scroll state is not persisted. Steps 10B–10E own the remaining file lifecycle
-and Split work; Step 11 owns Rich Editor.
+Step 10C does not implement inode-based external rename tracking, a second
+realtime tree index, Umark New/Rename/Move/Trash operations, relative Markdown
+tab navigation, Split, WYSIWYG Edit, file associations, `.app` packaging, or
+DMG work. Preview remains native and uses no WebView; raw HTML and diagrams
+remain inert. Parse/render/Outline/mode/scroll state is not persisted. Step 10D
+owns Split, Step 10E owns controlled file operations and path/watch updates,
+and Step 11 owns Rich Editor.

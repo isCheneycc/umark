@@ -5,8 +5,9 @@ use std::sync::Arc;
 
 use ropey::{Rope, RopeSlice};
 
-use crate::anchor::AnchorTransform;
+use crate::anchor::{AnchorTransform, TextAnchor};
 use crate::encoding::DocumentMetadata;
+use crate::file_io::{FileRevision, LoadedDocument};
 use crate::line_ending::LineEnding;
 use crate::offset::{
     CharOffset, DocumentError, LineIndex, OffsetEncoding, Utf8Offset, Utf16Offset,
@@ -20,7 +21,7 @@ use crate::transaction::{
 };
 use crate::undo::{DocumentSavePoint, HistoryEntry, UndoHistory};
 
-/// Opaque process-local identity shared by snapshots of one document.
+/// Opaque process-local identity shared by one committed document lifecycle.
 ///
 /// This identity distinguishes independent document sessions whose numeric
 /// revisions may coincide. It is neither persisted nor derived from document
@@ -51,7 +52,8 @@ impl Eq for DocumentIdentity {}
 /// A monotonically increasing version of a document's text.
 ///
 /// Revision zero identifies newly constructed documents. A revision changes
-/// exactly once for each successful primitive mutation and never wraps.
+/// exactly once for each successful primitive mutation or accepted external
+/// reload, and never wraps.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct DocumentRevision(u64);
 
@@ -81,6 +83,46 @@ impl DocumentRevision {
             .checked_add(steps)
             .map(Self)
             .ok_or(DocumentError::RevisionExhausted { current: self.0 })
+    }
+}
+
+/// Result metadata for an explicit replacement from a freshly loaded file.
+///
+/// Reload is a document-lifecycle boundary rather than a user edit. The
+/// returned selection is a best-effort projection into the new committed
+/// text, and the exact file revision lets the caller update its persistence
+/// precondition without sampling the file again.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DocumentReloadOutcome {
+    revision_before: DocumentRevision,
+    revision_after: DocumentRevision,
+    file_revision: FileRevision,
+    selection_suggestion: Selection,
+}
+
+impl DocumentReloadOutcome {
+    /// Returns the live document revision before reload.
+    #[must_use]
+    pub const fn revision_before(self) -> DocumentRevision {
+        self.revision_before
+    }
+
+    /// Returns the live document revision after reload.
+    #[must_use]
+    pub const fn revision_after(self) -> DocumentRevision {
+        self.revision_after
+    }
+
+    /// Returns the exact physical revision of the loaded file.
+    #[must_use]
+    pub const fn file_revision(self) -> FileRevision {
+        self.file_revision
+    }
+
+    /// Returns a directional selection projected into the reloaded text.
+    #[must_use]
+    pub const fn selection_suggestion(self) -> Selection {
+        self.selection_suggestion
     }
 }
 
@@ -490,6 +532,60 @@ impl DocumentBuffer {
     pub fn committed_snapshot(&self) -> Result<DocumentSnapshot, TransactionError> {
         self.ensure_no_composition("create committed snapshot")?;
         Ok(self.snapshot())
+    }
+
+    /// Atomically replaces this document with freshly loaded committed bytes.
+    ///
+    /// This is the narrow external-reload boundary. It keeps the same
+    /// `DocumentBuffer` allocation while replacing text and metadata, clearing
+    /// composition and Undo/Redo, and establishing the loaded state as clean.
+    /// Reload never creates a user Undo entry. Even byte-identical explicit
+    /// reloads advance the document revision once and replace the process-local
+    /// document identity so stale parse, save, and Recovery candidates cannot
+    /// be acknowledged against the new lifecycle.
+    ///
+    /// `selection_before` is projected without materializing text: each anchor
+    /// retains its bias and direction, is capped at the new EOF, and, when it
+    /// lands inside a multi-byte scalar, moves to that scalar's preceding UTF-8
+    /// boundary.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DocumentError::CompositionInProgress`] while either the live
+    /// document or the loaded replacement contains transient marked text.
+    /// Returns [`DocumentError::RevisionExhausted`] without changing any live
+    /// document state when the next revision cannot be represented.
+    pub fn reload_from_loaded_document(
+        &mut self,
+        loaded: LoadedDocument,
+        selection_before: Selection,
+    ) -> Result<DocumentReloadOutcome, DocumentError> {
+        if self.composition.is_some() || loaded.document().composition().is_some() {
+            return Err(DocumentError::CompositionInProgress {
+                operation: "reload from disk",
+            });
+        }
+        let revision_before = self.revision;
+        let revision_after = revision_before.checked_next()?;
+        let history = UndoHistory::new();
+        let saved_state = history.save_point();
+        let (loaded_document, file_revision) = loaded.into_parts();
+        let selection = clamp_selection_to_rope(&loaded_document.rope, selection_before);
+        let DocumentBuffer { rope, metadata, .. } = loaded_document;
+
+        self.rope = rope;
+        self.revision = revision_after;
+        self.metadata = metadata;
+        self.history = history;
+        self.saved_state = saved_state;
+        self.composition = None;
+
+        Ok(DocumentReloadOutcome {
+            revision_before,
+            revision_after,
+            file_revision,
+            selection_suggestion: selection,
+        })
     }
 
     /// Begins an input-method composition with one transient marked-text edit.
@@ -1546,6 +1642,20 @@ fn utf8_to_char(rope: &Rope, offset: Utf8Offset) -> Result<CharOffset, DocumentE
     Ok(CharOffset::new(char_offset))
 }
 
+fn clamp_selection_to_rope(rope: &Rope, selection: Selection) -> Selection {
+    Selection::new(
+        clamp_anchor_to_rope(rope, selection.anchor),
+        clamp_anchor_to_rope(rope, selection.head),
+    )
+}
+
+fn clamp_anchor_to_rope(rope: &Rope, anchor: TextAnchor) -> TextAnchor {
+    let requested = anchor.offset.get().min(rope.len_bytes());
+    let char_offset = rope.byte_to_char(requested);
+    let byte_offset = rope.char_to_byte(char_offset);
+    TextAnchor::new(Utf8Offset::new(byte_offset), anchor.bias)
+}
+
 fn char_to_utf8(rope: &Rope, offset: CharOffset) -> Result<Utf8Offset, DocumentError> {
     let requested = offset.get();
     let char_len = rope.len_chars();
@@ -1760,6 +1870,7 @@ mod tests {
     use super::*;
     use crate::anchor::{AnchorBias, TextAnchor};
     use crate::encoding::{TextEncoding, Utf8Bom};
+    use crate::file_io::FileContentHash;
 
     fn must_ok<T, E: core::fmt::Debug>(result: Result<T, E>) -> T {
         match result {
@@ -1825,6 +1936,27 @@ mod tests {
 
     fn assert_send_sync<T: Send + Sync>() {}
 
+    fn loaded_document(
+        text: &str,
+        metadata: DocumentMetadata,
+        revision_marker: u8,
+    ) -> LoadedDocument {
+        let physical_len = text.len()
+            + if metadata.bom() == Utf8Bom::Present {
+                3
+            } else {
+                0
+            };
+        let file_revision = FileRevision::new(
+            FileContentHash::from_bytes([revision_marker; 32]),
+            physical_len as u64,
+        );
+        LoadedDocument::from_parts(
+            DocumentBuffer::from_text_with_metadata(text, metadata),
+            file_revision,
+        )
+    }
+
     #[test]
     fn construction_preserves_text_and_reports_lengths() {
         let samples = [
@@ -1851,6 +1983,183 @@ mod tests {
             assert_eq!(buffer.chunks().collect::<String>(), text);
             assert_eq!(buffer.revision(), DocumentRevision::INITIAL);
         }
+    }
+
+    #[test]
+    fn loaded_reload_replaces_committed_lifecycle_and_projects_selection() {
+        let mut buffer = DocumentBuffer::from_text("abcdefgh");
+        let edit = transaction(
+            &buffer,
+            vec![TextEdit::new(span(8, 8), "!")],
+            collapsed(8, AnchorBias::Before),
+            collapsed(9, AnchorBias::After),
+            EditKind::Insert,
+        );
+        must_ok(buffer.apply_transaction(edit));
+        must_ok(buffer.undo());
+        assert!(buffer.can_redo());
+
+        let old_snapshot = buffer.snapshot();
+        let old_save_point = buffer.save_point();
+        let revision_before = buffer.revision();
+        let metadata =
+            DocumentMetadata::new(TextEncoding::Utf8, Utf8Bom::Present, LineEnding::CrLf);
+        let loaded = loaded_document("中😀z", metadata, 7);
+        let selection_before = Selection::new(
+            TextAnchor::after(Utf8Offset::new(5)),
+            TextAnchor::before(Utf8Offset::new(2)),
+        );
+
+        let outcome = must_ok(buffer.reload_from_loaded_document(loaded, selection_before));
+
+        assert_eq!(outcome.revision_before(), revision_before);
+        assert_eq!(outcome.revision_after().get(), revision_before.get() + 1);
+        assert_eq!(outcome.file_revision().content_hash().as_bytes(), &[7; 32]);
+        assert_eq!(outcome.file_revision().byte_len(), 11);
+        assert_eq!(
+            outcome.selection_suggestion(),
+            Selection::new(
+                TextAnchor::after(Utf8Offset::new(3)),
+                TextAnchor::before(Utf8Offset::new(0)),
+            )
+        );
+        assert!(outcome.selection_suggestion().is_reversed());
+        assert_eq!(buffer.materialize_text(), "中😀z");
+        assert_eq!(buffer.metadata(), metadata);
+        assert_eq!(buffer.revision(), outcome.revision_after());
+        assert!(buffer.composition().is_none());
+        assert!(!buffer.can_undo());
+        assert!(!buffer.can_redo());
+        assert_eq!(buffer.undo_history().retained_text_bytes(), Some(0));
+        assert!(!buffer.is_dirty());
+        assert_eq!(old_snapshot.materialize_text(), "abcdefgh");
+        let new_snapshot = must_ok(buffer.committed_snapshot());
+        assert_ne!(
+            old_snapshot.document_identity(),
+            new_snapshot.document_identity()
+        );
+        assert!(matches!(
+            buffer.acknowledge_saved(&old_save_point),
+            Err(TransactionError::SavePointDocumentMismatch)
+        ));
+        assert!(!buffer.is_dirty());
+    }
+
+    #[test]
+    fn byte_identical_explicit_reload_still_advances_and_invalidates_old_candidates() {
+        let mut buffer = DocumentBuffer::from_text("same");
+        let revision_before = buffer.revision();
+        let old_snapshot = buffer.snapshot();
+        let old_save_point = buffer.save_point();
+        let selection = Selection::new(
+            TextAnchor::before(Utf8Offset::new(1)),
+            TextAnchor::after(Utf8Offset::new(4)),
+        );
+
+        let outcome = must_ok(buffer.reload_from_loaded_document(
+            loaded_document("same", DocumentMetadata::default(), 8),
+            selection,
+        ));
+
+        assert_eq!(outcome.revision_before(), revision_before);
+        assert_eq!(outcome.revision_after().get(), revision_before.get() + 1);
+        assert_eq!(outcome.selection_suggestion(), selection);
+        assert_eq!(buffer.materialize_text(), "same");
+        assert!(!buffer.is_dirty());
+        assert!(!buffer.can_undo());
+        assert!(matches!(
+            buffer.acknowledge_saved(&old_save_point),
+            Err(TransactionError::SavePointDocumentMismatch)
+        ));
+        assert_ne!(
+            old_snapshot.document_identity(),
+            buffer.snapshot().document_identity()
+        );
+    }
+
+    #[test]
+    fn reload_revision_exhaustion_is_atomic() {
+        let metadata = DocumentMetadata::new(TextEncoding::Utf8, Utf8Bom::Absent, LineEnding::Cr);
+        let mut buffer = DocumentBuffer::from_text_with_metadata("local", metadata);
+        buffer.revision = DocumentRevision(u64::MAX);
+        let before = buffer.snapshot();
+        let save_point = buffer.save_point();
+
+        let result = buffer.reload_from_loaded_document(
+            loaded_document("disk", DocumentMetadata::default(), 9),
+            collapsed(0, AnchorBias::Before),
+        );
+
+        assert!(matches!(
+            result,
+            Err(DocumentError::RevisionExhausted { current: u64::MAX })
+        ));
+        assert_eq!(buffer.materialize_text(), before.materialize_text());
+        assert_eq!(buffer.revision(), DocumentRevision(u64::MAX));
+        assert_eq!(buffer.metadata(), metadata);
+        assert!(buffer.composition().is_none());
+        assert_eq!(buffer.save_point(), save_point);
+        assert_eq!(
+            buffer.snapshot().document_identity(),
+            before.document_identity()
+        );
+    }
+
+    #[test]
+    fn reload_rejects_active_composition_without_discarding_transient_text() {
+        let mut buffer = DocumentBuffer::from_text("local");
+        let composition = transient(&buffer, 0, 1, "L", collapsed(1, AnchorBias::After));
+        must_ok(buffer.begin_composition(composition, collapsed(0, AnchorBias::Before)));
+        let before = buffer.snapshot();
+        let save_point = buffer.save_point();
+
+        let result = buffer.reload_from_loaded_document(
+            loaded_document("disk", DocumentMetadata::default(), 9),
+            collapsed(0, AnchorBias::Before),
+        );
+
+        assert!(matches!(
+            result,
+            Err(DocumentError::CompositionInProgress {
+                operation: "reload from disk"
+            })
+        ));
+        assert_eq!(buffer.materialize_text(), before.materialize_text());
+        assert_eq!(buffer.revision(), before.revision());
+        assert!(buffer.composition().is_some());
+        assert_eq!(buffer.save_point(), save_point);
+        assert_eq!(
+            buffer.snapshot().document_identity(),
+            before.document_identity()
+        );
+    }
+
+    #[test]
+    fn ten_megabyte_loaded_reload_keeps_one_buffer_and_clean_history() {
+        const TEN_MIB: usize = 10 * 1024 * 1024;
+
+        let mut buffer = DocumentBuffer::from_text("old");
+        let text = "x".repeat(TEN_MIB);
+        let loaded = loaded_document(&text, DocumentMetadata::default(), 10);
+        drop(text);
+        let outcome = must_ok(buffer.reload_from_loaded_document(
+            loaded,
+            Selection::collapsed_at(Utf8Offset::new(usize::MAX), AnchorBias::After),
+        ));
+
+        assert_eq!(buffer.len_bytes(), TEN_MIB);
+        assert_eq!(
+            outcome.selection_suggestion().head.offset,
+            Utf8Offset::new(TEN_MIB)
+        );
+        assert_eq!(
+            must_ok(buffer.slice_to_string(span(TEN_MIB / 2, TEN_MIB / 2 + 4))),
+            "xxxx"
+        );
+        assert_eq!(buffer.revision(), DocumentRevision(1));
+        assert!(!buffer.is_dirty());
+        assert!(!buffer.can_undo());
+        assert!(!buffer.can_redo());
     }
 
     #[test]

@@ -25,12 +25,14 @@ pub mod transaction;
 pub mod undo;
 
 pub use anchor::{AnchorBias, AnchorTransform, AnchorTransformError, TextAnchor};
-pub use buffer::{DocumentBuffer, DocumentIdentity, DocumentRevision, DocumentSnapshot};
+pub use buffer::{
+    DocumentBuffer, DocumentIdentity, DocumentReloadOutcome, DocumentRevision, DocumentSnapshot,
+};
 pub use encoding::{DocumentMetadata, TextEncoding, Utf8Bom};
 pub use file_io::{
     AtomicSaveOutcome, FileContentHash, FileIoError, FileRevision, LoadedDocument,
     MAX_UTF8_FILE_BYTES, SavePrecondition, load_utf8_file_blocking, read_file_revision_blocking,
-    save_snapshot_atomic_blocking,
+    read_file_revision_capped_blocking, save_snapshot_atomic_blocking,
 };
 pub use line_ending::LineEnding;
 pub use offset::{CharOffset, DocumentError, LineIndex, OffsetEncoding, Utf8Offset, Utf16Offset};

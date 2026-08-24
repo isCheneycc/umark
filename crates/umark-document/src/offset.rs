@@ -98,6 +98,14 @@ pub enum DocumentError {
         current: u64,
     },
 
+    /// An atomic lifecycle operation was requested while input-method marked
+    /// text was still transient.
+    #[error("{operation} is unavailable while input-method composition is active")]
+    CompositionInProgress {
+        /// The blocked operation.
+        operation: &'static str,
+    },
+
     /// The private text backend violated an invariant expected by Umark.
     #[error("document backend invariant failed during {operation}")]
     BackendInvariant {
