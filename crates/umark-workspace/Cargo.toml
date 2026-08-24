@@ -12,6 +12,7 @@ thiserror.workspace = true
 umark-assets.workspace = true
 umark-document.workspace = true
 umark-markdown.workspace = true
+umark-render-model.workspace = true
 
 [lints]
 workspace = true

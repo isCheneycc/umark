@@ -1,4 +1,5 @@
 use std::fmt::Debug;
+use std::sync::Arc;
 use std::thread;
 
 use umark_document::{
@@ -100,6 +101,31 @@ fn jobs_and_completions_cross_executor_boundaries() {
     assert_eq!(coordinator.accept(completion), ParseAcceptance::Accepted);
     assert_eq!(coordinator.last_accepted_revision(), Some(revision));
     assert_eq!(title(&coordinator), Some("后台 😀"));
+}
+
+#[test]
+fn accepted_completion_and_render_tree_keep_shared_arc_identity() {
+    let document = DocumentBuffer::from_text("# Shared render tree\n");
+    let mut coordinator = ParseCoordinator::new();
+    let completion = scheduled(&mut coordinator, &document, MarkdownOptions::default()).run();
+
+    let completion_document = match completion.clone().into_shared_result() {
+        Ok(document) => document,
+        Err(error) => panic!("expected successful parse, got {error:?}"),
+    };
+    let completion_render_document = Arc::clone(&completion_document.render_document);
+
+    assert_eq!(coordinator.accept(completion), ParseAcceptance::Accepted);
+    let coordinator_document = match coordinator.last_successful_document_shared() {
+        Some(document) => document,
+        None => panic!("accepted parse must retain the shared document"),
+    };
+
+    assert!(Arc::ptr_eq(&completion_document, &coordinator_document));
+    assert!(Arc::ptr_eq(
+        &completion_render_document,
+        &coordinator_document.render_document
+    ));
 }
 
 #[test]

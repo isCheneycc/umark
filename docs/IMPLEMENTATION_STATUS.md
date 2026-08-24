@@ -2,23 +2,30 @@
 
 ## Current milestone
 
-M0 — Step 9A: native GPUI Markdown Preview renderer — **implementation and
-independent automated quality gate complete; Shell integration and native
-visual verification remain pending**
+M0 — Step 9B: document analysis and Outline coordination — **implementation
+and independent automated quality gate complete; Shell integration remains in
+Step 9C**
 
 ## Outcome
 
-> **Step 9A adds a native, read-only GPUI renderer over the existing
-> `Arc<RenderDocument>` authority. Locked GPUI's measured variable-height list
-> virtualizes top-level blocks, while bounded fallbacks prevent a single giant
-> paragraph, compound block, code fence, or table from forcing unbounded View
-> construction or shaping. Paragraphs, headings, lists/tasks, quotes, code,
-> tables, raw fallbacks, links, and image placeholders consume semantic theme
-> tokens. Preview never reparses Markdown, reads files, requests networks,
-> executes raw content, or uses a WebView. Its targeted test/Clippy/Rustdoc
-> gates pass; the full locked Workspace and FFI gates are recorded in the Step
-> 9A handoff before the independent commit. Step 9B owns analysis coordination,
-> and Step 9C owns Shell/Outline integration.**
+> **Step 9B adds one renderer-neutral `DocumentAnalysisSession` per open
+> document lifecycle. It reuses the Step 5C parse coordinator, shares one
+> accepted `Arc<ParsedDocument>` and `Arc<RenderDocument>` with Preview and
+> Outline, rejects stale/foreign/duplicate/closed/transient work, preserves
+> last-good analysis on an accepted error, and exposes source-aware Outline
+> queries without reparsing. Debounce intent remains executor-neutral; Step 9C
+> owns the GPUI 60 ms timer and UI scheduling. The locked Workspace, Rustdoc,
+> dependency, and FFI F1 gates pass.**
+
+The prior milestone result remains accepted:
+
+- Step 9A adds a native, read-only GPUI renderer over the existing
+  `Arc<RenderDocument>` authority. Locked GPUI's measured variable-height list
+  virtualizes top-level blocks, while bounded fallbacks prevent a single giant
+  paragraph, compound block, code fence, or table from forcing unbounded View
+  construction or shaping. Preview never reparses Markdown, reads files,
+  requests networks, executes raw content, or uses a WebView. Its independent
+  locked Workspace and FFI F1 gate passed.
 
 The prior milestone result remains accepted:
 
@@ -120,6 +127,8 @@ The prior milestone results remain accepted:
 
 ## Baseline and locked environment
 
+- Step 9B baseline: `dbca935b3823d6f0dfd9002117db008944664ce4`.
+- Baseline subject: `feat(preview): add native markdown renderer`.
 - Step 9A baseline: `c8c2b5174938734394221b5a8ec2508eed3de173`.
 - Baseline subject: `feat(ui): integrate workspace file tree and document tabs`.
 - Step 8B baseline: `e06bee5aaff2ae2868daa97fda47440e8ffb535b`.
@@ -168,6 +177,29 @@ The prior milestone results remain accepted:
 Release-sensitive builds continue to use the official rustup toolchain. The
 Homebrew Rust installation remains present but is not used to produce Umark
 release artifacts.
+
+## Step 9B document analysis and Outline coordination
+
+`umark-workspace` now owns an executor-neutral `DocumentAnalysisSession` that
+wraps the existing `ParseCoordinator`. Checked debounce intents, parse tickets,
+document revision, session identity, and close/composition barriers make every
+completion traceable and prevent obsolete work from replacing newer analysis.
+The session stores no document text, Rope, GPUI entity, timer, executor, or
+filesystem loader.
+
+`ParsedDocument` now shares its render model as `Arc<RenderDocument>`.
+Preview, Outline, source mapping, diagnostics, and reveal requests therefore
+refer to the same accepted parse without O(n) cloning or a second parse.
+Outline lookup supports render-node identity, current source position, and
+previous/next heading navigation. An accepted latest error remains observable
+while retaining the prior last-good result.
+
+The Step 9B gate passes with 51 Workspace Core tests, 53 Markdown tests, 506
+Workspace unit tests plus 1 theme doctest, warning-denied Clippy/Rustdoc, the
+locked dependency graph, and FFI F1. The Rust static library and Swift Probe
+remain arm64; the Probe remains a macOS binary with minimum version 14.0.
+Production debounce scheduling, Preview/Outline views, mode switching, and
+current-heading presentation remain Step 9C responsibilities.
 
 ## Step 9A native Markdown Preview
 

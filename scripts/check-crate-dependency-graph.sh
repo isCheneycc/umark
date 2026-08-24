@@ -129,6 +129,7 @@ assert_internal_dependencies umark-ui \
 assert_internal_dependencies umark-workspace \
   umark-assets \
   umark-document \
-  umark-markdown
+  umark-markdown \
+  umark-render-model
 
 echo "Umark internal dependency graph: passed"

@@ -1,5 +1,7 @@
 //! Completely owned result of parsing one committed document snapshot.
 
+use std::sync::Arc;
+
 use umark_document::{DocumentRevision, SourceSpan};
 use umark_render_model::{RenderDocument, RenderNodeId};
 
@@ -103,8 +105,12 @@ impl MarkdownDiagnostic {
 pub struct ParsedDocument {
     /// Revision of the committed snapshot supplied to the parser.
     pub revision: DocumentRevision,
-    /// Renderer-neutral semantic document.
-    pub render_document: RenderDocument,
+    /// Shared renderer-neutral semantic document.
+    ///
+    /// The parser allocates this immutable tree once. Preview, workspace, and
+    /// other downstream consumers clone only this `Arc`, never the full render
+    /// tree.
+    pub render_document: Arc<RenderDocument>,
     /// Source-aware block and inline tree.
     pub block_tree: BlockTree,
     /// Mapping from shared node identities to typed source spans.

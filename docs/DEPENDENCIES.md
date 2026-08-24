@@ -256,8 +256,9 @@ document and renderer-neutral model are the stable crate boundary.
 
 ## Workspace Core Dependencies
 
-Step 8A selects four exact external dependencies for `umark-workspace` while
-retaining the crate's accepted internal edges:
+Step 8A selects four exact external dependencies for `umark-workspace`. Step
+9B adds only the renderer-neutral internal `umark-render-model` edge required
+by the analysis session's public Render Document and node-reveal values:
 
 ```text
 umark-workspace
@@ -267,7 +268,8 @@ umark-workspace
 ├── thiserror = 2.0.20
 ├── umark-assets
 ├── umark-document
-└── umark-markdown
+├── umark-markdown
+└── umark-render-model
 ```
 
 `ignore` supplies the sequential, ignore-aware directory walker. Its default

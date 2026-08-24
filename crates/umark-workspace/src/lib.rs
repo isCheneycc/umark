@@ -6,12 +6,18 @@
 
 #![forbid(unsafe_code)]
 
+mod document_session;
 mod file_filter;
 mod file_tree;
 mod persistence;
 mod tabs;
 mod workspace;
 
+pub use document_session::{
+    AnalysisDebounceOutcome, AnalysisRequestRejection, AnalysisRequestToken,
+    DocumentAnalysisDiagnostics, DocumentAnalysisError, DocumentAnalysisSession,
+    DocumentAnalysisState, PreviewRevealRequest,
+};
 pub use file_filter::{WorkspaceEntryKind, classify_workspace_entry};
 pub use file_tree::{
     DEFAULT_MAX_DEPTH, DEFAULT_MAX_NODES, ScanOptions, WorkspaceDiagnostic, WorkspaceScanOptions,

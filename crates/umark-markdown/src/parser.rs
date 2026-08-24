@@ -1,5 +1,7 @@
 //! Synchronous CommonMark/GFM parsing and owned Umark conversion.
 
+use std::sync::Arc;
+
 use comrak::nodes::{
     ListType as ComrakListType, Node, NodeCodeBlock, NodeHeading, NodeList, NodeTaskItem,
     NodeValue, Sourcepos, TableAlignment as ComrakTableAlignment,
@@ -74,7 +76,7 @@ pub fn parse_snapshot(
     let outline = Outline::from_headings(converter.outline_headings);
     Ok(ParsedDocument {
         revision: snapshot.revision(),
-        render_document,
+        render_document: Arc::new(render_document),
         block_tree: BlockTree::new(parsed_blocks),
         source_map: converter.source_map.finish(),
         marker_map: converter.marker_map,

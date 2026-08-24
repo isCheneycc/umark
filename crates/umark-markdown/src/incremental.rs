@@ -615,6 +615,17 @@ impl ParseCoordinator {
         self.last_successful_document.as_deref()
     }
 
+    /// Returns shared ownership of the newest successfully accepted document.
+    ///
+    /// This clones only the coordinator's `Arc`; the parsed document and its
+    /// shared render tree are not deep-cloned. The value can intentionally be
+    /// older than [`Self::last_accepted_revision`] when the latest accepted
+    /// request failed.
+    #[must_use]
+    pub fn last_successful_document_shared(&self) -> Option<Arc<ParsedDocument>> {
+        self.last_successful_document.as_ref().map(Arc::clone)
+    }
+
     /// Returns the latest accepted fatal error, if the latest accepted result failed.
     #[must_use]
     pub const fn last_accepted_error(&self) -> Option<&AcceptedParseError> {

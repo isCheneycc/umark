@@ -2,7 +2,8 @@
 
 ## Status
 
-Accepted on 2026-08-21 by Step 4A.
+Accepted on 2026-08-21 by Step 4A; amended by Step 9B to record the direct
+renderer-neutral Workspace analysis edge.
 
 ## Context
 
@@ -43,7 +44,7 @@ The authoritative direct **internal** dependency graph is:
 | `umark-preview` | `umark-render-model`, `umark-theme` |
 | `umark-render-html` | `umark-render-model`, `umark-theme` |
 | `umark-rich-editor` | `umark-document`, `umark-markdown`, `umark-render-model`, `umark-theme` |
-| `umark-workspace` | `umark-assets`, `umark-document`, `umark-markdown` |
+| `umark-workspace` | `umark-assets`, `umark-document`, `umark-markdown`, `umark-render-model` |
 | `umark-ffi` | `umark-markdown`, `umark-render-html` |
 | `umark-ui` | `umark-document`, `umark-macos`, `umark-preview`, `umark-rich-editor`, `umark-source-editor`, `umark-theme`, `umark-workspace` |
 | `umark-app` | `umark-macos`, `umark-ui` |
@@ -80,8 +81,8 @@ exist.
 - `umark-document`, `umark-render-model`, and `umark-theme` remain foundational
   and do not depend on higher-level business crates.
 - Neither Editor nor Preview depends on `umark-workspace`.
-- `umark-workspace` coordinates assets, documents, and Markdown; it does not
-  own a UI dependency.
+- `umark-workspace` coordinates assets, documents, Markdown analysis, and the
+  renderer-neutral accepted Render Model; it does not own a UI dependency.
 - `umark-ui` is the composition layer that may depend on Workspace and the
   presentation surfaces together.
 - `umark-app` is the application root and depends only on the macOS bridge and
@@ -114,6 +115,25 @@ dependency.
 
 No Rust source, third-party dependency, toolchain version, or GPUI revision
 changed.
+
+## Step 9B amendment
+
+Step 9B adds one direct internal edge:
+
+```text
+umark-workspace -> umark-render-model
+```
+
+The per-document analysis coordinator exposes the accepted
+`Arc<RenderDocument>` and uses `RenderNodeId` in a renderer-neutral Preview
+reveal request. Naming those public types through a transitive Markdown edge
+would hide the real dependency, so the direct edge is explicit. Both crates
+remain below `umark-ui`; `umark-render-model` has no internal dependencies, so
+the graph remains acyclic and the Workspace Core remains GPUI/AppKit-free.
+
+No Preview-to-Workspace edge, parser dependency, external package, GPUI
+revision, or topological layer changes. ADR 021 records the analysis-session
+ownership and acceptance protocol.
 
 ## Alternatives rejected
 
