@@ -11,9 +11,48 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use gpui::{AppContext, Entity};
-use umark_document::{DocumentBuffer, FileIoError, FileRevision};
+use umark_document::{DocumentBuffer, DocumentRevision, FileIoError, FileRevision, Utf8Offset};
+use umark_preview::NativePreview;
 use umark_source_editor::SourceEditor;
-use umark_workspace::{DocumentSessionId, TabDescriptor};
+use umark_workspace::{
+    DocumentAnalysisSession, DocumentOutlineEntry, DocumentSessionId, PreviewRevealRequest,
+    TabDescriptor,
+};
+
+/// Per-tab product mode available during the Step 9 source/preview phase.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub enum DocumentViewMode {
+    /// Formal Source Editor surface.
+    #[default]
+    Source,
+    /// Native GPUI Markdown Preview surface.
+    Preview,
+}
+
+/// Monotonic accepted-document generation attached to Preview events.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct PreviewDocumentGeneration(u64);
+
+impl PreviewDocumentGeneration {
+    /// Initial generation before a successful parse is projected.
+    pub const INITIAL: Self = Self(0);
+
+    /// Returns the process-local generation number.
+    #[must_use]
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+
+    /// Returns the next generation without wrapping.
+    pub fn checked_next(self) -> Result<Self, DocumentSessionError> {
+        self.0
+            .checked_add(1)
+            .map(Self)
+            .ok_or(DocumentSessionError::IdentityExhausted {
+                identity: "preview-document-generation",
+            })
+    }
+}
 
 /// Monotonic identity for one document load attempt.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -406,6 +445,7 @@ impl DocumentOpenErrorView {
 pub struct ReadyDocumentSession {
     document: Entity<DocumentBuffer>,
     source_editor: Entity<SourceEditor>,
+    preview: Entity<NativePreview>,
     file_revision: FileRevision,
 }
 
@@ -421,6 +461,7 @@ impl ReadyDocumentSession {
     pub fn try_new<C: AppContext>(
         document: Entity<DocumentBuffer>,
         source_editor: Entity<SourceEditor>,
+        preview: Entity<NativePreview>,
         file_revision: FileRevision,
         cx: &C,
     ) -> Result<Self, DocumentSessionError> {
@@ -436,6 +477,7 @@ impl ReadyDocumentSession {
         Ok(Self {
             document,
             source_editor,
+            preview,
             file_revision,
         })
     }
@@ -450,6 +492,12 @@ impl ReadyDocumentSession {
     #[must_use]
     pub const fn source_editor(&self) -> &Entity<SourceEditor> {
         &self.source_editor
+    }
+
+    /// Returns the persistent native Preview entity for this session.
+    #[must_use]
+    pub const fn preview(&self) -> &Entity<NativePreview> {
+        &self.preview
     }
 
     /// Returns the disk-byte identity captured during load.
@@ -481,12 +529,19 @@ pub enum DocumentLoadState {
 }
 
 /// One real tab's descriptor and renderer-owned load state.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct UiDocumentSession {
     /// Renderer-neutral tab identity and canonical path.
     pub descriptor: TabDescriptor,
     /// Loading, ready, or failed renderer state.
     pub load_state: DocumentLoadState,
+    analysis: DocumentAnalysisSession,
+    view_mode: DocumentViewMode,
+    projected_revision: Option<DocumentRevision>,
+    preview_generation: PreviewDocumentGeneration,
+    outline_rows: Vec<DocumentOutlineEntry>,
+    source_heading: Option<PreviewRevealRequest>,
+    preview_heading: Option<PreviewRevealRequest>,
 }
 
 impl UiDocumentSession {
@@ -497,8 +552,15 @@ impl UiDocumentSession {
     ) -> Result<Self, DocumentSessionError> {
         validate_ticket(&descriptor, &ticket)?;
         Ok(Self {
+            analysis: DocumentAnalysisSession::new(descriptor.id),
             descriptor,
             load_state: DocumentLoadState::Loading(ticket),
+            view_mode: DocumentViewMode::Source,
+            projected_revision: None,
+            preview_generation: PreviewDocumentGeneration::INITIAL,
+            outline_rows: Vec::new(),
+            source_heading: None,
+            preview_heading: None,
         })
     }
 
@@ -543,6 +605,99 @@ impl UiDocumentSession {
             &self.load_state,
             DocumentLoadState::Loading(ticket) if ticket.generation == generation
         )
+    }
+
+    /// Returns the renderer-neutral analysis coordinator for this tab.
+    #[must_use]
+    pub const fn analysis(&self) -> &DocumentAnalysisSession {
+        &self.analysis
+    }
+
+    /// Returns mutable access for the shell's executor integration only.
+    pub fn analysis_mut(&mut self) -> &mut DocumentAnalysisSession {
+        &mut self.analysis
+    }
+
+    /// Returns this tab's in-memory source/preview choice.
+    #[must_use]
+    pub const fn view_mode(&self) -> DocumentViewMode {
+        self.view_mode
+    }
+
+    /// Switches between existing Source and Preview entities.
+    pub fn set_view_mode(&mut self, mode: DocumentViewMode) -> bool {
+        if self.view_mode == mode {
+            return false;
+        }
+        self.view_mode = mode;
+        true
+    }
+
+    /// Refreshes cached Outline rows after one newly accepted successful parse.
+    ///
+    /// Returns the new generation when a different revision was projected.
+    pub fn refresh_analysis_projection(
+        &mut self,
+    ) -> Result<Option<PreviewDocumentGeneration>, DocumentSessionError> {
+        let revision = self.analysis.current_revision();
+        if revision.is_none() || revision == self.projected_revision {
+            return Ok(None);
+        }
+        self.preview_generation = self.preview_generation.checked_next()?;
+        self.projected_revision = revision;
+        self.outline_rows = self.analysis.flattened_outline();
+        self.source_heading = None;
+        self.preview_heading = None;
+        Ok(Some(self.preview_generation))
+    }
+
+    /// Current accepted Preview generation used to reject delayed events.
+    #[must_use]
+    pub const fn preview_generation(&self) -> PreviewDocumentGeneration {
+        self.preview_generation
+    }
+
+    /// Cached source-ordered rows for the virtual Outline list.
+    #[must_use]
+    pub fn outline_rows(&self) -> &[DocumentOutlineEntry] {
+        &self.outline_rows
+    }
+
+    /// Updates Source-mode current-heading state from a checked caret offset.
+    pub fn update_source_heading(&mut self, revision: DocumentRevision, offset: Utf8Offset) {
+        self.source_heading = if self.analysis.current_revision() == Some(revision) {
+            self.analysis.reveal_for_source_offset(offset)
+        } else {
+            None
+        };
+    }
+
+    /// Applies a Preview visible-heading event only for the projected document
+    /// generation that emitted it.
+    pub fn update_preview_heading(
+        &mut self,
+        generation: PreviewDocumentGeneration,
+        heading: Option<PreviewRevealRequest>,
+    ) -> bool {
+        if generation != self.preview_generation {
+            return false;
+        }
+        self.preview_heading = heading;
+        true
+    }
+
+    /// Returns current heading according to the tab's visible surface.
+    #[must_use]
+    pub const fn current_heading(&self) -> Option<PreviewRevealRequest> {
+        match self.view_mode {
+            DocumentViewMode::Source => self.source_heading,
+            DocumentViewMode::Preview => self.preview_heading,
+        }
+    }
+
+    /// Permanently closes analysis and invalidates late parse completions.
+    pub fn close(&mut self) {
+        let _ = self.analysis.close();
     }
 }
 
@@ -649,8 +804,34 @@ impl std::error::Error for DocumentSessionError {}
 #[cfg(test)]
 mod tests {
     use std::ffi::OsString;
+    use std::sync::Arc;
+
+    use gpui::{AppContext, Context, IntoElement, Render, TestAppContext, Window, div};
+    use umark_document::{FileContentHash, Selection};
+    use umark_theme::umark_light;
 
     use super::*;
+
+    struct ReadySessionHarness {
+        session: UiDocumentSession,
+    }
+
+    impl Render for ReadySessionHarness {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+        }
+    }
+
+    #[derive(Debug, Eq, PartialEq)]
+    struct ReadyObservation {
+        generation: DocumentLoadGeneration,
+        document_entity: gpui::EntityId,
+        source_editor_entity: gpui::EntityId,
+        preview_entity: gpui::EntityId,
+        revision: DocumentRevision,
+        selection: Selection,
+        file_revision: FileRevision,
+    }
 
     fn session(value: u64) -> Result<DocumentSessionId, umark_workspace::WorkspaceError> {
         DocumentSessionId::try_new(value)
@@ -672,6 +853,32 @@ mod tests {
             canonical_path: PathBuf::from(format!("/canonical/{name}")),
             title: OsString::from(name),
         }
+    }
+
+    fn observe_ready<C: AppContext>(
+        session: &UiDocumentSession,
+        cx: &C,
+    ) -> Result<ReadyObservation, io::Error> {
+        let DocumentLoadState::Ready {
+            generation,
+            session,
+        } = &session.load_state
+        else {
+            return Err(io::Error::other("expected a ready document session"));
+        };
+        Ok(ReadyObservation {
+            generation: *generation,
+            document_entity: session.document().entity_id(),
+            source_editor_entity: session.source_editor().entity_id(),
+            preview_entity: session.preview().entity_id(),
+            revision: session
+                .document()
+                .read_with(cx, |document, _| document.revision()),
+            selection: session
+                .source_editor()
+                .read_with(cx, |editor, _| editor.selection()),
+            file_revision: session.file_revision(),
+        })
     }
 
     #[test]
@@ -758,6 +965,187 @@ mod tests {
             ui_session.load_state,
             DocumentLoadState::Failed { .. }
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn view_mode_is_independent_per_tab_and_preserves_loading_state()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut coordinator = DocumentLoadCoordinator::new()?;
+        let first_id = session(1)?;
+        let second_id = session(2)?;
+        let first_descriptor = descriptor(first_id, "first.md");
+        let second_descriptor = descriptor(second_id, "second.md");
+        let first_ticket =
+            spawned(coordinator.prepare(first_id, first_descriptor.canonical_path.clone())?)?;
+        let second_ticket =
+            spawned(coordinator.prepare(second_id, second_descriptor.canonical_path.clone())?)?;
+        let mut first = UiDocumentSession::loading(first_descriptor, first_ticket.clone())?;
+        let second = UiDocumentSession::loading(second_descriptor, second_ticket.clone())?;
+
+        assert_eq!(first.view_mode(), DocumentViewMode::Source);
+        assert_eq!(second.view_mode(), DocumentViewMode::Source);
+        assert!(first.set_view_mode(DocumentViewMode::Preview));
+        assert!(!first.set_view_mode(DocumentViewMode::Preview));
+
+        assert_eq!(first.view_mode(), DocumentViewMode::Preview);
+        assert_eq!(second.view_mode(), DocumentViewMode::Source);
+        assert!(matches!(
+            &first.load_state,
+            DocumentLoadState::Loading(ticket) if ticket == &first_ticket
+        ));
+        assert!(matches!(
+            &second.load_state,
+            DocumentLoadState::Loading(ticket) if ticket == &second_ticket
+        ));
+        assert_eq!(first.analysis().current_revision(), None);
+        assert_eq!(second.analysis().current_revision(), None);
+        assert_eq!(first.projected_revision, None);
+        assert_eq!(second.projected_revision, None);
+        assert!(first.outline_rows().is_empty());
+        assert!(second.outline_rows().is_empty());
+        assert_eq!(
+            first.preview_generation(),
+            PreviewDocumentGeneration::INITIAL
+        );
+        assert_eq!(
+            second.preview_generation(),
+            PreviewDocumentGeneration::INITIAL
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn preview_heading_generation_guard_is_session_local_and_checked()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut coordinator = DocumentLoadCoordinator::new()?;
+        let id = session(1)?;
+        let descriptor = descriptor(id, "heading.md");
+        let ticket = spawned(coordinator.prepare(id, descriptor.canonical_path.clone())?)?;
+        let mut ui_session = UiDocumentSession::loading(descriptor, ticket)?;
+        let future = PreviewDocumentGeneration::INITIAL.checked_next()?;
+
+        assert!(!ui_session.update_preview_heading(future, None));
+        assert!(ui_session.update_preview_heading(PreviewDocumentGeneration::INITIAL, None));
+        assert_eq!(ui_session.current_heading(), None);
+        assert!(matches!(
+            PreviewDocumentGeneration(u64::MAX).checked_next(),
+            Err(DocumentSessionError::IdentityExhausted {
+                identity: "preview-document-generation"
+            })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn accepted_analysis_drives_mode_specific_heading_without_mutating_document_revision()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let text = "# First\nbody\n\n## Second\nmore\n";
+        let document = DocumentBuffer::from_text(text);
+        let original_revision = document.revision();
+        let mut coordinator = DocumentLoadCoordinator::new()?;
+        let id = session(1)?;
+        let descriptor = descriptor(id, "analysis.md");
+        let ticket = spawned(coordinator.prepare(id, descriptor.canonical_path.clone())?)?;
+        let mut ui_session = UiDocumentSession::loading(descriptor, ticket)?;
+
+        let preparation = ui_session
+            .analysis_mut()
+            .prepare_default(document.committed_snapshot()?)?;
+        let job = preparation
+            .into_job()
+            .ok_or_else(|| io::Error::other("initial analysis unexpectedly coalesced"))?;
+        assert_eq!(
+            ui_session.analysis_mut().accept_classified(job.run()),
+            umark_workspace::AnalysisCompletionAcceptance::Accepted
+        );
+        let generation = ui_session
+            .refresh_analysis_projection()?
+            .ok_or_else(|| io::Error::other("accepted analysis was not projected"))?;
+        let rows = ui_session.outline_rows().to_vec();
+        assert_eq!(rows.len(), 2);
+
+        let second_body = text
+            .find("more")
+            .ok_or_else(|| io::Error::other("test body marker missing"))?;
+        ui_session.update_source_heading(original_revision, Utf8Offset::new(second_body));
+        assert_eq!(ui_session.current_heading(), Some(rows[1].reveal));
+
+        assert!(
+            !ui_session
+                .update_preview_heading(PreviewDocumentGeneration::INITIAL, Some(rows[0].reveal),)
+        );
+        assert!(ui_session.update_preview_heading(generation, Some(rows[0].reveal)));
+        assert_eq!(ui_session.current_heading(), Some(rows[1].reveal));
+        assert!(ui_session.set_view_mode(DocumentViewMode::Preview));
+        assert_eq!(ui_session.current_heading(), Some(rows[0].reveal));
+        assert_eq!(document.revision(), original_revision);
+        Ok(())
+    }
+
+    #[gpui::test]
+    fn view_mode_switch_preserves_ready_entities_revision_selection_and_load_generation(
+        cx: &mut TestAppContext,
+    ) {
+        run_ready_entity_identity_test(cx)
+            .unwrap_or_else(|error| panic!("ready entity identity test failed: {error}"));
+    }
+
+    fn run_ready_entity_identity_test(
+        cx: &mut TestAppContext,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut coordinator = DocumentLoadCoordinator::new()?;
+        let id = session(1)?;
+        let descriptor = descriptor(id, "ready.md");
+        let ticket = spawned(coordinator.prepare(id, descriptor.canonical_path.clone())?)?;
+        let generation = ticket.generation();
+        let (harness, cx) = cx.add_window_view(move |window, cx| {
+            let document = cx.new(|_| DocumentBuffer::from_text("# Ready\n\n中文 😀\n"));
+            let editor_document = document.clone();
+            let source_editor = cx.new(|editor_cx| {
+                let mut editor =
+                    SourceEditor::new(editor_document, umark_light(), window, editor_cx);
+                assert!(editor.set_read_only(true, editor_cx));
+                editor
+            });
+            let preview = cx.new(|preview_cx| {
+                NativePreview::new(Arc::new(Default::default()), umark_light(), preview_cx)
+            });
+            let file_revision = FileRevision::new(FileContentHash::from_bytes([7; 32]), 21);
+            let ready =
+                ReadyDocumentSession::try_new(document, source_editor, preview, file_revision, cx)
+                    .unwrap_or_else(|error| {
+                        panic!("failed to construct ready test session: {error}")
+                    });
+            let mut session =
+                UiDocumentSession::loading(descriptor, ticket).unwrap_or_else(|error| {
+                    panic!("failed to construct loading test session: {error}")
+                });
+            assert_eq!(
+                session.apply_ready(generation, ready),
+                SessionTransition::Applied
+            );
+            ReadySessionHarness { session }
+        });
+
+        let before = harness.read_with(cx, |harness, app| observe_ready(&harness.session, app))?;
+        harness.update(cx, |harness, _| {
+            assert!(harness.session.set_view_mode(DocumentViewMode::Preview));
+        });
+        let after_preview =
+            harness.read_with(cx, |harness, app| observe_ready(&harness.session, app))?;
+        harness.update(cx, |harness, _| {
+            assert!(harness.session.set_view_mode(DocumentViewMode::Source));
+        });
+        let after_source =
+            harness.read_with(cx, |harness, app| observe_ready(&harness.session, app))?;
+
+        assert_eq!(before, after_preview);
+        assert_eq!(before, after_source);
+        assert_eq!(
+            harness.read_with(cx, |harness, _| harness.session.view_mode()),
+            DocumentViewMode::Source
+        );
         Ok(())
     }
 

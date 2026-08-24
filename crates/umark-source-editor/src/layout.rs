@@ -128,6 +128,33 @@ pub fn clamp_scroll(
     )
 }
 
+/// Returns the clamped vertical offset that makes a logical line visible.
+///
+/// This uses document line identity rather than the currently shaped viewport,
+/// so navigation to a distant Outline heading works before that line has a
+/// layout entry. A later layout pass may refine glyph geometry without being
+/// responsible for the primary jump.
+#[must_use]
+pub fn reveal_line_scroll(
+    current: Pixels,
+    line_index: usize,
+    total_lines: usize,
+    line_height: Pixels,
+    viewport_height: Pixels,
+) -> Pixels {
+    let line_top = line_height * line_index as f32;
+    let line_bottom = line_top + line_height;
+    let current_bottom = current + viewport_height;
+    let requested = if line_top < current {
+        line_top
+    } else if line_bottom > current_bottom {
+        line_bottom - viewport_height
+    } else {
+        current
+    };
+    clamp_scroll(requested, total_lines, line_height, viewport_height)
+}
+
 /// Converts a y coordinate inside the viewport into a physical line index,
 /// clamped to the document.
 #[must_use]
@@ -158,7 +185,7 @@ mod tests {
 
     use super::{
         LayoutKey, OVERSCAN_LINES, clamp_scroll, line_index_for_y, maximum_scroll,
-        plan_visible_lines,
+        plan_visible_lines, reveal_line_scroll,
     };
     use gpui::px;
     use umark_document::{AnchorBias, DocumentRevision, Utf8Offset};
@@ -215,6 +242,21 @@ mod tests {
         assert_eq!(clamp_scroll(px(-50.), 100, LINE_HEIGHT, px(200.)), px(0.));
         assert_eq!(clamp_scroll(px(99_999.), 100, LINE_HEIGHT, px(200.)), max);
         assert_eq!(clamp_scroll(px(50.), 3, LINE_HEIGHT, px(200.)), px(0.));
+    }
+
+    #[test]
+    fn distant_outline_reveal_uses_logical_lines_not_shaped_cache() {
+        let total = 10 * 1024 * 1024;
+        let target = total / 2;
+        let revealed = reveal_line_scroll(px(0.), target, total, LINE_HEIGHT, px(600.));
+        assert_eq!(revealed, px((target as f32 + 1.0) * 20.0 - 600.0));
+
+        let already_visible = reveal_line_scroll(revealed, target, total, LINE_HEIGHT, px(600.0));
+        assert_eq!(already_visible, revealed);
+        assert_eq!(
+            reveal_line_scroll(px(500.0), 0, total, LINE_HEIGHT, px(600.0)),
+            px(0.0)
+        );
     }
 
     #[test]

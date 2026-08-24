@@ -1,6 +1,7 @@
 pub mod appearance;
 pub mod application;
 pub mod drag_drop;
+pub mod external_url;
 pub mod open_panel;
 pub mod pasteboard;
 pub mod reveal;

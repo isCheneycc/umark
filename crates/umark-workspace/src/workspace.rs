@@ -189,6 +189,11 @@ opaque_id!(WorkspaceId, "workspace");
 opaque_id!(TreeNodeId, "tree-node");
 opaque_id!(DocumentSessionId, "document-session");
 
+/// Renderer-development identity kept outside the product tab allocator's
+/// practical range. It is never persisted or inserted into a `TabModel`.
+pub(crate) const DEVELOPMENT_DEMO_DOCUMENT_SESSION_ID: DocumentSessionId =
+    DocumentSessionId(NonZeroU64::MAX);
+
 /// Checked allocator for process-local workspace identities.
 #[derive(Clone, Debug, Default)]
 pub struct IdentityAllocator {
@@ -210,6 +215,11 @@ impl IdentityAllocator {
 
     /// Allocates the next document-session ID.
     pub fn allocate_document_session(&mut self) -> Result<DocumentSessionId, WorkspaceError> {
+        if self.document_session == u64::MAX - 1 {
+            return Err(WorkspaceError::IdExhausted {
+                identity: "document-session",
+            });
+        }
         allocate_counter(&mut self.document_session, "document-session").map(DocumentSessionId)
     }
 }
@@ -569,6 +579,17 @@ mod tests {
             allocator.allocate_workspace(),
             Err(WorkspaceError::IdExhausted {
                 identity: "workspace"
+            })
+        ));
+
+        let mut document_allocator = IdentityAllocator {
+            document_session: u64::MAX - 1,
+            ..IdentityAllocator::default()
+        };
+        assert!(matches!(
+            document_allocator.allocate_document_session(),
+            Err(WorkspaceError::IdExhausted {
+                identity: "document-session"
             })
         ));
     }

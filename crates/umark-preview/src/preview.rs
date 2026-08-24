@@ -15,7 +15,10 @@ use umark_theme::{ThemeId, UmarkTheme};
 
 use crate::block_renderer::{block_exceeds_budget, render_block};
 use crate::heading_geometry::HeadingLayoutRegistry;
-use crate::image_renderer::{PreviewImageLoadState, bounded_failure_message};
+use crate::image_renderer::{
+    MAX_CACHED_IMAGE_COUNT, MAX_CACHED_IMAGE_PIXELS, MAX_CONCURRENT_IMAGE_REQUESTS,
+    PreviewImageLoadState, PreviewImageResourceUsage, bounded_failure_message,
+};
 use crate::inline_renderer::color_to_hsla;
 use crate::link_handler::PreviewLink;
 use crate::virtualization::PreviewViewport;
@@ -152,6 +155,9 @@ pub struct NativePreview {
     heading_geometry_refresh_pending: bool,
     heading_geometry_refresh_frames: u8,
     image_states: HashMap<RenderNodeId, PreviewImageLoadState>,
+    image_pixels: HashMap<RenderNodeId, u64>,
+    cached_image_pixels: u64,
+    last_image_resource_diagnostic: Option<String>,
     list_state: ListState,
     heading_layouts: HeadingLayoutRegistry,
     focus_handle: FocusHandle,
@@ -186,6 +192,9 @@ impl NativePreview {
             heading_geometry_refresh_pending: true,
             heading_geometry_refresh_frames: 0,
             image_states: HashMap::new(),
+            image_pixels: HashMap::new(),
+            cached_image_pixels: 0,
+            last_image_resource_diagnostic: None,
             list_state,
             heading_layouts: HeadingLayoutRegistry::default(),
             focus_handle: cx.focus_handle().tab_stop(true),
@@ -235,6 +244,9 @@ impl NativePreview {
         self.document = Arc::clone(&document);
         self.document_state = PreviewDocumentState::new(document);
         self.image_states.clear();
+        self.image_pixels.clear();
+        self.cached_image_pixels = 0;
+        self.last_image_resource_diagnostic = None;
         self.pending_reveal = None;
         self.pending_reveal_frames = 0;
         self.heading_geometry_refresh_pending = true;
@@ -316,13 +328,38 @@ impl NativePreview {
     ) -> bool {
         if matches!(
             self.image_states.get(&node_id),
-            Some(PreviewImageLoadState::Loading)
+            Some(PreviewImageLoadState::Loading | PreviewImageLoadState::Loaded(_))
         ) {
             return false;
         }
         let Some(destination) = self.document_state.image_destination(node_id) else {
             return false;
         };
+        if self.image_pixels.len() >= MAX_CACHED_IMAGE_COUNT {
+            self.record_image_failure(
+                node_id,
+                format!(
+                    "document image cache already contains the maximum of {MAX_CACHED_IMAGE_COUNT} images"
+                ),
+                cx,
+            );
+            return false;
+        }
+        if self.cached_image_pixels >= MAX_CACHED_IMAGE_PIXELS {
+            self.record_image_failure(
+                node_id,
+                format!("document image cache reached its {MAX_CACHED_IMAGE_PIXELS}-pixel limit"),
+                cx,
+            );
+            return false;
+        }
+        if self.loading_image_count() >= MAX_CONCURRENT_IMAGE_REQUESTS {
+            self.last_image_resource_diagnostic = Some(format!(
+                "local image request deferred because this document already has {MAX_CONCURRENT_IMAGE_REQUESTS} jobs in flight"
+            ));
+            cx.notify();
+            return false;
+        }
         let destination = destination.to_owned();
         self.image_states
             .insert(node_id, PreviewImageLoadState::Loading);
@@ -338,6 +375,61 @@ impl NativePreview {
         true
     }
 
+    /// Installs validated local image bytes supplied by the application layer.
+    ///
+    /// Preview never resolves a path or performs I/O. The existing image node
+    /// must still belong to the current render snapshot; otherwise a stale
+    /// resource completion is rejected.
+    pub fn set_image_loaded(
+        &mut self,
+        node_id: RenderNodeId,
+        image: Arc<gpui::RenderImage>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.document_state.image_destination(node_id).is_none() {
+            return false;
+        }
+        if !matches!(
+            self.image_states.get(&node_id),
+            Some(PreviewImageLoadState::Loading)
+        ) {
+            self.last_image_resource_diagnostic = Some(format!(
+                "image completion rejected because node {} was not loading",
+                node_id.get()
+            ));
+            cx.notify();
+            return false;
+        }
+        let image_pixels = match decoded_image_pixels(&image) {
+            Ok(image_pixels) => image_pixels,
+            Err(message) => {
+                self.record_image_failure(node_id, message.to_owned(), cx);
+                return true;
+            }
+        };
+        let proposed_pixels = match validate_image_cache_reservation(
+            self.image_pixels.len(),
+            self.cached_image_pixels,
+            image_pixels,
+        ) {
+            Ok(proposed_pixels) => proposed_pixels,
+            Err(error) => {
+                self.record_image_failure(node_id, error.message(), cx);
+                return true;
+            }
+        };
+        self.cached_image_pixels = proposed_pixels;
+        self.image_pixels.insert(node_id, image_pixels);
+        self.image_states
+            .insert(node_id, PreviewImageLoadState::Loaded(image));
+        if let Some(index) = self.document_state.image_top_level_index(node_id) {
+            self.list_state
+                .remeasure_items(index..index.saturating_add(1));
+        }
+        cx.notify();
+        true
+    }
+
     /// Marks an image placeholder as failed with a user-facing error.
     pub fn set_image_failed(
         &mut self,
@@ -348,15 +440,7 @@ impl NativePreview {
         if self.document_state.image_destination(node_id).is_none() {
             return false;
         }
-        self.image_states.insert(
-            node_id,
-            PreviewImageLoadState::Failed(bounded_failure_message(message)),
-        );
-        if let Some(index) = self.document_state.image_top_level_index(node_id) {
-            self.list_state
-                .remeasure_items(index..index.saturating_add(1));
-        }
-        cx.notify();
+        self.record_image_failure(node_id, message, cx);
         true
     }
 
@@ -367,6 +451,73 @@ impl NativePreview {
             .get(&node_id)
             .cloned()
             .unwrap_or(PreviewImageLoadState::AwaitingRequest)
+    }
+
+    /// Current per-document image request and decoded-cache use.
+    #[must_use]
+    pub fn image_resource_usage(&self) -> PreviewImageResourceUsage {
+        PreviewImageResourceUsage {
+            loading_count: self.loading_image_count(),
+            cached_count: self.image_pixels.len(),
+            cached_pixels: self.cached_image_pixels,
+        }
+    }
+
+    /// Latest bounded scheduling or cache diagnostic, without image contents.
+    #[must_use]
+    pub fn last_image_resource_diagnostic(&self) -> Option<&str> {
+        self.last_image_resource_diagnostic.as_deref()
+    }
+
+    fn request_images_for_top_level(&mut self, top_level_index: usize, cx: &mut Context<Self>) {
+        let mut pending = self
+            .document_state
+            .image_top_levels
+            .iter()
+            .filter_map(|(node_id, image_top_level)| {
+                (*image_top_level == top_level_index && !self.image_states.contains_key(node_id))
+                    .then_some(*node_id)
+            })
+            .collect::<Vec<_>>();
+        pending.sort_unstable_by_key(|node_id| node_id.get());
+        for node_id in pending {
+            if !self.request_image_resource(node_id, cx) {
+                break;
+            }
+        }
+    }
+
+    fn loading_image_count(&self) -> usize {
+        self.image_states
+            .values()
+            .filter(|state| matches!(state, PreviewImageLoadState::Loading))
+            .count()
+    }
+
+    fn record_image_failure(
+        &mut self,
+        node_id: RenderNodeId,
+        mut message: String,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(previous_pixels) = self.image_pixels.remove(&node_id) {
+            match self.cached_image_pixels.checked_sub(previous_pixels) {
+                Some(remaining_pixels) => self.cached_image_pixels = remaining_pixels,
+                None => {
+                    self.cached_image_pixels = 0;
+                    message.push_str("; decoded image cache accounting underflowed");
+                }
+            }
+        }
+        let message = bounded_failure_message(message);
+        self.last_image_resource_diagnostic = Some(message.clone());
+        self.image_states
+            .insert(node_id, PreviewImageLoadState::Failed(message));
+        if let Some(index) = self.document_state.image_top_level_index(node_id) {
+            self.list_state
+                .remeasure_items(index..index.saturating_add(1));
+        }
+        cx.notify();
     }
 
     fn scroll_by(&mut self, delta: f32, cx: &mut Context<Self>) {
@@ -507,6 +658,7 @@ impl NativePreview {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
+        self.request_images_for_top_level(index, cx);
         let Some(block) = self.document.blocks.get(index) else {
             return div().h(px(0.0)).into_any_element();
         };
@@ -579,6 +731,61 @@ impl Render for NativePreview {
             }))
             .child(content)
     }
+}
+
+fn decoded_image_pixels(image: &gpui::RenderImage) -> Result<u64, &'static str> {
+    if image.frame_count() != 1 {
+        return Err("preview accepts exactly one decoded image frame");
+    }
+    let size = image.size(0);
+    let width = u64::try_from(size.width.0)
+        .map_err(|_| "decoded image width cannot be represented safely")?;
+    let height = u64::try_from(size.height.0)
+        .map_err(|_| "decoded image height cannot be represented safely")?;
+    if width == 0 || height == 0 {
+        return Err("decoded image dimensions must be nonzero");
+    }
+    width
+        .checked_mul(height)
+        .ok_or("decoded image pixel count overflowed")
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ImageCacheReservationError {
+    ImageCount,
+    PixelOverflow,
+    PixelBudget { proposed_pixels: u64 },
+}
+
+impl ImageCacheReservationError {
+    fn message(self) -> String {
+        match self {
+            Self::ImageCount => format!(
+                "document image cache already contains the maximum of {MAX_CACHED_IMAGE_COUNT} images"
+            ),
+            Self::PixelOverflow => String::from("document image cache pixel accounting overflowed"),
+            Self::PixelBudget { proposed_pixels } => format!(
+                "image would raise the document cache to {proposed_pixels} pixels, above its {MAX_CACHED_IMAGE_PIXELS}-pixel limit"
+            ),
+        }
+    }
+}
+
+fn validate_image_cache_reservation(
+    cached_count: usize,
+    cached_pixels: u64,
+    image_pixels: u64,
+) -> Result<u64, ImageCacheReservationError> {
+    if cached_count >= MAX_CACHED_IMAGE_COUNT {
+        return Err(ImageCacheReservationError::ImageCount);
+    }
+    let proposed_pixels = cached_pixels
+        .checked_add(image_pixels)
+        .ok_or(ImageCacheReservationError::PixelOverflow)?;
+    if proposed_pixels > MAX_CACHED_IMAGE_PIXELS {
+        return Err(ImageCacheReservationError::PixelBudget { proposed_pixels });
+    }
+    Ok(proposed_pixels)
 }
 
 fn top_level_spacing(block: &RenderBlock, theme: &UmarkTheme) -> f32 {
@@ -737,11 +944,47 @@ mod tests {
         }
     }
 
+    fn decoded_test_image() -> Arc<gpui::RenderImage> {
+        let bytes = vec![
+            0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x04, 0x00, 0x00,
+            0x00, 0xb5, 0x1c, 0x0c, 0x02, 0x00, 0x00, 0x00, 0x0b, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0xda, 0x63, 0x64, 0xf8, 0x0f, 0x00, 0x01, 0x05, 0x01, 0x01, 0x27, 0x18, 0xe3, 0x66,
+            0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+        ];
+        match gpui::Image::from_bytes(gpui::ImageFormat::Png, bytes)
+            .to_image_data(gpui::SvgRenderer::new(Arc::new(())))
+        {
+            Ok(image) => image,
+            Err(error) => panic!("valid PNG fixture failed to decode: {error}"),
+        }
+    }
+
     fn text(value: u64, source: &str) -> RenderInline {
         RenderInline {
             id: id(value),
             kind: RenderInlineKind::Text(source.to_owned()),
         }
+    }
+
+    fn image_document(image_count: usize) -> Arc<RenderDocument> {
+        let inlines = (0..image_count)
+            .map(|index| RenderInline {
+                id: id(100 + index as u64),
+                kind: RenderInlineKind::Image(ImageInline {
+                    destination: format!("image-{index}.png"),
+                    title: String::new(),
+                    alt: Vec::new(),
+                }),
+            })
+            .collect();
+        Arc::new(RenderDocument::new(
+            RenderDocumentMetadata::default(),
+            vec![RenderBlock {
+                id: id(1),
+                kind: RenderBlockKind::Paragraph(ParagraphBlock { inlines }),
+            }],
+        ))
     }
 
     #[test]
@@ -882,6 +1125,192 @@ mod tests {
                 PreviewEvent::VisibleHeadingChanged(Some(id(10))),
             ]
         );
+    }
+
+    #[gpui::test]
+    fn visible_block_image_request_is_automatic_and_coalesced(cx: &mut TestAppContext) {
+        let document = Arc::new(RenderDocument::new(
+            RenderDocumentMetadata::default(),
+            vec![RenderBlock {
+                id: id(1),
+                kind: RenderBlockKind::Paragraph(ParagraphBlock {
+                    inlines: vec![RenderInline {
+                        id: id(2),
+                        kind: RenderInlineKind::Image(ImageInline {
+                            destination: "photo.png".to_owned(),
+                            title: String::new(),
+                            alt: vec![text(3, "Photo")],
+                        }),
+                    }],
+                }),
+            }],
+        ));
+        let preview = cx.new(|cx| NativePreview::new(document, umark_light(), cx));
+        let received = Rc::new(RefCell::new(Vec::new()));
+        preview.update(cx, {
+            let received = Rc::clone(&received);
+            |preview, cx| {
+                cx.subscribe(&cx.entity(), move |_, _, event: &PreviewEvent, _| {
+                    received.borrow_mut().push(event.clone());
+                })
+                .detach();
+                preview.request_images_for_top_level(0, cx);
+                preview.request_images_for_top_level(0, cx);
+            }
+        });
+        assert_eq!(
+            received.borrow().as_slice(),
+            [PreviewEvent::ImageResourceRequested {
+                node_id: id(2),
+                destination: "photo.png".to_owned(),
+            }]
+        );
+    }
+
+    #[gpui::test]
+    fn automatic_image_requests_are_concurrent_bounded_and_resume_after_completion(
+        cx: &mut TestAppContext,
+    ) {
+        let preview = cx.new(|cx| NativePreview::new(image_document(4), umark_light(), cx));
+        let received = Rc::new(RefCell::new(Vec::new()));
+        preview.update(cx, {
+            let received = Rc::clone(&received);
+            |preview, cx| {
+                cx.subscribe(&cx.entity(), move |_, _, event: &PreviewEvent, _| {
+                    if let PreviewEvent::ImageResourceRequested { node_id, .. } = event {
+                        received.borrow_mut().push(*node_id);
+                    }
+                })
+                .detach();
+                preview.request_images_for_top_level(0, cx);
+                assert_eq!(
+                    preview.image_resource_usage(),
+                    PreviewImageResourceUsage {
+                        loading_count: MAX_CONCURRENT_IMAGE_REQUESTS,
+                        cached_count: 0,
+                        cached_pixels: 0,
+                    }
+                );
+                assert!(
+                    preview
+                        .last_image_resource_diagnostic()
+                        .is_some_and(|message| message.contains("deferred"))
+                );
+
+                assert!(preview.set_image_failed(id(100), String::from("fixture failure"), cx));
+                preview.request_images_for_top_level(0, cx);
+                assert_eq!(preview.image_resource_usage().loading_count, 2);
+            }
+        });
+        assert_eq!(received.borrow().as_slice(), [id(100), id(101), id(102)]);
+    }
+
+    #[gpui::test]
+    fn decoded_image_cache_count_is_bounded_and_rejection_is_visible(cx: &mut TestAppContext) {
+        let preview = cx.new(|cx| {
+            NativePreview::new(
+                image_document(MAX_CACHED_IMAGE_COUNT + 1),
+                umark_light(),
+                cx,
+            )
+        });
+        let image = decoded_test_image();
+        preview.update(cx, |preview, cx| {
+            for index in 0..MAX_CACHED_IMAGE_COUNT {
+                let node_id = id(100 + index as u64);
+                assert!(preview.request_image_resource(node_id, cx));
+                assert!(preview.set_image_loaded(node_id, Arc::clone(&image), cx));
+            }
+            assert_eq!(
+                preview.image_resource_usage(),
+                PreviewImageResourceUsage {
+                    loading_count: 0,
+                    cached_count: MAX_CACHED_IMAGE_COUNT,
+                    cached_pixels: MAX_CACHED_IMAGE_COUNT as u64,
+                }
+            );
+
+            let rejected = id(100 + MAX_CACHED_IMAGE_COUNT as u64);
+            assert!(!preview.request_image_resource(rejected, cx));
+            assert!(matches!(
+                preview.image_state(rejected),
+                PreviewImageLoadState::Failed(message) if message.contains("maximum")
+            ));
+            assert!(
+                preview
+                    .last_image_resource_diagnostic()
+                    .is_some_and(|message| message.contains("maximum"))
+            );
+        });
+    }
+
+    #[test]
+    fn decoded_image_cache_pixel_budget_rejects_overflow_and_excess() {
+        assert_eq!(
+            validate_image_cache_reservation(1, MAX_CACHED_IMAGE_PIXELS - 1, 1),
+            Ok(MAX_CACHED_IMAGE_PIXELS)
+        );
+        assert_eq!(
+            validate_image_cache_reservation(1, MAX_CACHED_IMAGE_PIXELS, 1),
+            Err(ImageCacheReservationError::PixelBudget {
+                proposed_pixels: MAX_CACHED_IMAGE_PIXELS + 1,
+            })
+        );
+        assert_eq!(
+            validate_image_cache_reservation(1, u64::MAX, 1),
+            Err(ImageCacheReservationError::PixelOverflow)
+        );
+    }
+
+    #[gpui::test]
+    fn validated_image_is_installed_only_for_the_current_render_snapshot(cx: &mut TestAppContext) {
+        let image_document = Arc::new(RenderDocument::new(
+            RenderDocumentMetadata::default(),
+            vec![RenderBlock {
+                id: id(1),
+                kind: RenderBlockKind::Paragraph(ParagraphBlock {
+                    inlines: vec![RenderInline {
+                        id: id(2),
+                        kind: RenderInlineKind::Image(ImageInline {
+                            destination: "photo.png".to_owned(),
+                            title: String::new(),
+                            alt: vec![text(3, "Photo")],
+                        }),
+                    }],
+                }),
+            }],
+        ));
+        let preview = cx.new(|cx| NativePreview::new(image_document, umark_light(), cx));
+        let image = decoded_test_image();
+        preview.update(cx, |preview, cx| {
+            assert!(preview.request_image_resource(id(2), cx));
+            assert!(preview.set_image_loaded(id(2), Arc::clone(&image), cx));
+            match preview.image_state(id(2)) {
+                PreviewImageLoadState::Loaded(installed) => {
+                    assert!(Arc::ptr_eq(&installed, &image));
+                }
+                state => panic!("validated image was not installed: {state:?}"),
+            }
+            assert!(!preview.request_image_resource(id(2), cx));
+        });
+
+        let replacement = Arc::new(RenderDocument::new(
+            RenderDocumentMetadata::default(),
+            Vec::new(),
+        ));
+        preview.update(cx, |preview, cx| {
+            assert!(preview.set_document(replacement, cx));
+            assert_eq!(
+                preview.image_resource_usage(),
+                PreviewImageResourceUsage::default()
+            );
+            assert_eq!(preview.last_image_resource_diagnostic(), None);
+            assert_eq!(
+                preview.image_state(id(2)),
+                PreviewImageLoadState::AwaitingRequest
+            );
+            assert!(!preview.set_image_loaded(id(2), image, cx));
+        });
     }
 
     #[test]

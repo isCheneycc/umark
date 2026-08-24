@@ -23,7 +23,10 @@ pub use block_renderer::{
 pub use code_renderer::{
     LARGE_CODE_BYTES, LARGE_CODE_LINES, PreviewCodeBlock, PreviewCodeDisplay, PreviewCodeLineCount,
 };
-pub use image_renderer::{PreviewImageLoadState, PreviewImagePlaceholder};
+pub use image_renderer::{
+    MAX_CACHED_IMAGE_COUNT, MAX_CACHED_IMAGE_PIXELS, MAX_CONCURRENT_IMAGE_REQUESTS,
+    PreviewImageLoadState, PreviewImagePlaceholder, PreviewImageResourceUsage,
+};
 pub use inline_renderer::{PreviewInline, PreviewInlineKind, PreviewInlineStyle};
 pub use link_handler::{PreviewLink, PreviewLinkKind};
 pub use preview::{NativePreview, PreviewDocumentState, PreviewEvent};

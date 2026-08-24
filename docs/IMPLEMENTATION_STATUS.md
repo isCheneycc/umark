@@ -2,20 +2,31 @@
 
 ## Current milestone
 
-M0 — Step 9B: document analysis and Outline coordination — **implementation
-and independent automated quality gate complete; Shell integration remains in
-Step 9C**
+M0 — Step 9C: native Preview, Source mode, real Outline, and background parse
+integration — **implementation and independent automated quality gate
+complete; manual native-window/visual acceptance remains user-owned**
 
 ## Outcome
 
-> **Step 9B adds one renderer-neutral `DocumentAnalysisSession` per open
-> document lifecycle. It reuses the Step 5C parse coordinator, shares one
-> accepted `Arc<ParsedDocument>` and `Arc<RenderDocument>` with Preview and
-> Outline, rejects stale/foreign/duplicate/closed/transient work, preserves
-> last-good analysis on an accepted error, and exposes source-aware Outline
-> queries without reparsing. Debounce intent remains executor-neutral; Step 9C
-> owns the GPUI 60 ms timer and UI scheduling. The locked Workspace, Rustdoc,
-> dependency, and FFI F1 gates pass.**
+> **Step 9C connects each Ready UI document session to one persistent native
+> Preview and the Step 9B analysis authority. Source and Preview share the
+> existing document and editor entities; accepted background parses drive both
+> Render Model and a virtualized H1-H6 Outline. A 60 ms composition-aware demo
+> debounce, session/revision/generation stale barriers, last-good error policy,
+> safe link routing, bounded local PNG/JPEG/static-WebP decoding, and strict
+> read-only real-file behavior are integrated without WebView or parser work in
+> Preview. The fresh official-rustup gate passes 531 unit tests plus one
+> doctest, warning-denied Clippy/Rustdoc, exact dependency checks, and FFI F1.**
+
+The prior milestone result remains accepted:
+
+- Step 9B adds one renderer-neutral `DocumentAnalysisSession` per open
+  document lifecycle. It reuses the Step 5C parse coordinator, shares one
+  accepted `Arc<ParsedDocument>` and `Arc<RenderDocument>` with Preview and
+  Outline, rejects stale/foreign/duplicate/closed/transient work, preserves
+  last-good analysis on an accepted error, and exposes source-aware Outline
+  queries without reparsing. Step 9C now supplies the GPUI timer, executor,
+  Preview, and Outline consumers while retaining those contracts.
 
 The prior milestone result remains accepted:
 
@@ -127,6 +138,9 @@ The prior milestone results remain accepted:
 
 ## Baseline and locked environment
 
+- Step 9C baseline: `06ce04410b0dc613e81c872fdffa28a7cac846e7`.
+- Baseline subject:
+  `feat(workspace): add document analysis and outline coordination`.
 - Step 9B baseline: `dbca935b3823d6f0dfd9002117db008944664ce4`.
 - Baseline subject: `feat(preview): add native markdown renderer`.
 - Step 9A baseline: `c8c2b5174938734394221b5a8ec2508eed3de173`.
@@ -178,6 +192,53 @@ Release-sensitive builds continue to use the official rustup toolchain. The
 Homebrew Rust installation remains present but is not used to produce Umark
 release artifacts.
 
+## Step 9C Preview, Source mode, and Outline integration
+
+Each Ready `UiDocumentSession` now retains its Step 8B sole document entity and
+Source Editor together with one `DocumentAnalysisSession`, one persistent
+`NativePreview`, and a tab-local Source/Preview mode. Accepted background
+analysis updates the existing Preview with the shared Render Document and
+projects the same parse's Outline into a GPUI virtual list. Mode, theme, and
+tab switches do not recreate document/editor/Preview entities or mutate the
+document; Split remains disabled and WYSIWYG Edit remains absent.
+
+Real files schedule a committed snapshot only after their background UTF-8
+load is Ready. The editable development demo uses a 60 ms GPUI debounce and
+formal editor change events. Composition invalidates pending/in-flight work,
+marked text never enters Preview, and commit/cancel schedules fresh committed
+analysis. Session, document identity, intent sequence, revision, coordinator,
+parse generation, Preview generation, and duplicate classification prevent
+late results or old row callbacks from changing a new tab/snapshot. Accepted
+errors preserve last-good Preview/Outline and expose a Retry that allocates a
+fresh generation.
+
+The real Outline supports H1-H6 hierarchy, duplicate IDs, CJK/Emoji, current
+heading, and Source/Preview reveal without mode or revision changes. Link
+routing permits only validated HTTP/HTTPS/mailto through the macOS boundary;
+fragments remain internal, unsafe schemes are rejected, and relative Markdown
+stays a safe not-yet-opened class. Code copy uses GPUI's clipboard and logs no
+literal.
+
+Local PNG, JPEG, and static WebP decode runs through the public locked GPUI
+path after background containment/symlink/ordinary-file/inode checks, a 32 MiB
+compressed bound, and strict format/dimension/pixel preflight. One image is
+limited to 16,384 px per side and 16,777,216 pixels; one Preview is limited to
+two concurrent jobs, 32 decoded images, and 33,554,432 cached pixels (about
+128 MiB BGRA). Stale completion and resource saturation are observable; cache
+overflow becomes a Failed placeholder. GIF, SVG, AVIF, animated WebP, and
+network images remain unsupported.
+
+The isolated official-rustup gate passes 34 Preview tests, 54 Workspace tests,
+73 UI tests, 148 Source Editor tests, 531 total unit tests plus one theme
+doctest, warning-denied Clippy/Rustdoc, the locked dependency graph, and FFI F1.
+The static library and Swift Probe remain arm64, and the Probe remains macOS
+`minos 14.0`. The app built and launched, but the raw Cargo executable could
+not be addressed by the available computer-control surface, so normal-close
+and Step 7/8/9 visual/system acceptance remain explicitly pending user manual
+verification. See `docs/PREVIEW_INTEGRATION.md`,
+`docs/OUTLINE_SIDEBAR.md`, `docs/adr/022-preview-outline-and-analysis-integration.md`,
+and `docs/STEP_9C_HANDOFF.md`.
+
 ## Step 9B document analysis and Outline coordination
 
 `umark-workspace` now owns an executor-neutral `DocumentAnalysisSession` that
@@ -199,7 +260,8 @@ Workspace unit tests plus 1 theme doctest, warning-denied Clippy/Rustdoc, the
 locked dependency graph, and FFI F1. The Rust static library and Swift Probe
 remain arm64; the Probe remains a macOS binary with minimum version 14.0.
 Production debounce scheduling, Preview/Outline views, mode switching, and
-current-heading presentation remain Step 9C responsibilities.
+current-heading presentation were assigned to Step 9C and are now integrated
+under the contracts above.
 
 ## Step 9A native Markdown Preview
 

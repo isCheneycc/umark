@@ -14,9 +14,9 @@ mod tabs;
 mod workspace;
 
 pub use document_session::{
-    AnalysisDebounceOutcome, AnalysisRequestRejection, AnalysisRequestToken,
-    DocumentAnalysisDiagnostics, DocumentAnalysisError, DocumentAnalysisSession,
-    DocumentAnalysisState, PreviewRevealRequest,
+    AnalysisCompletionAcceptance, AnalysisDebounceOutcome, AnalysisRequestRejection,
+    AnalysisRequestToken, DocumentAnalysisDiagnostics, DocumentAnalysisError,
+    DocumentAnalysisSession, DocumentAnalysisState, DocumentOutlineEntry, PreviewRevealRequest,
 };
 pub use file_filter::{WorkspaceEntryKind, classify_workspace_entry};
 pub use file_tree::{

@@ -9,6 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -19,9 +20,13 @@ use gpui::{
     px, uniform_list,
 };
 use gpui_component::{WindowExt as _, h_flex, tooltip::Tooltip, v_flex};
-use umark_document::{DocumentBuffer, LoadedDocument, load_utf8_file_blocking};
+use umark_document::{
+    AnchorBias, DocumentBuffer, LoadedDocument, Selection, load_utf8_file_blocking,
+};
+use umark_preview::{NativePreview, PreviewEvent, PreviewLink, PreviewLinkKind};
 use umark_workspace::{
-    DocumentSessionId, ScanAcceptance, ScanOptions, ScanPreparation, TabModel, TabOpenStatus,
+    AnalysisCompletionAcceptance, DocumentAnalysisState, DocumentOutlineEntry, DocumentSessionId,
+    PreviewRevealRequest, ScanAcceptance, ScanOptions, ScanPreparation, TabModel, TabOpenStatus,
     TreeNodeId, WorkspaceEntryKind, WorkspaceRestoreStateV1, WorkspaceRoot,
     WorkspaceScanCoordinator,
 };
@@ -37,14 +42,20 @@ use crate::{
     document_session::{
         DocumentLoadAcceptance, DocumentLoadCoordinator, DocumentLoadPreparation,
         DocumentLoadState, DocumentLoadTicket, DocumentOpenErrorKind, DocumentOpenErrorView,
-        ReadyDocumentSession, SessionTransition, UiDocumentSession,
+        DocumentViewMode, PreviewDocumentGeneration, ReadyDocumentSession, SessionTransition,
+        UiDocumentSession,
     },
     document_surface::{
         SOURCE_EDITOR_DEMO_TEXT, render_document_error_surface, render_document_loading_surface,
         render_workspace_empty_document_surface, render_workspace_welcome_surface,
     },
     file_sidebar::render_workspace_file_sidebar,
-    outline_sidebar::render_workspace_outline_sidebar,
+    mode_switcher::{ModeSwitcherHandlers, ModeSwitcherState},
+    outline_sidebar::{OutlineSidebarStatus, render_outline_row, render_workspace_outline_sidebar},
+    preview_integration::{
+        LocalImageLoadAcceptance, LocalImageLoadCoordinator, LocalImageLoadPreparation,
+        load_local_image_blocking,
+    },
     read_only_document_surface::ReadOnlyDocumentSurface,
     settings::{ThemeSelectionHandler, render_settings_content},
     shell_layout::ShellLayout,
@@ -55,7 +66,7 @@ use crate::{
         render_surface_tab,
     },
     theme_adapter::{ShellPalette, ShellTypography, sync_component_theme},
-    title_bar::render_workspace_title_bar,
+    title_bar::{TitleBarHandlers, render_workspace_title_bar},
     workspace_ui::WorkspaceUiModel,
 };
 
@@ -98,9 +109,23 @@ enum SidebarSide {
     Right,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum OutlineOwner {
+    Development(PreviewDocumentGeneration),
+    Document {
+        session_id: DocumentSessionId,
+        generation: PreviewDocumentGeneration,
+    },
+}
+
 #[derive(Clone)]
 struct SidebarResizeDrag {
     side: SidebarSide,
+}
+
+struct DocumentSessionSubscriptions {
+    _source: Subscription,
+    preview: Option<Subscription>,
 }
 
 impl Render for SidebarResizeDrag {
@@ -122,6 +147,7 @@ pub struct UmarkRoot {
     shell_focus: gpui::FocusHandle,
     tree_focus: gpui::FocusHandle,
     tree_scroll: UniformListScrollHandle,
+    outline_scroll: UniformListScrollHandle,
     tab_scroll: ScrollHandle,
     demo_document: Entity<DocumentBuffer>,
     source_editor_demo: Entity<SourceEditorDemo>,
@@ -129,14 +155,17 @@ pub struct UmarkRoot {
     tabs: TabModel,
     sessions: HashMap<DocumentSessionId, UiDocumentSession>,
     read_only_surfaces: HashMap<DocumentSessionId, Entity<ReadOnlyDocumentSurface>>,
+    session_subscriptions: HashMap<DocumentSessionId, DocumentSessionSubscriptions>,
     scan_coordinator: Option<WorkspaceScanCoordinator>,
     load_coordinator: Option<DocumentLoadCoordinator>,
+    image_load_coordinator: Option<LocalImageLoadCoordinator>,
     workspace_root_request_loading: bool,
     workspace_root_request_error: Option<String>,
     workspace_scan_loading: bool,
     workspace_scan_error: Option<String>,
     workspace_scan_diagnostic: Option<String>,
     last_shell_error: Option<String>,
+    last_shell_notice: Option<String>,
     showing_welcome: bool,
     restore_interaction_generation: u64,
     shell_preferences_touched: bool,
@@ -184,24 +213,27 @@ impl UmarkRoot {
         let shell_focus = cx.focus_handle();
         let tree_focus = cx.focus_handle().tab_stop(true);
         let tree_scroll = UniformListScrollHandle::new();
+        let outline_scroll = UniformListScrollHandle::new();
         let tab_scroll = ScrollHandle::new();
         shell_focus.focus(window, cx);
         let appearance_subscription =
             cx.observe_window_appearance(window, Self::window_appearance_changed);
 
-        let (scan_coordinator, load_coordinator, last_shell_error) = match (
+        let (scan_coordinator, load_coordinator, image_load_coordinator, last_shell_error) = match (
             WorkspaceScanCoordinator::new(),
             DocumentLoadCoordinator::new(),
+            LocalImageLoadCoordinator::new(),
         ) {
-            (Ok(scan), Ok(load)) => (Some(scan), Some(load), None),
-            (scan, load) => {
+            (Ok(scan), Ok(load), Ok(image)) => (Some(scan), Some(load), Some(image), None),
+            (scan, load, image) => {
                 let message = format!(
-                    "Workspace coordinators unavailable: scan={}; load={}",
+                    "Workspace coordinators unavailable: scan={}; load={}; image={}",
                     result_label(&scan),
-                    result_label(&load)
+                    result_label(&load),
+                    result_label(&image)
                 );
                 eprintln!("Umark shell: {message}");
-                (scan.ok(), load.ok(), Some(message))
+                (scan.ok(), load.ok(), image.ok(), Some(message))
             }
         };
 
@@ -210,6 +242,7 @@ impl UmarkRoot {
             shell_focus,
             tree_focus,
             tree_scroll,
+            outline_scroll,
             tab_scroll,
             demo_document,
             source_editor_demo,
@@ -217,14 +250,17 @@ impl UmarkRoot {
             tabs: TabModel::new(),
             sessions: HashMap::new(),
             read_only_surfaces: HashMap::new(),
+            session_subscriptions: HashMap::new(),
             scan_coordinator,
             load_coordinator,
+            image_load_coordinator,
             workspace_root_request_loading: false,
             workspace_root_request_error: None,
             workspace_scan_loading: false,
             workspace_scan_error: None,
             workspace_scan_diagnostic: None,
             last_shell_error,
+            last_shell_notice: None,
             showing_welcome: true,
             restore_interaction_generation: 0,
             shell_preferences_touched: false,
@@ -489,7 +525,14 @@ impl UmarkRoot {
 
     fn record_shell_error(&mut self, message: String, cx: &mut Context<Self>) {
         eprintln!("Umark shell: {message}");
+        self.last_shell_notice = None;
         self.last_shell_error = Some(message);
+        cx.notify();
+    }
+
+    fn record_shell_notice(&mut self, message: String, cx: &mut Context<Self>) {
+        eprintln!("Umark shell notice: {message}");
+        self.last_shell_notice = Some(message);
         cx.notify();
     }
 
@@ -571,7 +614,7 @@ impl UmarkRoot {
             .show_surface(ShellSurface::SourceEditorDevelopment);
         cx.defer_in(window, |this, window, cx| {
             this.source_editor_demo
-                .update(cx, |demo, cx| demo.focus_editor(window, cx));
+                .update(cx, |demo, cx| demo.focus_active_surface(window, cx));
         });
         cx.notify();
     }
@@ -741,6 +784,9 @@ impl UmarkRoot {
             if let DocumentLoadState::Ready { session, .. } = &session.load_state {
                 session.source_editor().update(cx, |editor, cx| {
                     editor.set_theme(theme.clone(), cx);
+                });
+                session.preview().update(cx, |preview, cx| {
+                    preview.set_theme(theme.clone(), cx);
                 });
             }
         }
@@ -1314,9 +1360,18 @@ impl UmarkRoot {
                 let (buffer, file_revision) = loaded.into_parts();
                 let document = cx.new(|_| buffer);
                 let theme = self.state.resolved_theme.clone();
+                let editor_theme = theme.clone();
+                let editor_document = document.clone();
                 let editor = cx.new(|cx| {
-                    umark_source_editor::SourceEditor::new(document.clone(), theme, window, cx)
+                    umark_source_editor::SourceEditor::new(
+                        editor_document.clone(),
+                        editor_theme.clone(),
+                        window,
+                        cx,
+                    )
                 });
+                let preview =
+                    cx.new(move |cx| NativePreview::new(Arc::new(Default::default()), theme, cx));
                 editor.update(cx, |editor, cx| {
                     editor.set_read_only(true, cx);
                 });
@@ -1332,6 +1387,7 @@ impl UmarkRoot {
                 let ready = match ReadyDocumentSession::try_new(
                     document,
                     editor.clone(),
+                    preview,
                     file_revision,
                     cx,
                 ) {
@@ -1352,9 +1408,24 @@ impl UmarkRoot {
                     .map(|session| session.apply_ready(generation, ready));
                 match transition {
                     Some(SessionTransition::Applied) => {
+                        let editor_for_subscription = editor.clone();
                         let surface = cx.new(|cx| ReadOnlyDocumentSurface::new(editor, window, cx));
                         self.read_only_surfaces.insert(session_id, surface);
-                        self.clear_shell_error();
+                        let source_subscription = cx.subscribe_in(
+                            &editor_for_subscription,
+                            window,
+                            move |this, _, event: &umark_source_editor::SourceEditorEvent, window, cx| {
+                                this.handle_document_source_event(session_id, *event, window, cx);
+                            },
+                        );
+                        self.session_subscriptions.insert(
+                            session_id,
+                            DocumentSessionSubscriptions {
+                                _source: source_subscription,
+                                preview: None,
+                            },
+                        );
+                        self.schedule_initial_document_analysis(session_id, cx);
                         if self.tabs.active() == Some(session_id) {
                             self.focus_active_document(window, cx);
                         }
@@ -1391,6 +1462,490 @@ impl UmarkRoot {
                     );
                 }
             }
+        }
+    }
+
+    fn schedule_initial_document_analysis(
+        &mut self,
+        session_id: DocumentSessionId,
+        cx: &mut Context<Self>,
+    ) {
+        self.schedule_document_analysis(session_id, false, cx);
+    }
+
+    fn schedule_document_analysis(
+        &mut self,
+        session_id: DocumentSessionId,
+        force_retry: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let document =
+            match self
+                .sessions
+                .get(&session_id)
+                .and_then(|session| match &session.load_state {
+                    DocumentLoadState::Ready { session, .. } => Some(session.document().clone()),
+                    _ => None,
+                }) {
+                Some(document) => document,
+                None => {
+                    self.record_shell_error(
+                        String::from("Preview analysis requires a Ready document session."),
+                        cx,
+                    );
+                    return;
+                }
+            };
+        let snapshot = match document.read(cx).committed_snapshot() {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                self.record_shell_error(format!("Preview snapshot unavailable: {error}"), cx);
+                return;
+            }
+        };
+        let preparation = match self.sessions.get_mut(&session_id).map(|session| {
+            if force_retry {
+                session.analysis_mut().retry_default(snapshot)
+            } else {
+                session.analysis_mut().prepare_default(snapshot)
+            }
+        }) {
+            Some(Ok(preparation)) => preparation,
+            Some(Err(error)) => {
+                self.record_shell_error(format!("Preview analysis could not start: {error}"), cx);
+                return;
+            }
+            None => return,
+        };
+        let Some(job) = preparation.into_job() else {
+            return;
+        };
+        let task = cx.background_executor().spawn(async move { job.run() });
+        cx.spawn(async move |this, cx| {
+            let completion = task.await;
+            if let Err(error) = this.update(cx, move |this, cx| {
+                let completion_revision = completion.revision();
+                let document_is_current = matches!(
+                    this.sessions
+                        .get(&session_id)
+                        .and_then(|session| match &session.load_state {
+                            DocumentLoadState::Ready { session, .. } => {
+                                let document = session.document().read(cx);
+                                Some(
+                                    document.composition().is_none()
+                                        && document.revision() == completion.revision(),
+                                )
+                            }
+                            _ => None,
+                        }),
+                    Some(true)
+                );
+                if !document_is_current {
+                    eprintln!(
+                        "Umark preview parse ignored: session={} revision={} reason=document-not-current",
+                        session_id.get(),
+                        completion_revision.get()
+                    );
+                    return;
+                }
+                let acceptance = this
+                    .sessions
+                    .get_mut(&session_id)
+                    .map(|session| session.analysis_mut().accept_classified(completion));
+                match acceptance {
+                    Some(AnalysisCompletionAcceptance::Accepted) => {
+                        this.project_accepted_document_analysis(session_id, cx);
+                    }
+                    Some(
+                        AnalysisCompletionAcceptance::StaleRevision
+                        | AnalysisCompletionAcceptance::StaleGeneration,
+                    ) => eprintln!(
+                        "Umark preview parse ignored: session={} revision={} reason={acceptance:?}",
+                        session_id.get(),
+                        completion_revision.get()
+                    ),
+                    Some(
+                        AnalysisCompletionAcceptance::ForeignCoordinator
+                        | AnalysisCompletionAcceptance::Duplicate,
+                    ) => this.record_shell_error(
+                        format!(
+                            "Preview analysis rejected an invalid completion: session={} revision={} classification={acceptance:?}",
+                            session_id.get(),
+                            completion_revision.get()
+                        ),
+                        cx,
+                    ),
+                    None => eprintln!(
+                        "Umark preview parse ignored: session={} revision={} reason=session-closed",
+                        session_id.get(),
+                        completion_revision.get()
+                    ),
+                }
+            }) {
+                eprintln!("Umark document parse completion lost its shell: {error}");
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn project_accepted_document_analysis(
+        &mut self,
+        session_id: DocumentSessionId,
+        cx: &mut Context<Self>,
+    ) {
+        let projection = {
+            let Some(session) = self.sessions.get_mut(&session_id) else {
+                return;
+            };
+            let generation = match session.refresh_analysis_projection() {
+                Ok(Some(generation)) => generation,
+                Ok(None) => {
+                    cx.notify();
+                    return;
+                }
+                Err(error) => {
+                    return self.record_shell_error(
+                        format!("Preview projection generation failed: {error}"),
+                        cx,
+                    );
+                }
+            };
+            let Some(document) = session.analysis().current_render_document() else {
+                return self.record_shell_error(
+                    String::from("Accepted analysis had no render document."),
+                    cx,
+                );
+            };
+            let (preview, revision, selection) = match &session.load_state {
+                DocumentLoadState::Ready { session, .. } => (
+                    session.preview().clone(),
+                    session.document().read(cx).revision(),
+                    session.source_editor().read(cx).selection(),
+                ),
+                _ => return,
+            };
+            session.update_source_heading(revision, selection.head.offset);
+            (generation, revision, document, preview)
+        };
+
+        let (generation, document_revision, document, preview) = projection;
+        let subscription = cx.subscribe(&preview, move |this, _, event: &PreviewEvent, cx| {
+            this.handle_document_preview_event(session_id, generation, event.clone(), cx);
+        });
+        if let Some(subscriptions) = self.session_subscriptions.get_mut(&session_id) {
+            subscriptions.preview = Some(subscription);
+        } else {
+            self.record_shell_error(
+                String::from("Preview event subscription lost its document session."),
+                cx,
+            );
+            return;
+        }
+        let projected = preview.update(cx, |preview, cx| preview.set_document(document, cx));
+        if let Some(message) =
+            preview_projection_invariant_error(session_id, generation, document_revision, projected)
+        {
+            self.record_shell_error(message, cx);
+        }
+        cx.notify();
+    }
+
+    fn handle_document_source_event(
+        &mut self,
+        session_id: DocumentSessionId,
+        event: umark_source_editor::SourceEditorEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            umark_source_editor::SourceEditorEvent::DocumentChanged { .. } => {
+                // Real files remain read-only, but an explicitly shared
+                // external mutation still receives a fresh background parse.
+                self.schedule_initial_document_analysis(session_id, cx);
+            }
+            umark_source_editor::SourceEditorEvent::SelectionChanged { selection } => {
+                if let Some(session) = self.sessions.get_mut(&session_id) {
+                    let revision = match &session.load_state {
+                        DocumentLoadState::Ready { session, .. } => {
+                            Some(session.document().read(cx).revision())
+                        }
+                        _ => None,
+                    };
+                    if let Some(revision) = revision {
+                        session.update_source_heading(revision, selection.head.offset);
+                    }
+                }
+                cx.notify();
+            }
+            umark_source_editor::SourceEditorEvent::RequestRevealSelection => {
+                if let Some(editor) =
+                    self.sessions
+                        .get(&session_id)
+                        .and_then(|session| match &session.load_state {
+                            DocumentLoadState::Ready { session, .. } => {
+                                Some(session.source_editor().clone())
+                            }
+                            _ => None,
+                        })
+                {
+                    editor.update(cx, |editor, cx| editor.reveal_selection(cx));
+                }
+            }
+            umark_source_editor::SourceEditorEvent::CompositionChanged
+            | umark_source_editor::SourceEditorEvent::FocusChanged { .. } => {}
+        }
+    }
+
+    fn handle_document_preview_event(
+        &mut self,
+        session_id: DocumentSessionId,
+        generation: PreviewDocumentGeneration,
+        event: PreviewEvent,
+        cx: &mut Context<Self>,
+    ) {
+        let current_generation = self
+            .sessions
+            .get(&session_id)
+            .map(UiDocumentSession::preview_generation);
+        if current_generation != Some(generation) {
+            eprintln!(
+                "Umark preview event ignored: session={} event-generation={} current-generation={:?} reason=stale-generation",
+                session_id.get(),
+                generation.get(),
+                current_generation.map(PreviewDocumentGeneration::get)
+            );
+            return;
+        }
+        match event {
+            PreviewEvent::VisibleHeadingChanged(heading) => {
+                let updated = self.sessions.get_mut(&session_id).is_some_and(|session| {
+                    let reveal =
+                        heading.and_then(|node| session.analysis().preview_reveal_request(node));
+                    session.update_preview_heading(generation, reveal)
+                });
+                if !updated {
+                    self.record_shell_error(
+                        format!(
+                            "Preview heading generation invariant failed: session={} generation={}",
+                            session_id.get(),
+                            generation.get()
+                        ),
+                        cx,
+                    );
+                }
+                cx.notify();
+            }
+            PreviewEvent::LinkActivated(link) => {
+                self.handle_document_preview_link(session_id, generation, link, cx);
+            }
+            PreviewEvent::CopyCodeRequested(_) => {
+                self.record_shell_notice(
+                    String::from("Code copied to the clipboard without changing the document."),
+                    cx,
+                );
+            }
+            PreviewEvent::ImageResourceRequested {
+                node_id,
+                destination,
+            } => {
+                let Some(document_path) = self
+                    .sessions
+                    .get(&session_id)
+                    .map(|session| session.descriptor.canonical_path.clone())
+                else {
+                    return;
+                };
+                let Some(coordinator) = self.image_load_coordinator.as_mut() else {
+                    self.record_shell_error(
+                        String::from("Local image coordinator is unavailable."),
+                        cx,
+                    );
+                    return;
+                };
+                let ticket = match coordinator.prepare(session_id, generation, node_id.get()) {
+                    Ok(LocalImageLoadPreparation::Spawn(ticket)) => ticket,
+                    Ok(LocalImageLoadPreparation::Coalesced(_)) => return,
+                    Err(error) => {
+                        self.record_shell_error(
+                            format!("Local image request rejected: {error}"),
+                            cx,
+                        );
+                        return;
+                    }
+                };
+                let task = cx
+                    .background_executor()
+                    .spawn(async move { load_local_image_blocking(&document_path, &destination) });
+                cx.spawn(async move |this, cx| {
+                    let result = task.await;
+                    if let Err(error) = this.update(cx, move |this, cx| {
+                        let current_generation = this
+                            .sessions
+                            .get(&ticket.session_id())
+                            .map(UiDocumentSession::preview_generation);
+                        let acceptance = match this.image_load_coordinator.as_mut() {
+                            Some(coordinator) => coordinator.accept(&ticket, current_generation),
+                            None => return,
+                        };
+                        match acceptance {
+                            LocalImageLoadAcceptance::Accepted => {}
+                            LocalImageLoadAcceptance::StaleGeneration
+                            | LocalImageLoadAcceptance::Closed => return,
+                            LocalImageLoadAcceptance::ForeignCoordinator => {
+                                this.record_shell_error(
+                                    String::from(
+                                        "A local image result came from a foreign coordinator.",
+                                    ),
+                                    cx,
+                                );
+                                return;
+                            }
+                            LocalImageLoadAcceptance::Duplicate => {
+                                this.record_shell_error(
+                                    String::from(
+                                        "A local image result was delivered more than once.",
+                                    ),
+                                    cx,
+                                );
+                                return;
+                            }
+                        }
+                        let preview = this.sessions.get(&ticket.session_id()).and_then(|session| {
+                            match &session.load_state {
+                                DocumentLoadState::Ready { session, .. } => {
+                                    Some(session.preview().clone())
+                                }
+                                _ => None,
+                            }
+                        });
+                        let Some(preview) = preview else {
+                            return;
+                        };
+                        match result {
+                            Ok(image) => {
+                                let installed = preview.update(cx, |preview, cx| {
+                                    preview.set_image_loaded(node_id, image.image(), cx)
+                                });
+                                if !installed {
+                                    this.record_shell_error(
+                                        format!(
+                                            "Preview image node invariant failed: session={} generation={} node={}",
+                                            ticket.session_id().get(),
+                                            ticket.preview_generation().get(),
+                                            node_id.get()
+                                        ),
+                                        cx,
+                                    );
+                                }
+                            }
+                            Err(error) => {
+                                let recorded = preview.update(cx, |preview, cx| {
+                                    preview.set_image_failed(node_id, error.to_string(), cx)
+                                });
+                                if !recorded {
+                                    this.record_shell_error(
+                                        format!(
+                                            "Preview image failure node invariant failed: session={} generation={} node={}",
+                                            ticket.session_id().get(),
+                                            ticket.preview_generation().get(),
+                                            node_id.get()
+                                        ),
+                                        cx,
+                                    );
+                                }
+                            }
+                        }
+                        cx.notify();
+                    }) {
+                        eprintln!("Umark local image completion lost its shell: {error}");
+                    }
+                })
+                .detach();
+            }
+        }
+    }
+
+    fn handle_document_preview_link(
+        &mut self,
+        session_id: DocumentSessionId,
+        generation: PreviewDocumentGeneration,
+        link: PreviewLink,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .sessions
+            .get(&session_id)
+            .is_none_or(|session| session.preview_generation() != generation)
+        {
+            return;
+        }
+        match link.kind {
+            PreviewLinkKind::InDocumentAnchor => {
+                let Some(anchor) = link.destination.strip_prefix('#') else {
+                    self.record_shell_error(String::from("Malformed Preview anchor rejected."), cx);
+                    return;
+                };
+                let reveal = self
+                    .sessions
+                    .get(&session_id)
+                    .and_then(|session| session.analysis().reveal_for_anchor(anchor));
+                let preview =
+                    self.sessions
+                        .get(&session_id)
+                        .and_then(|session| match &session.load_state {
+                            DocumentLoadState::Ready { session, .. } => {
+                                Some(session.preview().clone())
+                            }
+                            _ => None,
+                        });
+                match (reveal, preview) {
+                    (Some(reveal), Some(preview)) => {
+                        let revealed = preview
+                            .update(cx, |preview, cx| preview.reveal_node(reveal.heading_id, cx));
+                        if !revealed {
+                            self.record_shell_error(
+                                format!(
+                                    "Preview anchor mapping invariant failed: session={} generation={} node={}",
+                                    session_id.get(),
+                                    generation.get(),
+                                    reveal.heading_id.get()
+                                ),
+                                cx,
+                            );
+                        }
+                    }
+                    _ => self.record_shell_error(
+                        String::from("The in-document Preview anchor was not found."),
+                        cx,
+                    ),
+                }
+            }
+            PreviewLinkKind::ExternalHttp | PreviewLinkKind::ExternalMail => {
+                match umark_macos::external_url::CheckedExternalUrl::parse(&link.destination) {
+                    Ok(url) => {
+                        cx.open_url(url.as_str());
+                        self.record_shell_notice(
+                            String::from("External link submitted to the macOS system opener."),
+                            cx,
+                        );
+                    }
+                    Err(error) => self
+                        .record_shell_error(format!("External Preview link rejected: {error}"), cx),
+                }
+            }
+            PreviewLinkKind::RelativeDocument => self.record_shell_error(
+                String::from("Opening relative Markdown links is pending."),
+                cx,
+            ),
+            PreviewLinkKind::RelativeResource => self.record_shell_error(
+                String::from("This relative Preview resource is not a navigable document."),
+                cx,
+            ),
+            PreviewLinkKind::UnsupportedScheme => self.record_shell_error(
+                String::from("Unsafe or unsupported Preview link scheme rejected."),
+                cx,
+            ),
         }
     }
 
@@ -1442,15 +1997,31 @@ impl UmarkRoot {
         let Some(id) = self.tabs.active() else {
             return;
         };
-        if !self.read_only_surfaces.contains_key(&id) {
+        let mode = self.sessions.get(&id).map(UiDocumentSession::view_mode);
+        if mode.is_none() {
             return;
         }
         cx.defer_in(window, move |this, window, cx| {
             if this.should_preserve_transient_focus(window) || this.tabs.active() != Some(id) {
                 return;
             }
-            if let Some(surface) = this.read_only_surfaces.get(&id).cloned() {
-                surface.update(cx, |surface, cx| surface.focus_editor(window, cx));
+            match this.sessions.get(&id).map(UiDocumentSession::view_mode) {
+                Some(DocumentViewMode::Source) => {
+                    if let Some(surface) = this.read_only_surfaces.get(&id).cloned() {
+                        surface.update(cx, |surface, cx| surface.focus_editor(window, cx));
+                    }
+                }
+                Some(DocumentViewMode::Preview) => {
+                    if let Some(preview) = this.sessions.get(&id).and_then(|session| match &session
+                        .load_state
+                    {
+                        DocumentLoadState::Ready { session, .. } => Some(session.preview().clone()),
+                        _ => None,
+                    }) {
+                        cx.focus_view(&preview, window);
+                    }
+                }
+                None => {}
             }
         });
     }
@@ -1513,8 +2084,14 @@ impl UmarkRoot {
                 if let Some(coordinator) = self.load_coordinator.as_mut() {
                     coordinator.close(id);
                 }
-                self.sessions.remove(&id);
+                if let Some(mut session) = self.sessions.remove(&id) {
+                    session.close();
+                }
                 self.read_only_surfaces.remove(&id);
+                self.session_subscriptions.remove(&id);
+                if let Some(coordinator) = self.image_load_coordinator.as_mut() {
+                    coordinator.close(id);
+                }
                 self.reveal_active_document(cx);
                 self.focus_active_document(window, cx);
                 self.mark_tab_state_changed(cx);
@@ -1595,8 +2172,14 @@ impl UmarkRoot {
             if let Some(coordinator) = self.load_coordinator.as_mut() {
                 coordinator.close(id);
             }
-            self.sessions.remove(&id);
+            if let Some(mut session) = self.sessions.remove(&id) {
+                session.close();
+            }
             self.read_only_surfaces.remove(&id);
+            self.session_subscriptions.remove(&id);
+            if let Some(coordinator) = self.image_load_coordinator.as_mut() {
+                coordinator.close(id);
+            }
         }
     }
 
@@ -2027,6 +2610,384 @@ impl UmarkRoot {
         surface_label(self.state.active_surface)
     }
 
+    fn mode_switcher_state(&self, cx: &Context<Self>) -> ModeSwitcherState {
+        #[cfg(debug_assertions)]
+        if self.developer_surface.is_some() {
+            return ModeSwitcherState::default();
+        }
+        if self.state.active_surface == ShellSurface::SourceEditorDevelopment {
+            return ModeSwitcherState {
+                active: Some(self.source_editor_demo.read(cx).view_mode()),
+                source_enabled: true,
+                preview_enabled: true,
+            };
+        }
+        if self.showing_welcome {
+            return ModeSwitcherState::default();
+        }
+        self.tabs
+            .active()
+            .and_then(|id| self.sessions.get(&id))
+            .filter(|session| matches!(session.load_state, DocumentLoadState::Ready { .. }))
+            .map_or_else(ModeSwitcherState::default, |session| ModeSwitcherState {
+                active: Some(session.view_mode()),
+                source_enabled: true,
+                preview_enabled: true,
+            })
+    }
+
+    fn set_active_view_mode(
+        &mut self,
+        mode: DocumentViewMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        #[cfg(debug_assertions)]
+        if self.developer_surface.is_some() {
+            return;
+        }
+        if self.state.active_surface == ShellSurface::SourceEditorDevelopment {
+            self.source_editor_demo.update(cx, |demo, cx| {
+                demo.set_view_mode(mode, cx);
+                demo.focus_active_surface(window, cx);
+            });
+            cx.notify();
+            return;
+        }
+        let Some(active) = self.tabs.active() else {
+            return;
+        };
+        let changed = self
+            .sessions
+            .get_mut(&active)
+            .filter(|session| matches!(session.load_state, DocumentLoadState::Ready { .. }))
+            .is_some_and(|session| session.set_view_mode(mode));
+        if changed {
+            self.focus_active_document(window, cx);
+            cx.notify();
+        }
+    }
+
+    fn retry_document_analysis(&mut self, id: DocumentSessionId, cx: &mut Context<Self>) {
+        self.schedule_document_analysis(id, true, cx);
+    }
+
+    fn render_native_preview_surface(
+        &self,
+        id: DocumentSessionId,
+        session: &UiDocumentSession,
+        palette: &ShellPalette,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let has_last_good = session.analysis().current_revision().is_some();
+        let retry_available = matches!(
+            session.analysis().state(),
+            DocumentAnalysisState::Failed { .. }
+        );
+        let (label, error_without_fallback) = match session.analysis().state() {
+            DocumentAnalysisState::Unparsed => ("Preparing preview…", false),
+            DocumentAnalysisState::Pending { .. } if has_last_good => ("Updating preview…", false),
+            DocumentAnalysisState::Pending { .. } => ("Preparing preview…", false),
+            DocumentAnalysisState::Ready { .. } => ("NATIVE PREVIEW · READ-ONLY", false),
+            DocumentAnalysisState::Failed {
+                last_good: Some(_), ..
+            } => ("Latest parse failed · showing last good preview", false),
+            DocumentAnalysisState::Failed {
+                last_good: None, ..
+            } => ("Preview unavailable", true),
+        };
+        let preview = match &session.load_state {
+            DocumentLoadState::Ready { session, .. } => Some(session.preview().clone()),
+            _ => None,
+        };
+        let mut surface = v_flex()
+            .size_full()
+            .min_h_0()
+            .bg(palette.content_background)
+            .text_color(palette.text_primary)
+            .child(
+                h_flex()
+                    .h(px(36.0))
+                    .w_full()
+                    .flex_none()
+                    .items_center()
+                    .justify_between()
+                    .px_3()
+                    .border_b_1()
+                    .border_color(palette.border_subtle)
+                    .child(div().text_xs().text_color(palette.text_muted).child(label))
+                    .when(retry_available, |bar| {
+                        bar.child(
+                            gpui_component::button::Button::new("retry-preview-analysis")
+                                .label("Retry")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.retry_document_analysis(id, cx);
+                                })),
+                        )
+                    }),
+            );
+        if has_last_good {
+            if let Some(preview) = preview {
+                surface = surface.child(div().min_h_0().flex_1().overflow_hidden().child(preview));
+            }
+        } else {
+            surface = surface.child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_sm()
+                    .text_color(if error_without_fallback {
+                        palette.destructive
+                    } else {
+                        palette.text_muted
+                    })
+                    .child(label),
+            );
+        }
+        surface.into_any_element()
+    }
+
+    fn outline_status(&self, cx: &Context<Self>) -> OutlineSidebarStatus {
+        #[cfg(debug_assertions)]
+        if self.developer_surface.is_some() {
+            return OutlineSidebarStatus::NoDocument;
+        }
+        if self.state.active_surface == ShellSurface::SourceEditorDevelopment {
+            let demo = self.source_editor_demo.read(cx);
+            return outline_status_for_analysis(
+                demo.analysis_state(),
+                demo.outline_rows().is_empty(),
+                demo.has_accepted_analysis(),
+            );
+        }
+        if self.showing_welcome {
+            return OutlineSidebarStatus::NoDocument;
+        }
+        let Some(session) = self
+            .tabs
+            .active()
+            .and_then(|id| self.sessions.get(&id))
+            .filter(|session| matches!(session.load_state, DocumentLoadState::Ready { .. }))
+        else {
+            return OutlineSidebarStatus::NoDocument;
+        };
+        outline_status_for_analysis(
+            session.analysis().state(),
+            session.outline_rows().is_empty(),
+            session.analysis().current_revision().is_some(),
+        )
+    }
+
+    fn outline_row_count(&self, cx: &Context<Self>) -> usize {
+        if self.state.active_surface == ShellSurface::SourceEditorDevelopment {
+            return self.source_editor_demo.read(cx).outline_rows().len();
+        }
+        self.tabs
+            .active()
+            .and_then(|id| self.sessions.get(&id))
+            .map_or(0, |session| session.outline_rows().len())
+    }
+
+    fn outline_row_at(
+        &self,
+        index: usize,
+        cx: &Context<Self>,
+    ) -> Option<(OutlineOwner, DocumentOutlineEntry, bool)> {
+        if self.state.active_surface == ShellSurface::SourceEditorDevelopment {
+            let demo = self.source_editor_demo.read(cx);
+            let row = demo.outline_rows().get(index)?.clone();
+            return Some((
+                OutlineOwner::Development(demo.preview_generation()),
+                row.clone(),
+                demo.current_heading() == Some(row.reveal),
+            ));
+        }
+        let session_id = self.tabs.active()?;
+        let session = self.sessions.get(&session_id)?;
+        let row = session.outline_rows().get(index)?.clone();
+        Some((
+            OutlineOwner::Document {
+                session_id,
+                generation: session.preview_generation(),
+            },
+            row.clone(),
+            session.current_heading() == Some(row.reveal),
+        ))
+    }
+
+    fn render_outline_content(
+        &mut self,
+        status: OutlineSidebarStatus,
+        palette: &ShellPalette,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        let count = self.outline_row_count(cx);
+        if count == 0 {
+            return matches!(
+                status,
+                OutlineSidebarStatus::PendingWithLastGood | OutlineSidebarStatus::ErrorWithLastGood
+            )
+            .then(|| {
+                div()
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .px_3()
+                    .text_center()
+                    .text_xs()
+                    .text_color(palette.text_muted)
+                    .child("No headings in the last accepted revision")
+                    .into_any_element()
+            });
+        }
+        let row_palette = *palette;
+        Some(
+            uniform_list(
+                "outline-virtual-list",
+                count,
+                cx.processor(move |this, range: Range<usize>, _, cx| {
+                    range
+                        .filter_map(|index| this.outline_row_at(index, cx))
+                        .map(|(owner, row, active)| {
+                            let reveal = row.reveal;
+                            let weak = cx.weak_entity();
+                            render_outline_row(
+                                format!("outline-row-{}", reveal.heading_id.get()).into(),
+                                row.title.into(),
+                                row.level,
+                                active,
+                                &row_palette,
+                                Rc::new(move |window, cx| {
+                                    if let Some(shell) = weak.upgrade() {
+                                        shell.update(cx, |this, cx| {
+                                            this.outline_row_clicked(owner, reveal, window, cx);
+                                        });
+                                    }
+                                }),
+                            )
+                        })
+                        .collect()
+                }),
+            )
+            .h_full()
+            .w_full()
+            .track_scroll(&self.outline_scroll)
+            .into_any_element(),
+        )
+    }
+
+    fn outline_row_clicked(
+        &mut self,
+        owner: OutlineOwner,
+        reveal: PreviewRevealRequest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        #[cfg(debug_assertions)]
+        let developer_surface_open = self.developer_surface.is_some();
+        #[cfg(not(debug_assertions))]
+        let developer_surface_open = false;
+        let active_document = self.tabs.active().and_then(|session_id| {
+            self.sessions
+                .get(&session_id)
+                .map(|session| (session_id, session.preview_generation()))
+        });
+        let current_owner = visible_outline_owner(
+            developer_surface_open,
+            self.state.active_surface,
+            self.showing_welcome,
+            self.source_editor_demo.read(cx).preview_generation(),
+            active_document,
+        );
+        let owner_is_current = current_owner == Some(owner);
+        if !owner_is_current {
+            eprintln!("Umark outline activation ignored: reason=stale-owner owner={owner:?}");
+            return;
+        }
+        if matches!(owner, OutlineOwner::Development(_)) {
+            let moved = self
+                .source_editor_demo
+                .update(cx, |demo, cx| match demo.view_mode() {
+                    DocumentViewMode::Source => demo.reveal_source_heading(reveal, window, cx),
+                    DocumentViewMode::Preview => demo.reveal_preview_heading(reveal, cx),
+                });
+            if !moved {
+                self.record_shell_error(
+                    String::from("The selected Outline row is no longer current."),
+                    cx,
+                );
+            }
+            return;
+        }
+        let Some(active) = self.tabs.active() else {
+            return;
+        };
+        let Some((mode, accepted_revision, document, editor, preview)) =
+            self.sessions.get(&active).and_then(|session| {
+                let revision = session.analysis().current_revision()?;
+                match &session.load_state {
+                    DocumentLoadState::Ready { session: ready, .. } => Some((
+                        session.view_mode(),
+                        revision,
+                        ready.document().clone(),
+                        ready.source_editor().clone(),
+                        ready.preview().clone(),
+                    )),
+                    _ => None,
+                }
+            })
+        else {
+            return;
+        };
+        let before = document.read(cx).revision();
+        match mode {
+            DocumentViewMode::Source => {
+                if before != accepted_revision {
+                    self.record_shell_error(
+                        String::from(
+                            "The selected Outline source span belongs to an older document revision.",
+                        ),
+                        cx,
+                    );
+                    return;
+                }
+                let selection =
+                    Selection::collapsed_at(reveal.source_span.start(), AnchorBias::After);
+                editor.update(cx, |editor, cx| {
+                    editor.set_selection(selection, cx);
+                    editor.reveal_offset(reveal.source_span.start().get(), cx);
+                    editor.focus(window, cx);
+                });
+            }
+            DocumentViewMode::Preview => {
+                let revealed =
+                    preview.update(cx, |preview, cx| preview.reveal_node(reveal.heading_id, cx));
+                if !revealed {
+                    self.record_shell_error(
+                        format!(
+                            "Outline/Preview node mapping invariant failed: session={} generation={} node={}",
+                            active.get(),
+                            owner_generation(owner).get(),
+                            reveal.heading_id.get()
+                        ),
+                        cx,
+                    );
+                    return;
+                }
+                cx.focus_view(&preview, window);
+            }
+        }
+        if document.read(cx).revision() != before {
+            self.record_shell_error(
+                String::from("Outline navigation unexpectedly changed the document revision."),
+                cx,
+            );
+        }
+    }
+
     fn render_surface(&self, palette: &ShellPalette, cx: &mut Context<Self>) -> gpui::AnyElement {
         #[cfg(debug_assertions)]
         if let Some(surface) = self.developer_surface {
@@ -2094,20 +3055,25 @@ impl UmarkRoot {
             .into();
         match &session.load_state {
             DocumentLoadState::Loading(_) => render_document_loading_surface(title, palette),
-            DocumentLoadState::Ready { .. } => self.read_only_surfaces.get(&active).map_or_else(
-                || {
-                    div()
-                        .size_full()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .bg(palette.content_background)
-                        .text_color(palette.destructive)
-                        .child("Read-only editor surface unavailable")
-                        .into_any_element()
-                },
-                |surface| surface.clone().into_any_element(),
-            ),
+            DocumentLoadState::Ready { .. } => match session.view_mode() {
+                DocumentViewMode::Source => self.read_only_surfaces.get(&active).map_or_else(
+                    || {
+                        div()
+                            .size_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .bg(palette.content_background)
+                            .text_color(palette.destructive)
+                            .child("Read-only editor surface unavailable")
+                            .into_any_element()
+                    },
+                    |surface| surface.clone().into_any_element(),
+                ),
+                DocumentViewMode::Preview => {
+                    self.render_native_preview_surface(active, session, palette, cx)
+                }
+            },
             DocumentLoadState::Failed { error, .. } => {
                 let retry_id = active;
                 let close_id = active;
@@ -2442,19 +3408,44 @@ impl Render for UmarkRoot {
                 .into_owned()
                 .into()
         });
+        let mode_state = self.mode_switcher_state(cx);
+        let source_mode_weak = cx.weak_entity();
+        let preview_mode_weak = source_mode_weak.clone();
+        let mode_handlers = ModeSwitcherHandlers {
+            source: Rc::new(move |_, window, cx| {
+                if let Some(shell) = source_mode_weak.upgrade() {
+                    shell.update(cx, |this, cx| {
+                        this.set_active_view_mode(DocumentViewMode::Source, window, cx);
+                    });
+                }
+            }),
+            preview: Rc::new(move |_, window, cx| {
+                if let Some(shell) = preview_mode_weak.upgrade() {
+                    shell.update(cx, |this, cx| {
+                        this.set_active_view_mode(DocumentViewMode::Preview, window, cx);
+                    });
+                }
+            }),
+        };
         let title_bar = render_workspace_title_bar(
             &palette,
             workspace_title,
             layout.left_visible,
             layout.right_visible,
-            cx.listener(Self::toggle_left_click),
-            cx.listener(Self::open_settings_click),
-            cx.listener(Self::toggle_right_click),
+            mode_state,
+            mode_handlers,
+            TitleBarHandlers {
+                toggle_left: Rc::new(cx.listener(Self::toggle_left_click)),
+                open_settings: Rc::new(cx.listener(Self::open_settings_click)),
+                toggle_right: Rc::new(cx.listener(Self::toggle_right_click)),
+            },
         );
         let surface = self.render_surface(&palette, cx);
         let tab_bar = self.render_tab_bar(&palette, cx);
         let workspace_tree = self.render_workspace_tree(&palette, cx);
-        let visible_diagnostic = self
+        let outline_status = self.outline_status(cx);
+        let outline_content = self.render_outline_content(outline_status, &palette, cx);
+        let visible_error = self
             .workspace_root_request_error
             .as_ref()
             .map(|error| format!("Workspace root rejected: {error}"))
@@ -2465,6 +3456,10 @@ impl Render for UmarkRoot {
             })
             .or_else(|| self.workspace_scan_diagnostic.clone())
             .or_else(|| self.last_shell_error.clone());
+        let visible_notice = visible_error
+            .is_none()
+            .then(|| self.last_shell_notice.clone())
+            .flatten();
 
         let root = v_flex()
             .id("umark-formal-shell")
@@ -2548,7 +3543,8 @@ impl Render for UmarkRoot {
                     .children(layout.right_visible.then(|| {
                         let sidebar = render_workspace_outline_sidebar(
                             &palette,
-                            self.tabs.active().is_some(),
+                            outline_status,
+                            outline_content,
                             cx.listener(Self::toggle_right_click),
                         );
                         h_flex()
@@ -2559,7 +3555,7 @@ impl Render for UmarkRoot {
                             .into_any_element()
                     })),
             )
-            .children(visible_diagnostic.map(|message| {
+            .children(visible_error.map(|message| {
                 div()
                     .absolute()
                     .bottom_2()
@@ -2569,6 +3565,19 @@ impl Render for UmarkRoot {
                     .rounded_md()
                     .bg(palette.warning)
                     .text_color(palette.content_background)
+                    .text_sm()
+                    .child(message)
+            }))
+            .children(visible_notice.map(|message| {
+                div()
+                    .absolute()
+                    .bottom_2()
+                    .left_2()
+                    .right_2()
+                    .p_2()
+                    .rounded_md()
+                    .bg(palette.selection)
+                    .text_color(palette.text_primary)
                     .text_sm()
                     .child(message)
             }));
@@ -2581,6 +3590,74 @@ impl Render for UmarkRoot {
 
         root
     }
+}
+
+fn outline_status_for_analysis(
+    state: &DocumentAnalysisState,
+    rows_empty: bool,
+    has_last_good: bool,
+) -> OutlineSidebarStatus {
+    match state {
+        DocumentAnalysisState::Unparsed => OutlineSidebarStatus::Parsing,
+        DocumentAnalysisState::Pending { .. } if has_last_good => {
+            OutlineSidebarStatus::PendingWithLastGood
+        }
+        DocumentAnalysisState::Pending { .. } => OutlineSidebarStatus::Parsing,
+        DocumentAnalysisState::Ready { .. } if rows_empty => OutlineSidebarStatus::NoHeadings,
+        DocumentAnalysisState::Ready { .. } => OutlineSidebarStatus::Ready,
+        DocumentAnalysisState::Failed {
+            last_good: Some(_), ..
+        } => OutlineSidebarStatus::ErrorWithLastGood,
+        DocumentAnalysisState::Failed {
+            last_good: None, ..
+        } => OutlineSidebarStatus::ParseError,
+    }
+}
+
+const fn owner_generation(owner: OutlineOwner) -> PreviewDocumentGeneration {
+    match owner {
+        OutlineOwner::Development(generation) | OutlineOwner::Document { generation, .. } => {
+            generation
+        }
+    }
+}
+
+fn preview_projection_invariant_error(
+    session_id: DocumentSessionId,
+    generation: PreviewDocumentGeneration,
+    revision: umark_document::DocumentRevision,
+    projected: bool,
+) -> Option<String> {
+    (!projected).then(|| {
+        format!(
+            "Accepted Preview projection did not replace the render document: session={} generation={} revision={}",
+            session_id.get(),
+            generation.get(),
+            revision.get()
+        )
+    })
+}
+
+fn visible_outline_owner(
+    developer_surface_open: bool,
+    shell_surface: ShellSurface,
+    showing_welcome: bool,
+    development_generation: PreviewDocumentGeneration,
+    active_document: Option<(DocumentSessionId, PreviewDocumentGeneration)>,
+) -> Option<OutlineOwner> {
+    if developer_surface_open {
+        return None;
+    }
+    if shell_surface == ShellSurface::SourceEditorDevelopment {
+        return Some(OutlineOwner::Development(development_generation));
+    }
+    if showing_welcome {
+        return None;
+    }
+    active_document.map(|(session_id, generation)| OutlineOwner::Document {
+        session_id,
+        generation,
+    })
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -2999,6 +4076,139 @@ mod tests {
             surface_label(ShellSurface::SourceEditorDevelopment),
             "Source Editor"
         );
+    }
+
+    #[test]
+    fn visible_outline_owner_rejects_stale_surface_tab_and_generation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let generation_one = PreviewDocumentGeneration::INITIAL.checked_next()?;
+        let generation_two = generation_one.checked_next()?;
+        let session_one = DocumentSessionId::try_new(1)?;
+        let session_two = DocumentSessionId::try_new(2)?;
+
+        assert_eq!(
+            visible_outline_owner(
+                false,
+                ShellSurface::SourceEditorDevelopment,
+                false,
+                generation_one,
+                Some((session_one, generation_two)),
+            ),
+            Some(OutlineOwner::Development(generation_one))
+        );
+        assert_eq!(
+            visible_outline_owner(
+                true,
+                ShellSurface::SourceEditorDevelopment,
+                false,
+                generation_one,
+                Some((session_one, generation_one)),
+            ),
+            None
+        );
+        assert_eq!(
+            visible_outline_owner(
+                false,
+                ShellSurface::Welcome,
+                true,
+                generation_one,
+                Some((session_one, generation_one)),
+            ),
+            None
+        );
+
+        let owner = visible_outline_owner(
+            false,
+            ShellSurface::Welcome,
+            false,
+            generation_one,
+            Some((session_one, generation_one)),
+        );
+        assert_eq!(
+            owner,
+            Some(OutlineOwner::Document {
+                session_id: session_one,
+                generation: generation_one,
+            })
+        );
+        assert_ne!(
+            owner,
+            Some(OutlineOwner::Document {
+                session_id: session_two,
+                generation: generation_one,
+            })
+        );
+        assert_ne!(
+            owner,
+            Some(OutlineOwner::Document {
+                session_id: session_one,
+                generation: generation_two,
+            })
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn accepted_projection_invariant_is_observable_with_full_identity()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let session_id = DocumentSessionId::try_new(17)?;
+        let generation = PreviewDocumentGeneration::INITIAL.checked_next()?;
+        let revision = umark_document::DocumentRevision::INITIAL;
+
+        assert_eq!(
+            preview_projection_invariant_error(session_id, generation, revision, true),
+            None
+        );
+        assert_eq!(
+            preview_projection_invariant_error(session_id, generation, revision, false),
+            Some(String::from(
+                "Accepted Preview projection did not replace the render document: session=17 generation=1 revision=0"
+            ))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn failed_last_good_shell_retry_branch_schedules_fresh_parser_work()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let document = DocumentBuffer::from_text("# Retry projection\n");
+        let mut analysis =
+            umark_workspace::DocumentAnalysisSession::new(DocumentSessionId::try_new(23)?);
+
+        let initial = analysis
+            .prepare_default(document.snapshot())?
+            .into_job()
+            .ok_or_else(|| std::io::Error::other("initial parser work unexpectedly coalesced"))?;
+        let mut invalid_options = initial.options().clone();
+        assert_eq!(
+            analysis.accept_classified(initial.run()),
+            AnalysisCompletionAcceptance::Accepted
+        );
+
+        invalid_options.sourcepos_chars = true;
+        let failing = analysis
+            .prepare(document.snapshot(), invalid_options)?
+            .into_job()
+            .ok_or_else(|| std::io::Error::other("failing parser work unexpectedly coalesced"))?;
+        assert_eq!(
+            analysis.accept_classified(failing.run()),
+            AnalysisCompletionAcceptance::Accepted
+        );
+        assert!(matches!(
+            analysis.state(),
+            DocumentAnalysisState::Failed {
+                last_good: Some(_),
+                ..
+            }
+        ));
+
+        let retry = analysis.retry_default(document.snapshot())?;
+        assert!(retry.into_job().is_some());
+        assert!(matches!(
+            analysis.state(),
+            DocumentAnalysisState::Pending { .. }
+        ));
+        Ok(())
     }
 
     #[test]

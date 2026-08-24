@@ -1,9 +1,11 @@
 # Umark Application Shell
 
-Step 7 established Umark's formal GPUI desktop shell. Step 8B retains that
+Step 7 established Umark's formal GPUI desktop shell. Step 8B retained that
 window, responsive panel, theme, Settings, action, and developer architecture
 while replacing honest placeholders with real Workspace metadata and
-read-only document sessions.
+read-only document sessions. Step 9C connects those sessions to the native
+Preview, background document analysis, and real Outline without enabling real-
+file mutation.
 
 ## Structure
 
@@ -19,10 +21,16 @@ umark-macos
 
 umark-ui
   AppShellState, responsive chrome, WorkspaceUiModel,
-  tabs and GPUI document sessions, settings and theme adapter
+  tabs and GPUI document sessions, Preview/Outline integration,
+  settings and theme adapter
 
 umark-workspace
-  renderer/executor-neutral root, tree, scan, tab, and restore models
+  renderer/executor-neutral root, tree, scan, tab, restore,
+  and DocumentAnalysisSession models
+
+umark-preview
+  native GPUI rendering over Arc<RenderDocument>,
+  no parsing, filesystem, network, or system side effects
 
 umark-theme
   renderer-neutral semantic colors and typography
@@ -35,13 +43,13 @@ umark-source-editor
 `umark-workspace` does not depend on GPUI, AppKit, or `umark-ui`, and it never
 creates a document entity. `umark-ui` does not parse raw file bytes, write
 Workspace documents, or choose an Application Support path. The Shell invokes
-the established Workspace/document blocking jobs on GPUI's background
-executor and creates entities only on the main context after generation
+the established Workspace/document/parse jobs on GPUI's background executor
+and creates or updates entities only on the main context after generation
 acceptance.
 
-Edit, Preview, and Split remain disabled future-mode chrome. A real Markdown
-file is shown as Source and must not be mistaken for the future WYSIWYG Edit
-mode.
+Step 9C enables the truthful temporary Source and Preview modes. Split remains
+genuinely disabled, and WYSIWYG Edit is not presented as working. Source must
+not be mistaken for the future Edit mode.
 
 ## State ownership
 
@@ -63,12 +71,19 @@ selection, and the demo document remain transient.
 - `UiDocumentSession` values for real tabs;
 - one Ready `Entity<DocumentBuffer>` and one Source Editor over that same
   entity for each real document;
+- one renderer-neutral analysis session and one persistent Native Preview for
+  each Ready document session;
+- a tab-local Source/Preview mode, accepted Preview generation, and transient
+  visible-heading/scroll presentation state;
 - scan and load coordinators that reject stale, foreign, duplicate, or closed
-  completions.
+  completions; and
+- checked parse intent plus analysis acceptance so old timers, parses, or
+  Preview events cannot replace current UI state.
 
 The app boundary listens only for structural persistence events. It snapshots
 theme/sidebar/root/expansion/tab/active-path state; it does not serialize
-document text, Undo, Recovery data, clipboard, parse trees, or search data.
+document text, Undo, Recovery data, clipboard, parse/render trees, Outline,
+Preview scroll, visible heading, mode, or search data.
 
 ## Window and panel geometry
 
@@ -91,10 +106,12 @@ manual choice: preserve center space, temporarily collapse the right outline
 first, then the left file tree, clamp all widths to non-negative values, and
 restore auto-collapsed panels when space returns.
 
-Step 8B replaces the left placeholder with a virtualized real file tree. The
-right Outline remains an honest document-aware placeholder; no heading data is
-fabricated. The central area selects Welcome, Workspace empty, document
-loading, read-only Source Editor, error, or an explicit development surface.
+Step 8B replaced the left placeholder with a virtualized real file tree. Step
+9C replaces the right placeholder with a virtualized H1–H6 Outline from the
+active session's accepted parse; no heading data is fabricated or reparsed.
+The central area selects Welcome, Workspace empty, document loading, read-only
+Source Editor, native Preview, parse/load error, or an explicit development
+surface.
 
 ## Native window chrome
 
@@ -122,10 +139,12 @@ hex literals. A theme change updates component theme, the editable demo, and
 every Ready real-file Source Editor in place. It does not recreate any
 `DocumentBuffer`.
 
-Theme preference and manual sidebar geometry now persist through the
-versioned application state. The state is restored before the asynchronous
-Workspace scan finishes so launch does not visibly switch theme after content
-arrives.
+Theme preference and manual sidebar geometry persist through the versioned
+application state. The state is restored before the asynchronous Workspace
+scan finishes so launch does not visibly switch theme after content arrives.
+Theme changes update every existing Source Editor and Native Preview in place;
+Preview remeasures theme-sensitive geometry without reconstructing its
+document or entity.
 
 ## Workspace and document surfaces
 
@@ -147,15 +166,33 @@ single document entity and its Source Editor. Invalid UTF-8, permission,
 missing-file, and oversize failures become concise error states rather than
 Rust debug dumps.
 
-Every real Source Editor is read-only in Step 8B. Input/IME, history, delete,
+Every real Source Editor remains read-only in Step 9C. Input/IME, history, delete,
 Cut, Paste, and Replace cannot mutate; Copy, Select All, Find, selection, and
 scroll remain available. Mutation actions are absent from read-only action
 routing so the native Edit menu can disable them. Chrome shows a restrained
 lock state; there is no dirty dot or fake save behavior.
 
-The development sample remains an editable, explicitly development-only
-surface. Its one shell-owned document entity is not a Workspace tab and is not
-persisted.
+After a real document becomes Ready, the Shell obtains a committed snapshot,
+prepares analysis, runs the parser job on GPUI's background executor, and
+updates Preview/Outline only after session/revision/generation acceptance.
+Preview and Outline consume the same accepted parse. Pending and accepted-
+error states preserve last-good output while showing their status. No parse
+runs during render or on the GPUI thread.
+
+The editable development sample uses the same pipeline with a 60 ms GPUI
+debounce. Composition prevents committed snapshot/job creation; commit or
+cancel schedules the resulting committed revision. The demo remains visibly
+development-only and never becomes a persisted Workspace document.
+
+Preview link, visible-heading, code-copy, and image-resource events are routed
+by the Shell only after accepted-generation qualification. Unsafe link schemes
+are rejected. Preview itself never opens a browser, reads a file, requests a
+network resource, or mutates the document. The background UI boundary supports
+bounded local PNG, JPEG, and static WebP; GIF, SVG, AVIF, animated WebP, and
+all network image loading remain unsupported. Each Preview emits at most two
+image jobs concurrently and retains at most 32 decoded images / 33,554,432
+pixels; saturation and cache overflow remain visible diagnostics rather than
+unbounded memory growth.
 
 ## Settings and application-state boundary
 
@@ -191,7 +228,8 @@ Shell actions remain registered once. Step 8B enables:
   Finder through menus/context actions.
 
 Cmd-S and Cmd-N remain unbound because real file lifecycle/new-document work
-has not shipped. Edit/Preview/Split receive no misleading shortcuts.
+has not shipped. Source/Preview switching is scoped to the current Ready tab;
+Split and WYSIWYG Edit receive no misleading working action.
 
 The native Edit menu still routes to formal Source Editor actions. In a real
 read-only tab Undo, Redo, Cut, and Paste are unavailable; Copy, Select All,
@@ -202,18 +240,22 @@ remain debug-only and stay outside Settings.
 Keyboard focus moves to a Ready document on activation. Buttons retain
 labels/tooltips and disabled semantics; tree names keep lossless path identity
 and use lossy text only for display. Step 8B does not claim complete VoiceOver
-verification. Unit tests cover read-only mutation guards, action registration,
-and focus-preservation decisions, but real GPUI key dispatch, IME delivery,
-native Edit-menu enablement/routing, and focus restoration remain explicit
-user manual verification items.
+verification, and Step 9C does not broaden that claim. Unit tests cover read-
+only mutation guards, action registration, focus-preservation decisions, and
+Preview/Outline semantics, but real GPUI key dispatch, IME delivery, native
+Edit-menu enablement/routing, Preview accessibility, and focus restoration
+remain explicit user manual verification items.
 
-## Product boundary after Step 8B
+## Product boundary after Step 9C
 
-The Shell now hosts real Workspace metadata and real read-only documents, but
-it still does not implement save/dirty/autosave, file watching, external-
-change conflicts, rename/move/delete, Preview, Outline data, Rich Editor,
-`.app`, or DMG. Step 9 may consume the active document for Preview/Outline;
-Step 10 owns editing and the complete file lifecycle.
+The Shell hosts real Workspace metadata, real read-only documents, background
+revision-aware Markdown analysis, a native Preview, and a real active-tab
+Outline. It still does not implement editable real files, save/dirty/autosave,
+file watching, external-change conflicts, rename/move/delete, Split, Rich
+Editor, `.app`, or DMG. Source is a temporary product mode; Step 10 owns the
+editable file lifecycle and future Split behavior, while Step 11 owns the
+WYSIWYG Edit surface.
 
-See `WORKSPACE_UI.md`, `APPLICATION_STATE.md`, ADR 019, and
-`STEP_8B_HANDOFF.md` for the integration and verification record.
+See `WORKSPACE_UI.md`, `PREVIEW_INTEGRATION.md`, `OUTLINE_SIDEBAR.md`,
+`APPLICATION_STATE.md`, ADR 022, and `STEP_9C_HANDOFF.md` for the current
+integration contract and verification record.

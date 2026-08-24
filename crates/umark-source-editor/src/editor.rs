@@ -679,22 +679,33 @@ impl SourceEditor {
         self.set_find_query(&needle, cx);
     }
 
-    /// Scrolls the given offset into view.
+    /// Scrolls the given UTF-8 byte offset into view.
+    ///
+    /// The primary jump is derived from the document's logical line index, so
+    /// an Outline target does not need to exist in the bounded shaped-line
+    /// cache. Invalid or non-boundary offsets are rejected and recorded.
     pub fn reveal_offset(&mut self, offset: usize, cx: &mut Context<Self>) {
+        let (line_index, total_lines) = {
+            let document = self.document.read(cx);
+            match document.utf8_to_line(Utf8Offset::new(offset)) {
+                Ok(line) => (line.get(), document.len_lines()),
+                Err(error) => {
+                    self.state.record_error("reveal offset", error);
+                    cx.notify();
+                    return;
+                }
+            }
+        };
         let Some(bounds) = self.state.viewport_bounds else {
             return;
         };
-        let layouts = self.state.last_layouts.clone();
-        let Some(line) = crate::selection_geometry::find_layout_for_offset(&layouts, offset) else {
-            return;
-        };
-        let line_top = line.origin.y - bounds.origin.y;
-        let viewport_height = bounds.size.height;
-        if line_top < gpui::Pixels::ZERO {
-            self.state.scroll_offset -= line_top;
-        } else if line_top + line.line_height > viewport_height {
-            self.state.scroll_offset += line_top + line.line_height - viewport_height;
-        }
+        self.state.scroll_offset = crate::layout::reveal_line_scroll(
+            self.state.scroll_offset,
+            line_index,
+            total_lines,
+            self.state.editor_line_height(),
+            bounds.size.height,
+        );
         cx.notify();
     }
 
@@ -746,23 +757,8 @@ impl SourceEditor {
 
     /// Scrolls the selection into the visible viewport.
     pub fn reveal_selection(&mut self, cx: &mut Context<Self>) {
-        let Some(bounds) = self.state.viewport_bounds else {
-            return;
-        };
         let head = self.state.selection.head.offset.get();
-        let layouts = &self.state.last_layouts;
-        let Some(line) = crate::selection_geometry::find_layout_for_offset(layouts, head) else {
-            return;
-        };
-        let viewport_height = bounds.size.height;
-        let line_top = line.origin.y - bounds.origin.y;
-        let line_bottom = line_top + line.line_height;
-        if line_top < gpui::Pixels::ZERO {
-            self.state.scroll_offset -= line_top;
-        } else if line_bottom > viewport_height {
-            self.state.scroll_offset += line_bottom - viewport_height;
-        }
-        cx.notify();
+        self.reveal_offset(head, cx);
     }
 
     /// Synchronizes interactive state after an external change to the shared

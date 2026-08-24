@@ -18,6 +18,7 @@ use umark_markdown::{
 use umark_render_model::{RenderDocument, RenderNodeId};
 
 use crate::DocumentSessionId;
+use crate::workspace::DEVELOPMENT_DEMO_DOCUMENT_SESSION_ID;
 
 /// Fatal failure while coordinating a document-analysis request.
 #[derive(Clone, Debug, Eq, Error, PartialEq)]
@@ -37,6 +38,13 @@ pub enum DocumentAnalysisError {
     /// The underlying revision-aware parse coordinator rejected preparation.
     #[error(transparent)]
     ParseCoordinator(#[from] ParseCoordinatorError),
+    /// The coordinator's own latest ticket failed its retry invalidation
+    /// invariant instead of becoming invalid or already invalid.
+    #[error("document analysis retry could not invalidate the latest ticket: {classification:?}")]
+    RetryInvalidationInvariant {
+        /// Unexpected classification returned for the coordinator-owned ticket.
+        classification: ParseInvalidation,
+    },
 }
 
 /// Opaque intent emitted when a caller wants to debounce a parse request.
@@ -95,6 +103,22 @@ pub enum AnalysisDebounceOutcome {
     Prepared(ParsePreparation),
     /// Validation rejected the timer before any parse job was created.
     Rejected(AnalysisRequestRejection),
+}
+
+/// Stable renderer-neutral acceptance used by UI integration without exposing
+/// the Markdown coordinator's internal classification type.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum AnalysisCompletionAcceptance {
+    /// The newest completion changed observable analysis state.
+    Accepted,
+    /// A newer committed document revision superseded this completion.
+    StaleRevision,
+    /// A newer parser generation superseded this completion.
+    StaleGeneration,
+    /// The completion belongs to another analysis coordinator.
+    ForeignCoordinator,
+    /// The exact completion was already delivered.
+    Duplicate,
 }
 
 impl AnalysisDebounceOutcome {
@@ -222,6 +246,23 @@ pub struct PreviewRevealRequest {
     pub source_span: SourceSpan,
 }
 
+/// One source-ordered heading row projected for renderer integration.
+///
+/// The projection keeps only semantic title/level/anchor data and the shared
+/// cross-surface reveal identity. It does not expose the Markdown parser's
+/// hierarchical representation or retain document source.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DocumentOutlineEntry {
+    /// Plain semantic heading title.
+    pub title: String,
+    /// Numeric heading level in the inclusive range 1 through 6.
+    pub level: u8,
+    /// Unique accepted-document anchor without a leading `#`.
+    pub anchor: String,
+    /// Shared render/source identity for clicking the row.
+    pub reveal: PreviewRevealRequest,
+}
+
 /// Per-document parser and Outline coordination without executor or UI policy.
 pub struct DocumentAnalysisSession {
     session_id: DocumentSessionId,
@@ -246,6 +287,14 @@ impl DocumentAnalysisSession {
             latest_request: None,
             closed: false,
         }
+    }
+
+    /// Creates the isolated analysis lifecycle for Umark's development-only
+    /// editable demo. The reserved identity is never persisted or inserted
+    /// into the product tab model.
+    #[must_use]
+    pub fn new_development_demo() -> Self {
+        Self::new(DEVELOPMENT_DEMO_DOCUMENT_SESSION_ID)
     }
 
     /// Returns the process-local document session identity.
@@ -289,6 +338,54 @@ impl DocumentAnalysisSession {
         let preparation = self.prepare_internal(snapshot, options)?;
         self.latest_request = None;
         Ok(preparation)
+    }
+
+    /// Prepares an immediate request with Umark's locked Markdown policy.
+    ///
+    /// This is the normal application integration boundary. Callers that need
+    /// a different policy must opt into [`Self::prepare`] explicitly.
+    pub fn prepare_default(
+        &mut self,
+        snapshot: DocumentSnapshot,
+    ) -> Result<ParsePreparation, DocumentAnalysisError> {
+        self.prepare(snapshot, MarkdownOptions::default())
+    }
+
+    /// Forces a fresh parse generation for a user-requested retry.
+    ///
+    /// The latest coordinator ticket is invalidated before preparing the same
+    /// committed revision, so a previously accepted failure cannot be
+    /// mistaken for an in-flight request and silently coalesced.
+    pub fn retry(
+        &mut self,
+        snapshot: DocumentSnapshot,
+        options: MarkdownOptions,
+    ) -> Result<ParsePreparation, DocumentAnalysisError> {
+        if self.closed {
+            return Err(DocumentAnalysisError::Closed {
+                session_id: self.session_id,
+            });
+        }
+        if let Some(ticket) = self.coordinator.latest_ticket().cloned() {
+            match self.coordinator.invalidate_latest(&ticket) {
+                ParseInvalidation::Invalidated | ParseInvalidation::AlreadyInvalid => {}
+                classification => {
+                    return Err(DocumentAnalysisError::RetryInvalidationInvariant {
+                        classification,
+                    });
+                }
+            }
+        }
+        self.latest_request = None;
+        self.prepare_internal(snapshot, options)
+    }
+
+    /// Forces a fresh parse with Umark's locked Markdown policy.
+    pub fn retry_default(
+        &mut self,
+        snapshot: DocumentSnapshot,
+    ) -> Result<ParsePreparation, DocumentAnalysisError> {
+        self.retry(snapshot, MarkdownOptions::default())
     }
 
     /// Issues a source-free debounce intent for a committed revision.
@@ -347,6 +444,15 @@ impl DocumentAnalysisSession {
             .map(AnalysisDebounceOutcome::Prepared)
     }
 
+    /// Validates a debounce intent and uses Umark's locked Markdown policy.
+    pub fn prepare_debounced_default(
+        &mut self,
+        token: AnalysisRequestToken,
+        snapshot: DocumentSnapshot,
+    ) -> Result<AnalysisDebounceOutcome, DocumentAnalysisError> {
+        self.prepare_debounced(token, snapshot, MarkdownOptions::default())
+    }
+
     /// Checks whether a debounce token can schedule the supplied snapshot.
     ///
     /// Returns `None` only when every guard passes. This method has no side
@@ -380,6 +486,22 @@ impl DocumentAnalysisSession {
         self.latest_request = None;
     }
 
+    /// Invalidates currently scheduled parser work without discarding the
+    /// last accepted result.
+    ///
+    /// The UI calls this when an input-method composition begins. A cancel can
+    /// leave the committed revision unchanged, so merely dropping the
+    /// completion would otherwise make the next request coalesce with a job
+    /// that no longer has a delivery path.
+    pub fn invalidate_pending_parse(&mut self) -> Option<ParseInvalidation> {
+        let ticket = self.coordinator.latest_ticket().cloned()?;
+        let invalidation = self.coordinator.invalidate_latest(&ticket);
+        if invalidation == ParseInvalidation::Invalidated {
+            self.restore_settled_state();
+        }
+        Some(invalidation)
+    }
+
     /// Accepts a parse completion only when it is current for this session.
     ///
     /// Stale, foreign, duplicate, or post-close completions cannot change the
@@ -391,6 +513,26 @@ impl DocumentAnalysisSession {
                 ParseAcceptance::ForeignCoordinator => ParseAcceptance::ForeignCoordinator,
                 _ => ParseAcceptance::StaleGeneration,
             };
+        }
+
+        // Preserve coordinator identity as the first classification boundary.
+        // A foreign completion must never be relabelled as a stale revision
+        // merely because this session also has a newer debounce intent.
+        if self.coordinator.classify(&completion) == ParseAcceptance::ForeignCoordinator {
+            return ParseAcceptance::ForeignCoordinator;
+        }
+
+        // Issuing a debounce intent is itself a committed user intent. During
+        // the timer window the parse coordinator still considers the previous
+        // ticket current, so accepting it here would briefly roll Preview and
+        // Outline back to an obsolete revision. Reject before asking the
+        // coordinator; the last-good result remains available until the new
+        // timer prepares its job.
+        if self
+            .latest_request
+            .is_some_and(|request| request.revision != completion.revision())
+        {
+            return ParseAcceptance::StaleRevision;
         }
 
         let shared_result = completion.clone().into_shared_result();
@@ -413,6 +555,21 @@ impl DocumentAnalysisSession {
             }
         }
         acceptance
+    }
+
+    /// Accepts a completion and maps the Markdown coordinator result to the
+    /// stable Workspace integration vocabulary.
+    pub fn accept_classified(
+        &mut self,
+        completion: ParseCompletion,
+    ) -> AnalysisCompletionAcceptance {
+        match self.accept(completion) {
+            ParseAcceptance::Accepted => AnalysisCompletionAcceptance::Accepted,
+            ParseAcceptance::StaleRevision => AnalysisCompletionAcceptance::StaleRevision,
+            ParseAcceptance::StaleGeneration => AnalysisCompletionAcceptance::StaleGeneration,
+            ParseAcceptance::ForeignCoordinator => AnalysisCompletionAcceptance::ForeignCoordinator,
+            ParseAcceptance::Duplicate => AnalysisCompletionAcceptance::Duplicate,
+        }
     }
 
     /// Invalidates one coordinator ticket without discarding accepted results.
@@ -583,6 +740,56 @@ impl DocumentAnalysisSession {
             heading_id,
             source_span: item.span,
         })
+    }
+
+    /// Resolves the current source position directly to a cross-surface reveal
+    /// value without exposing Markdown's Outline representation to UI code.
+    #[must_use]
+    pub fn reveal_for_source_offset(&self, offset: Utf8Offset) -> Option<PreviewRevealRequest> {
+        let item = self.heading_for_source_offset(offset)?;
+        Some(PreviewRevealRequest {
+            heading_id: item.heading_id,
+            source_span: item.span,
+        })
+    }
+
+    /// Resolves a parsed heading anchor to its shared render/source identity.
+    #[must_use]
+    pub fn reveal_for_anchor(&self, anchor: &str) -> Option<PreviewRevealRequest> {
+        let outline = self.current_outline()?;
+        let mut found = None;
+        visit_outline(&outline.items, &mut |item| {
+            if found.is_none() && item.anchor == anchor {
+                found = Some(PreviewRevealRequest {
+                    heading_id: item.heading_id,
+                    source_span: item.span,
+                });
+            }
+        });
+        found
+    }
+
+    /// Returns a source-ordered, renderer-neutral projection for a virtual
+    /// Outline list. Text is cloned once per accepted parse projection; no
+    /// Markdown source or parser tree is retained.
+    #[must_use]
+    pub fn flattened_outline(&self) -> Vec<DocumentOutlineEntry> {
+        let Some(outline) = self.current_outline() else {
+            return Vec::new();
+        };
+        let mut entries = Vec::new();
+        visit_outline(&outline.items, &mut |item| {
+            entries.push(DocumentOutlineEntry {
+                title: item.title.clone(),
+                level: item.level.number(),
+                anchor: item.anchor.clone(),
+                reveal: PreviewRevealRequest {
+                    heading_id: item.heading_id,
+                    source_span: item.span,
+                },
+            });
+        });
+        entries
     }
 
     fn prepare_internal(
@@ -821,6 +1028,55 @@ mod tests {
     }
 
     #[test]
+    fn newer_debounce_intent_rejects_old_completion_before_timer_fires() {
+        let mut document = DocumentBuffer::from_text("# old\n");
+        let mut analysis = session(1);
+        let last_good = accept_initial(&mut analysis, &document);
+
+        must_ok(append(&mut document, "\nintermediate revision"));
+        let old = prepare(&mut analysis, &document);
+        must_ok(append(&mut document, "\nnew committed revision"));
+        let token = must_ok(analysis.issue_request_token(document.revision()));
+
+        let foreign_document = DocumentBuffer::from_text("# foreign\n");
+        let mut foreign = session(2);
+        let foreign_completion = prepare(&mut foreign, &foreign_document).run();
+        assert_eq!(
+            analysis.accept_classified(foreign_completion),
+            super::AnalysisCompletionAcceptance::ForeignCoordinator
+        );
+
+        assert_eq!(
+            analysis.accept_classified(old.run()),
+            super::AnalysisCompletionAcceptance::StaleRevision
+        );
+        assert_eq!(analysis.current_revision(), Some(last_good.revision));
+        assert!(Arc::ptr_eq(
+            &analysis
+                .current_parsed()
+                .unwrap_or_else(|| panic!("stale completion must retain the last good parse")),
+            &last_good
+        ));
+
+        let snapshot = match document.committed_snapshot() {
+            Ok(snapshot) => snapshot,
+            Err(error) => panic!("committed test snapshot required: {error}"),
+        };
+        let prepared = must_ok(analysis.prepare_debounced_default(token, snapshot));
+        let job = match prepared {
+            AnalysisDebounceOutcome::Prepared(preparation) => scheduled(preparation),
+            AnalysisDebounceOutcome::Rejected(reason) => {
+                panic!("current debounce request was rejected: {reason:?}")
+            }
+        };
+        assert_eq!(
+            analysis.accept_classified(job.run()),
+            super::AnalysisCompletionAcceptance::Accepted
+        );
+        assert_eq!(analysis.current_revision(), Some(document.revision()));
+    }
+
+    #[test]
     fn latest_error_preserves_last_good_and_later_success_clears_error() {
         let document = DocumentBuffer::from_text("# retained\n");
         let mut analysis = session(1);
@@ -861,6 +1117,34 @@ mod tests {
     }
 
     #[test]
+    fn explicit_retry_schedules_a_new_generation_for_the_same_failed_revision() {
+        let document = DocumentBuffer::from_text("# retry\n");
+        let mut analysis = session(1);
+        let invalid_options = MarkdownOptions {
+            sourcepos_chars: true,
+            ..MarkdownOptions::default()
+        };
+        let first = scheduled(must_ok(
+            analysis.prepare(document.snapshot(), invalid_options.clone()),
+        ));
+        let first_generation = first.generation();
+        assert_eq!(analysis.accept(first.run()), ParseAcceptance::Accepted);
+        assert!(matches!(
+            analysis.state(),
+            DocumentAnalysisState::Failed { .. }
+        ));
+
+        let retry = scheduled(must_ok(
+            analysis.retry(document.snapshot(), invalid_options),
+        ));
+        assert!(retry.generation() > first_generation);
+        assert!(matches!(
+            analysis.state(),
+            DocumentAnalysisState::Pending { .. }
+        ));
+    }
+
+    #[test]
     fn composition_snapshots_are_rejected_before_background_work() {
         let mut document = DocumentBuffer::from_text("abc");
         let before = Selection::collapsed_at(Utf8Offset::new(1), AnchorBias::After);
@@ -897,6 +1181,29 @@ mod tests {
             outcome.rejection(),
             Some(AnalysisRequestRejection::CompositionInProgress)
         );
+    }
+
+    #[test]
+    fn composition_cancel_after_in_flight_parse_schedules_fresh_same_revision_work() {
+        let document = DocumentBuffer::from_text("before");
+        let mut analysis = session(1);
+        let abandoned = prepare(&mut analysis, &document);
+        let abandoned_generation = abandoned.generation();
+
+        assert_eq!(
+            analysis.invalidate_pending_parse(),
+            Some(ParseInvalidation::Invalidated)
+        );
+        assert!(matches!(analysis.state(), DocumentAnalysisState::Unparsed));
+
+        let fresh = prepare(&mut analysis, &document);
+        assert!(fresh.generation() > abandoned_generation);
+        assert_eq!(
+            analysis.accept(abandoned.run()),
+            ParseAcceptance::StaleGeneration
+        );
+        assert_eq!(analysis.accept(fresh.run()), ParseAcceptance::Accepted);
+        assert_eq!(analysis.current_revision(), Some(document.revision()));
     }
 
     #[test]
@@ -1059,6 +1366,23 @@ mod tests {
                 .heading_for_source_offset(three.span.start())
                 .map(|item| item.heading_id),
             Some(three.heading_id)
+        );
+
+        let flattened = analysis.flattened_outline();
+        assert_eq!(
+            flattened
+                .iter()
+                .map(|entry| (entry.title.as_str(), entry.level))
+                .collect::<Vec<_>>(),
+            vec![("One", 1), ("Three", 3), ("Two", 2)]
+        );
+        assert_eq!(
+            analysis.reveal_for_anchor("three"),
+            flattened.get(1).map(|entry| entry.reveal)
+        );
+        assert_eq!(
+            analysis.reveal_for_source_offset(three.span.start()),
+            flattened.get(1).map(|entry| entry.reveal)
         );
         assert_eq!(
             analysis

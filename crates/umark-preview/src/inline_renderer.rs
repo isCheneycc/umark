@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use gpui::{
     AnyElement, FontWeight, Hsla, InteractiveElement as _, IntoElement as _, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, div, px,
+    StatefulInteractiveElement as _, Styled as _, StyledImage as _, div, img, px,
 };
 use umark_render_model::{
     BreakText, PlainTextOptions, RawTextPolicy, RenderInline, RenderInlineKind, RenderNodeId,
@@ -189,6 +189,23 @@ fn render_inline(
             );
             let label = image_state_label(&placeholder);
             let request_id = inline.id;
+            let keyboard_request_id = inline.id;
+            if let PreviewImageLoadState::Loaded(image) = &placeholder.state {
+                return div()
+                    .id(("preview-image", inline.id.get()))
+                    .role(gpui::accesskit::Role::Image)
+                    .aria_label(label)
+                    .max_w(px(640.0))
+                    .max_h(px(480.0))
+                    .overflow_hidden()
+                    .child(
+                        img(image.clone())
+                            .max_w_full()
+                            .max_h(px(480.0))
+                            .object_fit(gpui::ObjectFit::Contain),
+                    )
+                    .into_any_element();
+            }
             div()
                 .id(("preview-image", inline.id.get()))
                 .role(gpui::accesskit::Role::Image)
@@ -201,9 +218,19 @@ fn render_inline(
                 .border_color(color_to_hsla(theme.markdown.image_placeholder))
                 .text_color(color_to_hsla(theme.chrome.text_muted))
                 .cursor_pointer()
+                .focusable()
+                .tab_stop(true)
                 .on_click(cx.listener(move |preview, _, _, cx| {
                     preview.request_image_resource(request_id, cx);
                 }))
+                .on_key_down(
+                    cx.listener(move |preview, event: &gpui::KeyDownEvent, _, cx| {
+                        if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                            preview.request_image_resource(keyboard_request_id, cx);
+                            cx.stop_propagation();
+                        }
+                    }),
+                )
                 .child(label)
                 .into_any_element()
         }
@@ -239,6 +266,7 @@ fn image_state_label(placeholder: &PreviewImagePlaceholder) -> String {
     match &placeholder.state {
         PreviewImageLoadState::AwaitingRequest => alt.to_owned(),
         PreviewImageLoadState::Loading => format!("Loading image: {alt}"),
+        PreviewImageLoadState::Loaded(_) => alt.to_owned(),
         PreviewImageLoadState::Failed(message) => {
             format!("Image unavailable: {alt}. {message}")
         }

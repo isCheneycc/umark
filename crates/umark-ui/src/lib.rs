@@ -17,6 +17,7 @@ pub mod file_sidebar;
 pub mod ime_spike_page;
 pub mod mode_switcher;
 pub mod outline_sidebar;
+pub mod preview_integration;
 pub mod read_only_document_surface;
 pub mod settings;
 pub mod shell;
