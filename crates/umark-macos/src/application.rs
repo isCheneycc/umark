@@ -1,8 +1,8 @@
 //! Stable macOS application-storage locations.
 //!
 //! This module resolves platform paths only. Directory creation and file I/O
-//! remain the responsibility of the application persistence layer so callers
-//! can keep those blocking operations off the UI thread.
+//! remain the responsibility of the caller-owned persistence or Recovery
+//! coordinator so blocking operations stay off the UI thread.
 
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
@@ -10,6 +10,7 @@ use std::path::PathBuf;
 
 const APPLICATION_DIRECTORY_NAME: &str = "Umark";
 const APPLICATION_STATE_FILE_NAME: &str = "state.json";
+const RECOVERY_DIRECTORY_NAME: &str = "Recovery";
 
 /// Failure to resolve a stable per-user application data directory.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -48,9 +49,21 @@ pub fn application_state_path() -> Result<PathBuf, ApplicationPathError> {
     Ok(application_support_directory()?.join(APPLICATION_STATE_FILE_NAME))
 }
 
+/// Returns the directory reserved for versioned document Recovery records.
+///
+/// Resolving the path does not create the directory or perform file I/O. The
+/// application passes this path to the UI-owned Recovery coordinator, which
+/// keeps every blocking Recovery-store operation off the main thread without
+/// coupling this platform crate to the document model.
+pub fn application_recovery_directory() -> Result<PathBuf, ApplicationPathError> {
+    Ok(application_support_directory()?.join(RECOVERY_DIRECTORY_NAME))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{application_state_path, application_support_directory};
+    use super::{
+        application_recovery_directory, application_state_path, application_support_directory,
+    };
 
     #[test]
     fn state_path_is_below_umark_application_support() -> Result<(), Box<dyn std::error::Error>> {
@@ -63,6 +76,18 @@ mod tests {
             state_path.file_name(),
             Some(std::ffi::OsStr::new("state.json"))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn recovery_directory_is_below_umark_application_support()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = application_support_directory()?;
+        let recovery = application_recovery_directory()?;
+
+        assert_eq!(recovery.parent(), Some(directory.as_path()));
+        assert_eq!(recovery.file_name(), Some(std::ffi::OsStr::new("Recovery")));
+        assert_ne!(recovery, application_state_path()?);
         Ok(())
     }
 }

@@ -1,19 +1,71 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
+use umark_document::RecoveryId;
+
 use crate::workspace::{DocumentSessionId, IdentityAllocator, WorkspaceError};
+
+/// Stable backing identity for a file-backed or pathless Untitled tab.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum TabLocation {
+    /// A real file selected by the user and its canonical de-duplication path.
+    File {
+        /// User-facing selected path.
+        path: PathBuf,
+        /// Canonical path used for file identity and de-duplication.
+        canonical_path: PathBuf,
+    },
+    /// A pathless document protected only by its stable Recovery slot.
+    Untitled {
+        /// Stable crash-recovery identity; never a fabricated file path.
+        recovery_id: RecoveryId,
+    },
+}
 
 /// Renderer-neutral descriptor for one open document tab.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TabDescriptor {
     /// Process-local session identity.
     pub id: DocumentSessionId,
-    /// User-facing selected path.
-    pub path: PathBuf,
-    /// Canonical path used for de-duplication.
-    pub canonical_path: PathBuf,
+    /// File or pathless Untitled identity.
+    pub location: TabLocation,
     /// Lossless platform filename used as the tab title.
     pub title: OsString,
+}
+
+impl TabDescriptor {
+    /// Returns the selected file path, or `None` for an Untitled tab.
+    #[must_use]
+    pub fn path(&self) -> Option<&Path> {
+        match &self.location {
+            TabLocation::File { path, .. } => Some(path),
+            TabLocation::Untitled { .. } => None,
+        }
+    }
+
+    /// Returns the canonical file identity, or `None` for an Untitled tab.
+    #[must_use]
+    pub fn canonical_path(&self) -> Option<&Path> {
+        match &self.location {
+            TabLocation::File { canonical_path, .. } => Some(canonical_path),
+            TabLocation::Untitled { .. } => None,
+        }
+    }
+
+    /// Returns the stable Recovery slot for an Untitled tab.
+    #[must_use]
+    pub const fn recovery_id(&self) -> Option<RecoveryId> {
+        match &self.location {
+            TabLocation::Untitled { recovery_id } => Some(*recovery_id),
+            TabLocation::File { .. } => None,
+        }
+    }
+
+    /// Reports whether this descriptor has no file path yet.
+    #[must_use]
+    pub const fn is_untitled(&self) -> bool {
+        matches!(&self.location, TabLocation::Untitled { .. })
+    }
 }
 
 /// Whether `open_or_focus` created a tab or focused an existing one.
@@ -40,6 +92,7 @@ pub struct TabModel {
     tabs: Vec<TabDescriptor>,
     active: Option<DocumentSessionId>,
     allocator: IdentityAllocator,
+    next_untitled_number: u64,
 }
 
 impl TabModel {
@@ -57,7 +110,7 @@ impl TabModel {
         if let Some(existing) = self
             .tabs
             .iter()
-            .find(|tab| tab.canonical_path == canonical_path)
+            .find(|tab| tab.canonical_path() == Some(canonical_path.as_path()))
         {
             self.active = Some(existing.id);
             return Ok(TabOpenOutcome {
@@ -72,8 +125,63 @@ impl TabModel {
             .to_os_string();
         self.tabs.push(TabDescriptor {
             id,
-            path,
-            canonical_path,
+            location: TabLocation::File {
+                path,
+                canonical_path,
+            },
+            title,
+        });
+        self.active = Some(id);
+        Ok(TabOpenOutcome {
+            id,
+            status: TabOpenStatus::Opened,
+        })
+    }
+
+    /// Opens a pathless Untitled document with a stable Recovery identity.
+    ///
+    /// The first title is `Untitled`; later documents use `Untitled 2`,
+    /// `Untitled 3`, and so on. Reopening the same Recovery identity focuses the
+    /// existing tab instead of allocating a duplicate title or session.
+    ///
+    /// # Errors
+    ///
+    /// Returns a checked identity allocation error rather than wrapping.
+    pub fn open_untitled(
+        &mut self,
+        recovery_id: RecoveryId,
+    ) -> Result<TabOpenOutcome, WorkspaceError> {
+        if let Some(existing) = self.tabs.iter().find(|tab| {
+            matches!(
+                &tab.location,
+                TabLocation::Untitled {
+                    recovery_id: existing_id
+                } if *existing_id == recovery_id
+            )
+        }) {
+            self.active = Some(existing.id);
+            return Ok(TabOpenOutcome {
+                id: existing.id,
+                status: TabOpenStatus::FocusedExisting,
+            });
+        }
+
+        let number =
+            self.next_untitled_number
+                .checked_add(1)
+                .ok_or(WorkspaceError::IdExhausted {
+                    identity: "untitled-title",
+                })?;
+        let id = self.allocator.allocate_document_session()?;
+        let title = if number == 1 {
+            OsString::from("Untitled")
+        } else {
+            OsString::from(format!("Untitled {number}"))
+        };
+        self.next_untitled_number = number;
+        self.tabs.push(TabDescriptor {
+            id,
+            location: TabLocation::Untitled { recovery_id },
             title,
         });
         self.active = Some(id);
@@ -114,7 +222,7 @@ impl TabModel {
         if let Some(existing) = self
             .tabs
             .iter()
-            .find(|tab| tab.id != id && tab.canonical_path == canonical_path)
+            .find(|tab| tab.id != id && tab.canonical_path() == Some(canonical_path.as_path()))
         {
             return Err(WorkspaceError::TabCanonicalPathConflict {
                 canonical_path,
@@ -130,8 +238,10 @@ impl TabModel {
             .tabs
             .get_mut(index)
             .ok_or(WorkspaceError::UnknownDocumentSession { id: id.get() })?;
-        tab.path = path;
-        tab.canonical_path = canonical_path;
+        tab.location = TabLocation::File {
+            path,
+            canonical_path,
+        };
         tab.title = title;
         Ok(())
     }
@@ -225,7 +335,9 @@ impl TabModel {
 
     /// Looks up a descriptor by canonical path identity.
     pub fn descriptor_for_canonical_path(&self, path: &Path) -> Option<&TabDescriptor> {
-        self.tabs.iter().find(|tab| tab.canonical_path == path)
+        self.tabs
+            .iter()
+            .find(|tab| tab.canonical_path() == Some(path))
     }
 
     /// Returns the number of tabs.
@@ -309,8 +421,8 @@ mod tests {
             .descriptor(first)
             .ok_or(WorkspaceError::UnknownDocumentSession { id: first.get() })?;
         assert_eq!(descriptor.id, first);
-        assert_eq!(descriptor.path, new_path);
-        assert_eq!(descriptor.canonical_path, new_canonical);
+        assert_eq!(descriptor.path(), Some(new_path.as_path()));
+        assert_eq!(descriptor.canonical_path(), Some(new_canonical.as_path()));
         assert_eq!(descriptor.title, OsString::from("renamed 中文.md"));
         assert_eq!(
             model.tabs().iter().map(|tab| tab.id).collect::<Vec<_>>(),
@@ -332,7 +444,8 @@ mod tests {
         let active_before = model.active();
         let conflicting_canonical = model
             .descriptor(second)
-            .map(|tab| tab.canonical_path.clone())
+            .and_then(TabDescriptor::canonical_path)
+            .map(Path::to_path_buf)
             .ok_or(WorkspaceError::UnknownDocumentSession { id: second.get() })?;
 
         let result = model.retarget_file(
@@ -417,6 +530,65 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn untitled_tabs_are_pathless_numbered_and_recovery_deduplicated() -> Result<(), WorkspaceError>
+    {
+        let mut model = TabModel::new();
+        let first_recovery = RecoveryId::from_stable_key(b"untitled-one");
+        let second_recovery = RecoveryId::from_stable_key(b"untitled-two");
+        let first = model.open_untitled(first_recovery)?;
+        let second = model.open_untitled(second_recovery)?;
+        let duplicate = model.open_untitled(first_recovery)?;
+
+        assert_eq!(first.status, TabOpenStatus::Opened);
+        assert_eq!(second.status, TabOpenStatus::Opened);
+        assert_eq!(duplicate.status, TabOpenStatus::FocusedExisting);
+        assert_eq!(duplicate.id, first.id);
+        let first_descriptor = model
+            .descriptor(first.id)
+            .ok_or(WorkspaceError::UnknownDocumentSession { id: first.id.get() })?;
+        let second_descriptor =
+            model
+                .descriptor(second.id)
+                .ok_or(WorkspaceError::UnknownDocumentSession {
+                    id: second.id.get(),
+                })?;
+        assert!(first_descriptor.is_untitled());
+        assert_eq!(first_descriptor.path(), None);
+        assert_eq!(first_descriptor.canonical_path(), None);
+        assert_eq!(first_descriptor.recovery_id(), Some(first_recovery));
+        assert_eq!(first_descriptor.title, OsString::from("Untitled"));
+        assert_eq!(second_descriptor.title, OsString::from("Untitled 2"));
+        assert_eq!(model.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn successful_save_as_retargets_untitled_without_changing_session_identity()
+    -> Result<(), WorkspaceError> {
+        let mut model = TabModel::new();
+        let recovery_id = RecoveryId::from_stable_key(b"retarget-untitled");
+        let opened = model.open_untitled(recovery_id)?;
+        let path = PathBuf::from("/display/Saved.md");
+        let canonical = PathBuf::from("/canonical/Saved.md");
+
+        model.retarget_file(opened.id, path.clone(), canonical.clone())?;
+
+        let descriptor =
+            model
+                .descriptor(opened.id)
+                .ok_or(WorkspaceError::UnknownDocumentSession {
+                    id: opened.id.get(),
+                })?;
+        assert_eq!(descriptor.id, opened.id);
+        assert!(!descriptor.is_untitled());
+        assert_eq!(descriptor.path(), Some(path.as_path()));
+        assert_eq!(descriptor.canonical_path(), Some(canonical.as_path()));
+        assert_eq!(descriptor.recovery_id(), None);
+        assert_eq!(descriptor.title, OsString::from("Saved.md"));
+        Ok(())
+    }
+
     #[cfg(unix)]
     #[test]
     fn non_utf8_paths_remain_lossless_identities() -> Result<(), WorkspaceError> {
@@ -433,8 +605,8 @@ mod tests {
                 .ok_or(WorkspaceError::UnknownDocumentSession {
                     id: opened.id.get(),
                 })?;
-        assert_eq!(descriptor.path, path);
-        assert_eq!(descriptor.canonical_path, canonical);
+        assert_eq!(descriptor.path(), Some(path.as_path()));
+        assert_eq!(descriptor.canonical_path(), Some(canonical.as_path()));
         assert_eq!(descriptor.title, name);
         Ok(())
     }

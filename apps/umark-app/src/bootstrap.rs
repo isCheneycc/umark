@@ -2,9 +2,9 @@ use gpui::{App, Menu, MenuItem, OsAction};
 use umark_ui::shell::SafeTerminationAvailability;
 use umark_ui::{
     actions::{
-        CloseCurrentTab, CloseOtherTabs, CloseTabsToRight, OpenAbout, OpenFile, OpenFolder,
-        OpenSettings, QuitUmark, RefreshWorkspace, RevealInFinder, SaveDocument, SaveDocumentAs,
-        ShowWelcome, ToggleFileSidebar, ToggleOutlineSidebar,
+        CloseCurrentTab, CloseOtherTabs, CloseTabsToRight, NewDocument, OpenAbout, OpenFile,
+        OpenFolder, OpenSettings, QuitUmark, RefreshWorkspace, RevealInFinder, SaveDocument,
+        SaveDocumentAs, ShowWelcome, ToggleFileSidebar, ToggleOutlineSidebar,
     },
     shell::{
         MenuCopy, MenuCut, MenuFind, MenuFindNext, MenuFindPrevious, MenuPaste, MenuRedo,
@@ -55,6 +55,8 @@ pub fn run() {
                 MenuItem::action("Quit Umark", QuitUmark),
             ]),
             Menu::new("File").items([
+                MenuItem::action("New Document", NewDocument),
+                MenuItem::separator(),
                 MenuItem::action("Open File…", OpenFile),
                 MenuItem::action("Open Folder…", OpenFolder),
                 MenuItem::separator(),
@@ -113,12 +115,54 @@ pub fn run() {
                     cx.update(|cx| {
                         let diagnostic_root = opened.root.clone();
                         let window = opened.window;
+                        let recovery_configured =
+                            match umark_macos::application_recovery_directory() {
+                                Ok(directory) => {
+                                    let directory_display = directory.display().to_string();
+                                    let root = diagnostic_root.clone();
+                                    let configuration = root.update(cx, |root, cx| {
+                                        root.configure_recovery_directory(directory, cx)
+                                    });
+                                    match configuration {
+                                        Ok(()) => {
+                                            eprintln!(
+                                                "Umark Recovery: configured storage at {directory_display}"
+                                            );
+                                            true
+                                        }
+                                        Err(error) => {
+                                            let message = format!(
+                                                "Crash Recovery could not be configured: {error}"
+                                            );
+                                            eprintln!("Umark Recovery: {message}");
+                                            diagnostic_root.update(cx, |root, cx| {
+                                                root.report_application_diagnostic(message, cx);
+                                            });
+                                            false
+                                        }
+                                    }
+                                }
+                                Err(error) => {
+                                    let message = format!(
+                                        "Crash Recovery is unavailable because its Application Support path could not be resolved: {error}"
+                                    );
+                                    eprintln!("Umark Recovery: {message}");
+                                    diagnostic_root.update(cx, |root, cx| {
+                                        root.report_application_diagnostic(message, cx);
+                                    });
+                                    false
+                                }
+                            };
                         if let Some(message) = termination_diagnostic {
                             diagnostic_root.update(cx, |root, cx| {
                                 root.disable_safe_termination_editing(message, cx);
                             });
                         }
-                        let persistence = match crate::persistence::install(opened, cx) {
+                        let persistence = match crate::persistence::install(
+                            opened,
+                            recovery_configured,
+                            cx,
+                        ) {
                             Ok(runtime) => Some(runtime),
                             Err(error) => {
                                 let message = format!(
@@ -128,6 +172,37 @@ pub fn run() {
                                 diagnostic_root.update(cx, |root, cx| {
                                     root.report_application_diagnostic(message, cx);
                                 });
+                                if recovery_configured {
+                                    let root = diagnostic_root.clone();
+                                    let recovery_start = window.update(cx, move |_, window, cx| {
+                                        root.update(cx, |root, cx| {
+                                            root.start_recovery_scan(window, cx)
+                                        })
+                                    });
+                                    match recovery_start {
+                                        Ok(Ok(())) => eprintln!(
+                                            "Umark Recovery: startup scan scheduled without application-state persistence"
+                                        ),
+                                        Ok(Err(error)) => {
+                                            let message = format!(
+                                                "Crash Recovery could not be started: {error}"
+                                            );
+                                            eprintln!("Umark Recovery: {message}");
+                                            diagnostic_root.update(cx, |root, cx| {
+                                                root.report_application_diagnostic(message, cx);
+                                            });
+                                        }
+                                        Err(error) => {
+                                            let message = format!(
+                                                "Crash Recovery could not reach the Umark window: {error}"
+                                            );
+                                            eprintln!("Umark Recovery: {message}");
+                                            diagnostic_root.update(cx, |root, cx| {
+                                                root.report_application_diagnostic(message, cx);
+                                            });
+                                        }
+                                    }
+                                }
                                 None
                             }
                         };
@@ -148,7 +223,7 @@ pub fn run() {
                                         root.enable_safe_termination_editing(cx)
                                     }) {
                                         let message = format!(
-                                            "Editing is disabled because macOS safe-termination handling is unavailable. The verified editing gate could not open: {error}"
+                                            "Editing is disabled because the verified macOS termination and Recovery prerequisites could not open the editing gate: {error}"
                                         );
                                         eprintln!("Umark termination: {message}");
                                         diagnostic_root.update(cx, |root, cx| {

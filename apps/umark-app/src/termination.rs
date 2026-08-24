@@ -9,6 +9,7 @@
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::time::Duration;
 
 use gpui::{App, AppContext as _, Context, Entity, Subscription, WeakEntity, WindowHandle};
 use gpui_component::Root;
@@ -18,9 +19,12 @@ use umark_macos::{
     present_native_termination_alert, reply_to_application_should_terminate,
     termination_bridge_state,
 };
-use umark_ui::shell::{
-    SafeTerminationAvailability, TerminationDocumentState, TerminationDocumentSummary,
-    TerminationSnapshot, UmarkRoot, UmarkShellEvent,
+use umark_ui::{
+    autosave_recovery::NativeTerminationRecoveryIntent,
+    shell::{
+        SafeTerminationAvailability, TerminationDocumentBacking, TerminationDocumentState,
+        TerminationDocumentSummary, TerminationSnapshot, UmarkRoot, UmarkShellEvent,
+    },
 };
 
 use crate::app_model::ApplicationStateGeneration;
@@ -29,6 +33,7 @@ use crate::persistence::{
 };
 
 const MAX_NATIVE_ALERT_DOCUMENT_NAMES: usize = 5;
+const NATIVE_TERMINATION_AUTOMATIC_PHASE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Successfully installed application-level termination runtime.
 ///
@@ -126,9 +131,16 @@ enum CoordinatorPhase {
     AwaitingChoice,
     SavingAll,
     Discarding,
+    EnsuringRecovery,
     Flushing,
     ReplyingAllow,
     ReplyingCancel,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct AutomaticPhaseDeadlineTicket {
+    request_epoch: u64,
+    generation: u64,
 }
 
 #[derive(Debug)]
@@ -147,9 +159,18 @@ enum NativeEffect {
     },
 }
 
+#[derive(Debug)]
+enum RecoveryContinuation {
+    FinalFlush,
+    Deny {
+        diagnostic: String,
+        conflict: Option<TerminationDocumentSummary>,
+    },
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum SaveAllPlan {
-    Flush,
+    EnsureRecovery,
     Wait,
     StartSave(usize),
     Deny {
@@ -160,7 +181,7 @@ enum SaveAllPlan {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum InitialReviewPlan {
-    Flush,
+    EnsureRecovery,
     WaitForSaves,
     ShowAlert,
 }
@@ -216,6 +237,8 @@ pub(crate) struct ApplicationTerminationCoordinator {
     ever_attached: bool,
     last_request_epoch: u64,
     active_request_epoch: Option<u64>,
+    last_deadline_generation: u64,
+    active_automatic_phase_deadline: Option<AutomaticPhaseDeadlineTicket>,
     handler_panic_recovery_reported: bool,
     reconcile_scheduled: bool,
     _shell_subscription: Option<Subscription>,
@@ -231,6 +254,8 @@ impl ApplicationTerminationCoordinator {
             ever_attached: false,
             last_request_epoch: 0,
             active_request_epoch: None,
+            last_deadline_generation: 0,
+            active_automatic_phase_deadline: None,
             handler_panic_recovery_reported: false,
             reconcile_scheduled: false,
             _shell_subscription: None,
@@ -264,10 +289,97 @@ impl ApplicationTerminationCoordinator {
     }
 
     fn transition(&mut self, next: CoordinatorPhase) {
+        if !phase_uses_automatic_deadline(next)
+            && self.active_automatic_phase_deadline.take().is_some()
+        {
+            eprintln!(
+                "Umark termination: disarmed automatic-phase deadline before entering {next:?}"
+            );
+        }
         if self.phase != next {
             eprintln!("Umark termination: {:?} -> {next:?}", self.phase);
             self.phase = next;
         }
+    }
+
+    fn ensure_automatic_phase_deadline(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
+        let request_epoch = self.active_request_epoch.ok_or_else(|| {
+            String::from(
+                "Automatic termination work cannot start without an active request identity.",
+            )
+        })?;
+        if let Some(ticket) = self.active_automatic_phase_deadline {
+            if ticket.request_epoch == request_epoch {
+                return Ok(());
+            }
+            return Err(format!(
+                "Automatic termination deadline {:?} outlived request epoch {request_epoch}.",
+                ticket
+            ));
+        }
+
+        let generation = self
+            .last_deadline_generation
+            .checked_add(1)
+            .ok_or_else(|| {
+                String::from(
+                    "Automatic termination deadline identity was exhausted; restart Umark before trying to quit again.",
+                )
+            })?;
+        self.last_deadline_generation = generation;
+        let ticket = AutomaticPhaseDeadlineTicket {
+            request_epoch,
+            generation,
+        };
+        self.active_automatic_phase_deadline = Some(ticket);
+        eprintln!(
+            "Umark termination: armed automatic-phase deadline generation {generation} for request epoch {request_epoch}"
+        );
+
+        let timer = cx
+            .background_executor()
+            .timer(NATIVE_TERMINATION_AUTOMATIC_PHASE_TIMEOUT);
+        cx.spawn(async move |this, cx| {
+            timer.await;
+            let preparation = match this.update(cx, |coordinator, _| {
+                coordinator.handle_automatic_phase_timeout(ticket)
+            }) {
+                Ok(preparation) => preparation,
+                Err(error) => RequestPreparation::NativeEffect(NativeEffect::Deny {
+                    diagnostic: Some(format!(
+                        "The termination coordinator was released while its automatic-phase deadline was pending: {error}"
+                    )),
+                    conflict: None,
+                }),
+            };
+            execute_request_preparation_weak(&this, preparation, cx);
+        })
+        .detach();
+        Ok(())
+    }
+
+    fn handle_automatic_phase_timeout(
+        &mut self,
+        ticket: AutomaticPhaseDeadlineTicket,
+    ) -> RequestPreparation {
+        if self.active_automatic_phase_deadline != Some(ticket)
+            || !self.request_epoch_is_current(ticket.request_epoch)
+            || !phase_uses_automatic_deadline(self.phase)
+        {
+            eprintln!(
+                "Umark termination: ignored stale automatic-phase deadline generation {} for request epoch {} while {:?}",
+                ticket.generation, ticket.request_epoch, self.phase
+            );
+            return RequestPreparation::None;
+        }
+
+        self.active_automatic_phase_deadline = None;
+        self.reconcile_scheduled = false;
+        self.fail_closed(format!(
+            "Application termination was cancelled because automatic work exceeded {} seconds while the coordinator was {:?}.",
+            NATIVE_TERMINATION_AUTOMATIC_PHASE_TIMEOUT.as_secs(),
+            self.phase
+        ))
     }
 
     fn request_epoch_is_current(&self, request_epoch: u64) -> bool {
@@ -335,8 +447,17 @@ impl ApplicationTerminationCoordinator {
         }
 
         match plan_initial_review(&snapshot.documents) {
-            InitialReviewPlan::Flush => return self.begin_final_flush(cx),
+            InitialReviewPlan::EnsureRecovery => {
+                return self.begin_recovery(
+                    NativeTerminationRecoveryIntent::EnsureDurable,
+                    RecoveryContinuation::FinalFlush,
+                    cx,
+                );
+            }
             InitialReviewPlan::WaitForSaves => {
+                if let Err(error) = self.ensure_automatic_phase_deadline(cx) {
+                    return self.fail_closed(error);
+                }
                 self.transition(CoordinatorPhase::SettlingBeforeChoice);
                 return RequestPreparation::None;
             }
@@ -361,11 +482,17 @@ impl ApplicationTerminationCoordinator {
 
         match choice {
             NativeTerminationChoice::Save => {
+                if let Err(error) = self.ensure_automatic_phase_deadline(cx) {
+                    return self.fail_closed(error);
+                }
                 self.transition(CoordinatorPhase::SavingAll);
                 self.reconcile(cx)
             }
             NativeTerminationChoice::DontSave => {
                 if let Err(error) = self.discard_unstarted_saves(cx) {
+                    return self.fail_closed(error);
+                }
+                if let Err(error) = self.ensure_automatic_phase_deadline(cx) {
                     return self.fail_closed(error);
                 }
                 self.transition(CoordinatorPhase::Discarding);
@@ -396,7 +523,11 @@ impl ApplicationTerminationCoordinator {
         match self.phase {
             CoordinatorPhase::SettlingBeforeChoice => {
                 match plan_initial_review(&snapshot.documents) {
-                    InitialReviewPlan::Flush => self.begin_final_flush(cx),
+                    InitialReviewPlan::EnsureRecovery => self.begin_recovery(
+                        NativeTerminationRecoveryIntent::EnsureDurable,
+                        RecoveryContinuation::FinalFlush,
+                        cx,
+                    ),
                     InitialReviewPlan::WaitForSaves => RequestPreparation::None,
                     InitialReviewPlan::ShowAlert => {
                         self.transition(CoordinatorPhase::AwaitingChoice);
@@ -405,26 +536,41 @@ impl ApplicationTerminationCoordinator {
                 }
             }
             CoordinatorPhase::SavingAll => match plan_save_all(&snapshot.documents) {
-                SaveAllPlan::Flush => self.begin_final_flush(cx),
+                SaveAllPlan::EnsureRecovery => self.begin_recovery(
+                    NativeTerminationRecoveryIntent::EnsureDurable,
+                    RecoveryContinuation::FinalFlush,
+                    cx,
+                ),
                 SaveAllPlan::Wait => RequestPreparation::None,
                 SaveAllPlan::StartSave(index) => {
                     let document = &snapshot.documents[index];
                     match self.start_save(document, cx) {
                         Ok(()) => RequestPreparation::None,
-                        Err(error) => self.fail_closed(error),
+                        Err(error) => self.begin_recovery(
+                            NativeTerminationRecoveryIntent::EnsureDurable,
+                            RecoveryContinuation::Deny {
+                                diagnostic: error,
+                                conflict: None,
+                            },
+                            cx,
+                        ),
                     }
                 }
                 SaveAllPlan::Deny { index, reason } => {
                     let document = snapshot.documents[index].clone();
                     let conflict =
                         (reason == BlockingDocumentState::Conflict).then_some(document.clone());
-                    self.fail_closed_with_conflict(
-                        format!(
-                            "Termination was cancelled because {} is {}.",
-                            document.title,
-                            blocking_state_description(reason)
-                        ),
-                        conflict,
+                    self.begin_recovery(
+                        NativeTerminationRecoveryIntent::EnsureDurable,
+                        RecoveryContinuation::Deny {
+                            diagnostic: format!(
+                                "Termination was cancelled because {} is {}.",
+                                document.title,
+                                blocking_state_description(reason)
+                            ),
+                            conflict,
+                        },
+                        cx,
                     )
                 }
             },
@@ -432,7 +578,11 @@ impl ApplicationTerminationCoordinator {
                 if plan_dont_save(&snapshot.documents) {
                     RequestPreparation::None
                 } else {
-                    self.begin_final_flush(cx)
+                    self.begin_recovery(
+                        NativeTerminationRecoveryIntent::Discard,
+                        RecoveryContinuation::FinalFlush,
+                        cx,
+                    )
                 }
             }
             phase => self.fail_closed(format!(
@@ -507,7 +657,104 @@ impl ApplicationTerminationCoordinator {
         Ok(())
     }
 
+    fn begin_recovery(
+        &mut self,
+        intent: NativeTerminationRecoveryIntent,
+        continuation: RecoveryContinuation,
+        cx: &mut Context<Self>,
+    ) -> RequestPreparation {
+        if let Err(error) = self.ensure_automatic_phase_deadline(cx) {
+            return self.fail_closed(error);
+        }
+        let Some(request_epoch) = self.active_request_epoch else {
+            return self.fail_closed(
+                "Final Recovery coordination was started without an active termination request.",
+            );
+        };
+        let root = match self.root.as_ref().and_then(WeakEntity::upgrade) {
+            Some(root) => root,
+            None => {
+                return self.fail_closed(
+                    "The Umark shell was released before final Recovery coordination could start.",
+                );
+            }
+        };
+        let Some(window) = self.window else {
+            return self.fail_closed(
+                "The Umark window was unavailable before final Recovery coordination could start.",
+            );
+        };
+        let recovery = match window.update(cx, |_, window, cx| {
+            root.update(cx, |root, cx| {
+                root.prepare_recovery_for_native_termination(intent, window, cx)
+            })
+        }) {
+            Ok(Ok(task)) => task,
+            Ok(Err(error)) => {
+                return self.fail_closed(format!(
+                    "Final Recovery coordination could not be prepared: {error}"
+                ));
+            }
+            Err(error) => {
+                return self.fail_closed(format!(
+                    "Final Recovery coordination could not reach the Umark window: {error}"
+                ));
+            }
+        };
+
+        self.transition(CoordinatorPhase::EnsuringRecovery);
+        cx.spawn(async move |this, cx| {
+            let result = recovery.await;
+            let preparation = match this.update(cx, |coordinator, cx| {
+                if !coordinator.request_epoch_is_current(request_epoch)
+                    || coordinator.phase != CoordinatorPhase::EnsuringRecovery
+                {
+                    eprintln!(
+                        "Umark termination: ignored final Recovery completion for stale request epoch {request_epoch}"
+                    );
+                    return RequestPreparation::None;
+                }
+                match result {
+                    Ok(outcome) if outcome.intent == intent => {
+                        eprintln!(
+                            "Umark termination: final Recovery {:?} completed (processed={}, retained={})",
+                            outcome.intent, outcome.processed, outcome.retained
+                        );
+                        match continuation {
+                            RecoveryContinuation::FinalFlush => coordinator.begin_final_flush(cx),
+                            RecoveryContinuation::Deny {
+                                diagnostic,
+                                conflict,
+                            } => coordinator.fail_closed_with_conflict(diagnostic, conflict),
+                        }
+                    }
+                    Ok(outcome) => coordinator.fail_closed(format!(
+                        "Final Recovery returned {:?} for an expected {:?} request.",
+                        outcome.intent, intent
+                    )),
+                    Err(error) => coordinator.fail_closed(format!(
+                        "Application termination was cancelled because final Recovery coordination failed: {error}"
+                    )),
+                }
+            }) {
+                Ok(preparation) => preparation,
+                Err(error) => RequestPreparation::NativeEffect(NativeEffect::Deny {
+                    diagnostic: Some(format!(
+                        "The termination coordinator was released during final Recovery coordination: {error}"
+                    )),
+                    conflict: None,
+                }),
+            };
+            execute_request_preparation_weak(&this, preparation, cx);
+        })
+        .detach();
+        RequestPreparation::None
+    }
+
     fn begin_final_flush(&mut self, cx: &mut Context<Self>) -> RequestPreparation {
+        if let Err(error) = self.ensure_automatic_phase_deadline(cx) {
+            return self.fail_closed(error);
+        }
         let Some(request_epoch) = self.active_request_epoch else {
             return self.fail_closed(
                 "Final application-state flush was started without an active termination request.",
@@ -703,12 +950,12 @@ impl ApplicationTerminationCoordinator {
         self.active_request_epoch = None;
         let root = self.root.as_ref().and_then(WeakEntity::upgrade);
         if let Some(root) = root {
-            root.update(cx, |root, cx| {
-                root.cancel_native_termination_review(cx);
-                if let Some(message) = diagnostic.clone() {
-                    root.report_application_diagnostic(message, cx);
-                }
-            });
+            self.resume_after_native_cancellation(
+                &root,
+                diagnostic.clone(),
+                "termination denial",
+                cx,
+            );
             if let Some(conflict) = conflict
                 && let Some(window) = self.window
             {
@@ -749,16 +996,65 @@ impl ApplicationTerminationCoordinator {
         self.transition(CoordinatorPhase::Idle);
     }
 
+    fn resume_after_native_cancellation(
+        &self,
+        root: &Entity<UmarkRoot>,
+        diagnostic: Option<String>,
+        operation: &'static str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(window) = self.window else {
+            let window_error = format!(
+                "Native {operation} could not restore the document runtime because the Umark window handle is unavailable. Editing, Autosave, and Recovery remain suspended."
+            );
+            eprintln!("Umark termination: {window_error}");
+            root.update(cx, |root, cx| {
+                if let Some(message) = diagnostic {
+                    root.report_application_diagnostic(message, cx);
+                }
+                root.report_application_diagnostic(window_error, cx);
+            });
+            return false;
+        };
+
+        let root_for_window = root.clone();
+        let diagnostic_for_window = diagnostic.clone();
+        let result = window.update(cx, move |_, window, cx| {
+            root_for_window.update(cx, |root, cx| {
+                root.cancel_native_termination_review(window, cx);
+                if let Some(message) = diagnostic_for_window {
+                    root.report_application_diagnostic(message, cx);
+                }
+            });
+        });
+        match result {
+            Ok(()) => true,
+            Err(error) => {
+                let window_error = format!(
+                    "Native {operation} could not restore the document runtime because the Umark window rejected its update: {error}. Editing, Autosave, and Recovery remain suspended."
+                );
+                eprintln!("Umark termination: {window_error}");
+                root.update(cx, |root, cx| {
+                    if let Some(message) = diagnostic {
+                        root.report_application_diagnostic(message, cx);
+                    }
+                    root.report_application_diagnostic(window_error, cx);
+                });
+                false
+            }
+        }
+    }
+
     fn abort_after_handler_panic(&mut self, diagnostic: String, cx: &mut Context<Self>) {
         let should_report_diagnostic = self.reset_after_handler_panic();
 
         if let Some(root) = self.root.as_ref().and_then(WeakEntity::upgrade) {
-            root.update(cx, |root, cx| {
-                root.cancel_native_termination_review(cx);
-                if should_report_diagnostic {
-                    root.report_application_diagnostic(diagnostic, cx);
-                }
-            });
+            self.resume_after_native_cancellation(
+                &root,
+                should_report_diagnostic.then_some(diagnostic),
+                "termination-handler panic recovery",
+                cx,
+            );
         } else if should_report_diagnostic {
             eprintln!("Umark termination: {diagnostic}");
         }
@@ -949,7 +1245,7 @@ fn plan_initial_review(documents: &[TerminationDocumentSummary]) -> InitialRevie
         .iter()
         .all(|document| document.state == TerminationDocumentState::Clean)
     {
-        InitialReviewPlan::Flush
+        InitialReviewPlan::EnsureRecovery
     } else {
         InitialReviewPlan::ShowAlert
     }
@@ -977,13 +1273,13 @@ fn plan_save_all(documents: &[TerminationDocumentSummary]) -> SaveAllPlan {
     {
         return SaveAllPlan::Wait;
     }
-    if let Some(index) = documents
-        .iter()
-        .position(|document| document.state == TerminationDocumentState::Dirty)
-    {
+    if let Some(index) = documents.iter().position(|document| {
+        document.state == TerminationDocumentState::Dirty
+            && matches!(&document.backing, TerminationDocumentBacking::File { .. })
+    }) {
         return SaveAllPlan::StartSave(index);
     }
-    SaveAllPlan::Flush
+    SaveAllPlan::EnsureRecovery
 }
 
 fn plan_dont_save(documents: &[TerminationDocumentSummary]) -> bool {
@@ -998,6 +1294,17 @@ fn states_wait_for_inflight(states: impl IntoIterator<Item = TerminationDocument
 
 fn request_is_duplicate(phase: CoordinatorPhase) -> bool {
     phase != CoordinatorPhase::Idle
+}
+
+const fn phase_uses_automatic_deadline(phase: CoordinatorPhase) -> bool {
+    matches!(
+        phase,
+        CoordinatorPhase::SettlingBeforeChoice
+            | CoordinatorPhase::SavingAll
+            | CoordinatorPhase::Discarding
+            | CoordinatorPhase::EnsuringRecovery
+            | CoordinatorPhase::Flushing
+    )
 }
 
 const fn root_availability(ever_attached: bool, root_available: bool) -> RootAvailability {
@@ -1038,19 +1345,21 @@ const fn blocking_state_description(state: BlockingDocumentState) -> &'static st
 #[cfg(test)]
 mod tests {
     use super::{
-        AcceptedFinalFlush, ApplicationTerminationCoordinator, BlockingDocumentState,
-        CoordinatorPhase, FinalFlushCompletion, FinalFlushRetryReason, FlushAvailability,
-        InitialReviewPlan, NativeEffect, RequestPreparation, RootAvailability, SaveAllPlan,
-        application_handler_panicked, blocking_state_description, classify_accepted_final_flush,
-        flush_availability, plan_dont_save, plan_initial_review, plan_save_all,
-        request_is_duplicate, root_availability,
+        AcceptedFinalFlush, ApplicationTerminationCoordinator, AutomaticPhaseDeadlineTicket,
+        BlockingDocumentState, CoordinatorPhase, FinalFlushCompletion, FinalFlushRetryReason,
+        FlushAvailability, InitialReviewPlan, NativeEffect, RequestPreparation, RootAvailability,
+        SaveAllPlan, application_handler_panicked, blocking_state_description,
+        classify_accepted_final_flush, flush_availability, phase_uses_automatic_deadline,
+        plan_dont_save, plan_initial_review, plan_save_all, request_is_duplicate,
+        root_availability,
     };
     use crate::app_model::ApplicationStateWriteCoordinator;
     use crate::persistence::{FinalFlushError, FinalFlushOutcome, FinalFlushPreservationReason};
     use std::path::PathBuf;
     use umark_ui::DocumentSessionId;
     use umark_ui::shell::{
-        TerminationDocumentState, TerminationDocumentSummary, TerminationSnapshot,
+        TerminationDocumentBacking, TerminationDocumentState, TerminationDocumentSummary,
+        TerminationSnapshot,
     };
 
     fn document(index: u64, state: TerminationDocumentState) -> TerminationDocumentSummary {
@@ -1059,7 +1368,23 @@ mod tests {
         TerminationDocumentSummary {
             id,
             title: format!("file-{index}.md"),
-            path: PathBuf::from(format!("/tmp/file-{index}.md")),
+            backing: TerminationDocumentBacking::File {
+                path: PathBuf::from(format!("/tmp/file-{index}.md")),
+            },
+            state,
+        }
+    }
+
+    fn untitled_document(
+        index: u64,
+        state: TerminationDocumentState,
+    ) -> TerminationDocumentSummary {
+        let id = DocumentSessionId::try_new(index)
+            .unwrap_or_else(|error| panic!("test session identity must be valid: {error}"));
+        TerminationDocumentSummary {
+            id,
+            title: format!("Untitled {index}"),
+            backing: TerminationDocumentBacking::Untitled,
             state,
         }
     }
@@ -1074,13 +1399,13 @@ mod tests {
     }
 
     #[test]
-    fn clean_request_proceeds_to_flush() {
+    fn clean_request_proceeds_to_recovery_durability_check() {
         assert_eq!(
             plan_save_all(&documents(&[
                 TerminationDocumentState::Clean,
                 TerminationDocumentState::Clean,
             ])),
-            SaveAllPlan::Flush
+            SaveAllPlan::EnsureRecovery
         );
     }
 
@@ -1103,6 +1428,25 @@ mod tests {
                 TerminationDocumentState::Dirty,
             ])),
             SaveAllPlan::StartSave(0)
+        );
+    }
+
+    #[test]
+    fn dirty_untitled_document_proceeds_to_recovery_without_a_fake_file_save() {
+        assert_eq!(
+            plan_save_all(&[untitled_document(1, TerminationDocumentState::Dirty)]),
+            SaveAllPlan::EnsureRecovery
+        );
+    }
+
+    #[test]
+    fn save_all_skips_untitled_and_starts_the_next_path_backed_save() {
+        assert_eq!(
+            plan_save_all(&[
+                untitled_document(1, TerminationDocumentState::Dirty),
+                document(2, TerminationDocumentState::Dirty),
+            ]),
+            SaveAllPlan::StartSave(1)
         );
     }
 
@@ -1196,7 +1540,7 @@ mod tests {
         );
         assert_eq!(
             plan_initial_review(&documents(&[TerminationDocumentState::Clean])),
-            InitialReviewPlan::Flush
+            InitialReviewPlan::EnsureRecovery
         );
     }
 
@@ -1247,12 +1591,128 @@ mod tests {
             CoordinatorPhase::SettlingBeforeChoice,
             CoordinatorPhase::SavingAll,
             CoordinatorPhase::Discarding,
+            CoordinatorPhase::EnsuringRecovery,
             CoordinatorPhase::Flushing,
             CoordinatorPhase::ReplyingAllow,
             CoordinatorPhase::ReplyingCancel,
         ] {
             assert!(request_is_duplicate(phase));
         }
+    }
+
+    #[test]
+    fn automatic_deadline_covers_every_noninteractive_wait_phase() {
+        for phase in [
+            CoordinatorPhase::SettlingBeforeChoice,
+            CoordinatorPhase::SavingAll,
+            CoordinatorPhase::Discarding,
+            CoordinatorPhase::EnsuringRecovery,
+            CoordinatorPhase::Flushing,
+        ] {
+            assert!(phase_uses_automatic_deadline(phase));
+        }
+        for phase in [
+            CoordinatorPhase::Idle,
+            CoordinatorPhase::AwaitingChoice,
+            CoordinatorPhase::ReplyingAllow,
+            CoordinatorPhase::ReplyingCancel,
+        ] {
+            assert!(!phase_uses_automatic_deadline(phase));
+        }
+    }
+
+    #[test]
+    fn current_automatic_deadline_denies_exactly_once() {
+        let ticket = AutomaticPhaseDeadlineTicket {
+            request_epoch: 7,
+            generation: 3,
+        };
+        let mut coordinator = ApplicationTerminationCoordinator::new();
+        coordinator.last_request_epoch = ticket.request_epoch;
+        coordinator.active_request_epoch = Some(ticket.request_epoch);
+        coordinator.last_deadline_generation = ticket.generation;
+        coordinator.active_automatic_phase_deadline = Some(ticket);
+        coordinator.phase = CoordinatorPhase::EnsuringRecovery;
+        coordinator.reconcile_scheduled = true;
+
+        let first = coordinator.handle_automatic_phase_timeout(ticket);
+
+        assert_eq!(coordinator.phase, CoordinatorPhase::ReplyingCancel);
+        assert_eq!(coordinator.active_automatic_phase_deadline, None);
+        assert!(!coordinator.reconcile_scheduled);
+        assert!(matches!(
+            first,
+            RequestPreparation::NativeEffect(NativeEffect::Deny {
+                diagnostic: Some(_),
+                conflict: None,
+            })
+        ));
+
+        let duplicate = coordinator.handle_automatic_phase_timeout(ticket);
+        assert!(matches!(duplicate, RequestPreparation::None));
+        assert_eq!(coordinator.phase, CoordinatorPhase::ReplyingCancel);
+    }
+
+    #[test]
+    fn stale_timeout_cannot_cancel_a_newer_native_request() {
+        let stale = AutomaticPhaseDeadlineTicket {
+            request_epoch: 1,
+            generation: 1,
+        };
+        let current = AutomaticPhaseDeadlineTicket {
+            request_epoch: 2,
+            generation: 2,
+        };
+        let mut coordinator = ApplicationTerminationCoordinator::new();
+        coordinator.last_request_epoch = current.request_epoch;
+        coordinator.active_request_epoch = Some(current.request_epoch);
+        coordinator.last_deadline_generation = current.generation;
+        coordinator.active_automatic_phase_deadline = Some(current);
+        coordinator.phase = CoordinatorPhase::SavingAll;
+
+        let preparation = coordinator.handle_automatic_phase_timeout(stale);
+
+        assert!(matches!(preparation, RequestPreparation::None));
+        assert_eq!(coordinator.phase, CoordinatorPhase::SavingAll);
+        assert_eq!(
+            coordinator.active_request_epoch,
+            Some(current.request_epoch)
+        );
+        assert_eq!(coordinator.active_automatic_phase_deadline, Some(current));
+    }
+
+    #[test]
+    fn stale_prechoice_timeout_cannot_cancel_the_postchoice_segment() {
+        let prechoice = AutomaticPhaseDeadlineTicket {
+            request_epoch: 9,
+            generation: 4,
+        };
+        let postchoice = AutomaticPhaseDeadlineTicket {
+            request_epoch: 9,
+            generation: 5,
+        };
+        let mut coordinator = ApplicationTerminationCoordinator::new();
+        coordinator.last_request_epoch = prechoice.request_epoch;
+        coordinator.active_request_epoch = Some(prechoice.request_epoch);
+        coordinator.last_deadline_generation = prechoice.generation;
+        coordinator.active_automatic_phase_deadline = Some(prechoice);
+        coordinator.phase = CoordinatorPhase::SettlingBeforeChoice;
+
+        coordinator.transition(CoordinatorPhase::AwaitingChoice);
+
+        assert_eq!(coordinator.active_automatic_phase_deadline, None);
+        coordinator.last_deadline_generation = postchoice.generation;
+        coordinator.active_automatic_phase_deadline = Some(postchoice);
+        coordinator.transition(CoordinatorPhase::SavingAll);
+        assert!(matches!(
+            coordinator.handle_automatic_phase_timeout(prechoice),
+            RequestPreparation::None
+        ));
+        assert_eq!(coordinator.phase, CoordinatorPhase::SavingAll);
+        assert_eq!(
+            coordinator.active_automatic_phase_deadline,
+            Some(postchoice)
+        );
     }
 
     #[test]

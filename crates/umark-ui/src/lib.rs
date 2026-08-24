@@ -8,6 +8,7 @@
 
 pub mod actions;
 pub mod application_state;
+pub mod autosave_recovery;
 pub mod context_menus;
 pub mod dialogs;
 pub mod document_session;

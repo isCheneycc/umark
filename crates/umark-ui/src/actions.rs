@@ -29,6 +29,8 @@ actions!(
         ShowLowLevelInputSpike,
         /// Opens one or more real Markdown files with the system panel.
         OpenFile,
+        /// Creates a first-class pathless Markdown document.
+        NewDocument,
         /// Replaces the current workspace root using the system folder panel.
         OpenFolder,
         /// Saves the active document through its persistence coordinator.
@@ -82,7 +84,11 @@ pub struct ShellKeyBindingSpec {
 }
 
 /// The complete shell shortcut table.
-pub const SHELL_KEY_BINDINGS: [ShellKeyBindingSpec; 12] = [
+pub const SHELL_KEY_BINDINGS: [ShellKeyBindingSpec; 13] = [
+    ShellKeyBindingSpec {
+        keystroke: "cmd-n",
+        action: "NewDocument",
+    },
     ShellKeyBindingSpec {
         keystroke: "cmd-o",
         action: "OpenFile",
@@ -136,6 +142,7 @@ pub const SHELL_KEY_BINDINGS: [ShellKeyBindingSpec; 12] = [
 /// Registers shell key bindings exactly once during application bootstrap.
 pub fn init(cx: &mut App) {
     cx.bind_keys([
+        KeyBinding::new("cmd-n", NewDocument, Some(SHELL_KEY_CONTEXT)),
         KeyBinding::new("cmd-o", OpenFile, Some(SHELL_KEY_CONTEXT)),
         KeyBinding::new("cmd-shift-o", OpenFolder, Some(SHELL_KEY_CONTEXT)),
         KeyBinding::new("cmd-s", SaveDocument, Some(SHELL_KEY_CONTEXT)),
@@ -204,11 +211,10 @@ mod tests {
                 .iter()
                 .any(|binding| binding.keystroke == "cmd-q" && binding.action == "QuitUmark")
         );
-        let forbidden = ["cmd-n"];
         assert!(
             SHELL_KEY_BINDINGS
                 .iter()
-                .all(|binding| !forbidden.contains(&binding.keystroke))
+                .any(|binding| binding.keystroke == "cmd-n" && binding.action == "NewDocument")
         );
     }
 }

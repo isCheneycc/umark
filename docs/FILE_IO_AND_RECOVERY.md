@@ -115,6 +115,13 @@ Step 10 conflict UI remain required.
 
 Recovery is independent from a normal save:
 
+Before an application enables mutation, `RecoveryStore::probe_writable_blocking`
+must run on a background worker. It creates or validates a real non-symlink
+store directory, then proves same-directory atomic write, file sync, rename,
+guarded removal, and directory sync. The reserved probe is not a Recovery
+record and success leaves no file behind. A configured path or read-only
+listing alone is not durability evidence.
+
 1. request `DocumentBuffer::committed_snapshot()` so marked input text is
    rejected without closing an edit group;
 2. write that immutable snapshot to a `RecoveryStore` from a background task
@@ -122,8 +129,14 @@ Recovery is independent from a normal save:
 3. do not acknowledge a document save point;
 4. after a durable normal file save, call `remove_if_current_blocking` with
    that exact Recovery revision;
-5. on launch, list and read candidates, then let Workspace decide what to show
-   or restore.
+5. on launch, list and read candidates, then let the application session layer
+   decide what to show or restore.
+
+Launch uses the tolerant listing API. A root-level failure remains a returned
+error, while a malformed recovery-like filename, non-regular child, or
+entry-local inspection failure is retained as a typed diagnostic beside the
+valid IDs. One damaged record therefore cannot hide unrelated recoverable
+documents, and no diagnostic is silently swallowed.
 
 A `RecoveryId` maps to one fixed hexadecimal filename within the configured
 store root, so document keys cannot perform path traversal. Recovery writes use
@@ -133,10 +146,23 @@ save was in flight, cleanup returns `Superseded` and preserves the newer
 Recovery bytes. Missing cleanup is idempotent. Clones of one `RecoveryStore`
 serialize operations with a shared in-process lock.
 
+The coordinator-facing write is conditional as well: a new lifecycle slot
+must be missing and replacement of an owned slot requires its exact current
+`RecoveryRevision`. The unconditional primitive is reserved for deliberate
+format tooling and tests, not normal UI-session writes.
+
+Recovery format V1 stores captured document revision and exact physical record
+identity, but no wall-clock timestamp. The Step 10B recovery surface reports
+the captured revision plus a bounded fingerprint derived from the exact
+physical record revision; adding time metadata requires a future versioned
+format change rather than inferring it from mutable filesystem times.
+
 The revision check and unlink are serialized only for clones of the same
 store handle. Independently constructed handles and other processes can still
-race between comparison and unlink. Workspace must own and share one store
-handle per root; cross-process locking is a later coordination feature.
+race between comparison and unlink. The application/session durability runtime
+must create one `RecoveryStore` per Recovery root and share clones with its
+renderer-neutral Workspace coordinators; cross-process locking is a later
+coordination feature.
 
 ## Recovery format version 1
 
@@ -162,8 +188,8 @@ write the original path or mark the source saved. `into_document()` moves that
 buffer without another full-document copy. `len_bytes()` and `chunks()` avoid
 materialization; the first `text()` call explicitly allocates and caches one
 contiguous O(n) `String`, so large-candidate callers should invoke it only on a
-background worker. The caller must make restoration an explicit Workspace
-action.
+background worker. The caller must make restoration an explicit application
+session action.
 
 ## Error observability
 
@@ -177,8 +203,9 @@ destructive conflicts instead of retrying with unconditional replacement.
 
 ## Scope boundary
 
-Step 4D provides blocking primitives and format contracts. It does not provide
-GPUI task scheduling, file watchers, coordinated multi-process locking,
-conflict UI, encoding conversion, autosave policy, Recovery retention policy,
-or Apple `F_FULLFSYNC`. Those policies belong to later Workspace, platform,
-and release steps.
+Step 4D provides the blocking primitives and format contract. Step 10B adds
+renderer-neutral Autosave/Recovery intent coordination plus GPUI-side
+background scheduling and explicit Restore/Discard/Later policy, without
+changing the binary record format. File watchers, coordinated multi-process
+locking, external-change conflict UI, encoding conversion, and Apple
+`F_FULLFSYNC` remain later Workspace, platform, and release work.

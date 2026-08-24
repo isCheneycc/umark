@@ -2,14 +2,12 @@
 
 ## Status and commit lookup
 
-Step 10A-R and the original Step 10A implementation are present in the
-worktree. Runtime injection and the native/manual dirty-termination scenarios
+Step 10A-R and the original Step 10A implementation were accepted and
+committed. Runtime injection and the native/manual dirty-termination scenarios
 passed. A literal Dock-menu click remains user-manual pending because the
 available computer-control surface could not acquire the Dock accessibility
-window. The fresh complete automated/FFI gate passed. Step 10A is accepted for
-the guarded cooperative-termination scope and ready for its independent
-commit; this pre-commit handoff does not record the current baseline as the
-completion SHA.
+window. The fresh complete automated/FFI gate passed for the guarded
+cooperative-termination scope.
 
 The immutable baseline is:
 
@@ -18,19 +16,17 @@ The immutable baseline is:
 feat(ui): integrate native preview and outline sidebar
 ```
 
-Only after the complete gate passes and the required commit is created, obtain
-the completion SHA with:
-
-```bash
-git rev-parse HEAD^0
-```
-
-Completion SHA: **resolve after commit with `git rev-parse HEAD^0`**
-
-Required commit subject:
+The accepted completion is:
 
 ```text
+a7f2c9ab0b61003c190b98a4ea35c81e9497affe
 feat(workspace): enable safe editing and manual save
+```
+
+It can be queried from any descendant with:
+
+```bash
+git rev-parse a7f2c9ab0b61003c190b98a4ea35c81e9497affe^0
 ```
 
 The original uncommitted Step 10A work was preserved before Step 10A-R. The

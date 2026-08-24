@@ -14,7 +14,7 @@ use anyhow::{Context as _, Result};
 use gpui::{App, AppContext as _, Context, Entity, Task, WindowHandle};
 use gpui_component::Root;
 use umark_ui::{
-    application_state::PersistedApplicationStateV1,
+    application_state::PersistedApplicationStateV2,
     shell::{UmarkRoot, UmarkShellEvent},
 };
 
@@ -30,7 +30,7 @@ const APPLICATION_STATE_DEBOUNCE: Duration = Duration::from_millis(400);
 enum RestoreOutcome {
     Missing,
     Restored {
-        state: PersistedApplicationStateV1,
+        state: PersistedApplicationStateV2,
         canonical_bytes: Vec<u8>,
     },
     CorruptBackedUp {
@@ -150,6 +150,7 @@ pub(crate) struct PersistenceRuntime {
     latest_bytes: Vec<u8>,
     restore_phase: RestorePhase,
     pending_write_after_restore_read: bool,
+    recovery_start_pending: bool,
     debounce_task: Option<Task<()>>,
     _shell_subscription: gpui::Subscription,
 }
@@ -158,6 +159,7 @@ impl PersistenceRuntime {
     fn new(
         opened: OpenedUmarkWindow,
         state_path: PathBuf,
+        recovery_configured: bool,
         latest_bytes: Vec<u8>,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -174,6 +176,7 @@ impl PersistenceRuntime {
             latest_bytes,
             restore_phase: RestorePhase::Reading,
             pending_write_after_restore_read: false,
+            recovery_start_pending: recovery_configured,
             debounce_task: None,
             _shell_subscription: shell_subscription,
         }
@@ -221,6 +224,7 @@ impl PersistenceRuntime {
                         cx,
                     );
                     self.restore_phase = RestorePhase::PreserveExisting;
+                    self.start_recovery(cx);
                 }
             }
             RestoreOutcome::CorruptBackedUp { reason, backup } => {
@@ -240,6 +244,7 @@ impl PersistenceRuntime {
                 self.restore_phase = RestorePhase::PreserveExisting;
                 self.pending_write_after_restore_read = false;
                 self.report_diagnostic(message, cx);
+                self.start_recovery(cx);
             }
         }
     }
@@ -249,6 +254,7 @@ impl PersistenceRuntime {
         if std::mem::take(&mut self.pending_write_after_restore_read) {
             self.schedule_debounced_write(cx);
         }
+        self.start_recovery(cx);
     }
 
     fn shell_event(
@@ -314,6 +320,7 @@ impl PersistenceRuntime {
                 }
                 self.restore_phase = RestorePhase::Settled;
                 self.schedule_debounced_write(cx);
+                self.start_recovery(cx);
             }
             UmarkShellEvent::RestoreFailed => {
                 self.debounce_task.take();
@@ -322,7 +329,30 @@ impl PersistenceRuntime {
                 eprintln!(
                     "Umark application state: startup restore failed; the existing state file will be preserved"
                 );
+                self.start_recovery(cx);
             }
+        }
+    }
+
+    fn start_recovery(&mut self, cx: &mut Context<Self>) {
+        if !std::mem::take(&mut self.recovery_start_pending) {
+            return;
+        }
+        let root = self.root.clone();
+        let result = self.window.update(cx, move |_, window, cx| {
+            root.update(cx, |root, cx| root.start_recovery_scan(window, cx))
+        });
+        match result {
+            Ok(Ok(())) => {
+                eprintln!("Umark Recovery: startup scan scheduled after application-state restore")
+            }
+            Ok(Err(error)) => {
+                self.report_diagnostic(format!("Crash Recovery could not be started: {error}"), cx)
+            }
+            Err(error) => self.report_diagnostic(
+                format!("Crash Recovery could not reach the Umark window: {error}"),
+                cx,
+            ),
         }
     }
 
@@ -500,6 +530,7 @@ fn final_flush_matches_latest(
 /// Installs persistence only after the first window and shell are visible.
 pub(crate) fn install(
     opened: OpenedUmarkWindow,
+    recovery_configured: bool,
     cx: &mut App,
 ) -> Result<Entity<PersistenceRuntime>> {
     let state_path = umark_macos::application::application_state_path()
@@ -509,7 +540,9 @@ pub(crate) fn install(
         .to_json_pretty()
         .context("encode the initial application-state snapshot")?;
 
-    let runtime = cx.new(|cx| PersistenceRuntime::new(opened, state_path, latest_bytes, cx));
+    let runtime = cx.new(|cx| {
+        PersistenceRuntime::new(opened, state_path, recovery_configured, latest_bytes, cx)
+    });
     runtime.update(cx, PersistenceRuntime::start_restore);
     Ok(runtime)
 }
@@ -551,7 +584,7 @@ fn load_restore_state_blocking(path: &Path) -> RestoreOutcome {
         }
     };
 
-    let state = match PersistedApplicationStateV1::from_json(&bytes) {
+    let state = match PersistedApplicationStateV2::from_json(&bytes) {
         Ok(state) => state,
         Err(error) => return backup_invalid_state(path, error.to_string()),
     };
@@ -582,12 +615,19 @@ fn backup_invalid_state(path: &Path, reason: String) -> RestoreOutcome {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use umark_ui::application_state::{
+        APPLICATION_STATE_VERSION, PersistedApplicationStateV1, PersistedApplicationStateV2,
+    };
 
     use super::{
         FinalFlushError, FinalFlushOutcome, FinalFlushPolicy, FinalFlushPreservationReason,
-        RestorePhase, classify_final_write, final_flush_matches_latest, final_flush_policy,
-        phase_after_serialization_failure, prepare_final_write_job,
+        RestoreOutcome, RestorePhase, classify_final_write, final_flush_matches_latest,
+        final_flush_policy, load_restore_state_blocking, phase_after_serialization_failure,
+        prepare_final_write_job,
     };
     use crate::app_model::{ApplicationStateWriteCoordinator, MAX_APPLICATION_STATE_BYTES};
 
@@ -711,5 +751,49 @@ mod tests {
             None,
             RestorePhase::Settled,
         ));
+    }
+
+    #[test]
+    fn restore_loader_migrates_v1_to_canonical_v2_without_losing_paths()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        let directory = std::env::temp_dir().join(format!(
+            "umark-application-state-migration-{}-{nonce}",
+            std::process::id()
+        ));
+        fs::create_dir(&directory)?;
+        let state_path = directory.join("state.json");
+
+        let mut legacy = PersistedApplicationStateV1::default();
+        legacy.workspace.open_tabs = vec![PathBuf::from("/tmp/legacy-note.md")];
+        legacy.workspace.active_tab = legacy.workspace.open_tabs.first().cloned();
+        fs::write(&state_path, legacy.to_json_pretty()?)?;
+
+        match load_restore_state_blocking(&state_path) {
+            RestoreOutcome::Restored {
+                state,
+                canonical_bytes,
+            } => {
+                assert_eq!(state.version, APPLICATION_STATE_VERSION);
+                assert_eq!(
+                    state.autosave,
+                    PersistedApplicationStateV2::default().autosave
+                );
+                assert_eq!(state.workspace, legacy.workspace);
+
+                let canonical = PersistedApplicationStateV2::from_json(&canonical_bytes)?;
+                assert_eq!(canonical, state);
+            }
+            RestoreOutcome::Missing => panic!("legacy state unexpectedly disappeared"),
+            RestoreOutcome::CorruptBackedUp { reason, .. } => {
+                panic!("valid legacy state was quarantined: {reason}")
+            }
+            RestoreOutcome::Failed(message) => {
+                panic!("valid legacy state could not be restored: {message}")
+            }
+        }
+
+        fs::remove_dir_all(directory)?;
+        Ok(())
     }
 }

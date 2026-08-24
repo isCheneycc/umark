@@ -10,44 +10,46 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AppContext as _, ClickEvent, Context, DragMoveEvent, Entity, EventEmitter, ExternalPaths,
     InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, PathPromptOptions,
     PromptLevel, Render, ScrollHandle, ScrollStrategy, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, UniformListScrollHandle, Window,
-    WindowAppearance, deferred, div, px, uniform_list,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, UniformListScrollHandle,
+    Window, WindowAppearance, deferred, div, px, uniform_list,
 };
 use gpui_component::{WindowExt as _, h_flex, tooltip::Tooltip, v_flex};
 use umark_document::{
-    AnchorBias, DocumentBuffer, FileIoError, LoadedDocument, SavePrecondition, Selection,
-    load_utf8_file_blocking, read_file_revision_blocking,
+    AnchorBias, DocumentBuffer, FileIoError, LoadedDocument, RecoveryId, SavePrecondition,
+    Selection, load_utf8_file_blocking, read_file_revision_blocking,
 };
 use umark_preview::{NativePreview, PreviewEvent, PreviewLink, PreviewLinkKind};
 use umark_workspace::{
-    AnalysisCompletionAcceptance, DocumentAnalysisState, DocumentOutlineEntry,
-    DocumentPersistenceSession, DocumentPersistenceState, DocumentSaveError, DocumentSessionId,
-    PendingSaveDiscard, PreviewRevealRequest, SaveAcceptance, SaveCompletion, SaveJob,
-    SavePreparation, ScanAcceptance, ScanOptions, ScanPreparation, TabModel, TabOpenStatus,
-    TreeNodeId, WorkspaceEntryKind, WorkspaceRestoreStateV1, WorkspaceRoot,
-    WorkspaceScanCoordinator,
+    AnalysisCompletionAcceptance, AutosaveAcceptance, AutosavePreferences, AutosaveTrigger,
+    DocumentAnalysisState, DocumentOutlineEntry, DocumentPersistenceSession,
+    DocumentPersistenceState, DocumentSaveError, DocumentSessionId, PendingSaveDiscard,
+    PreviewRevealRequest, SaveAcceptance, SaveCompletion, SaveJob, SavePreparation, ScanAcceptance,
+    ScanOptions, ScanPreparation, TabModel, TabOpenStatus, TreeNodeId, WorkspaceEntryKind,
+    WorkspaceRestoreStateV1, WorkspaceRoot, WorkspaceScanCoordinator,
 };
 
 use crate::{
     actions::{
-        CloseCurrentTab, CloseOtherTabs, CloseSettings, CloseTabsToRight, CycleTheme, NextTab,
-        OpenAbout, OpenFile, OpenFolder, OpenSelectedWorkspaceEntry, OpenSettings, PreviousTab,
-        QuitUmark, RefreshWorkspace, RevealInFinder, SHELL_KEY_CONTEXT, SaveDocument,
+        CloseCurrentTab, CloseOtherTabs, CloseSettings, CloseTabsToRight, CycleTheme, NewDocument,
+        NextTab, OpenAbout, OpenFile, OpenFolder, OpenSelectedWorkspaceEntry, OpenSettings,
+        PreviousTab, QuitUmark, RefreshWorkspace, RevealInFinder, SHELL_KEY_CONTEXT, SaveDocument,
         SaveDocumentAs, ShowSourceEditorDevelopment, ShowWelcome, ToggleFileSidebar,
         ToggleOutlineSidebar, WORKSPACE_TREE_KEY_CONTEXT,
     },
-    application_state::{MAX_APPLICATION_RESTORE_TABS, PersistedApplicationStateV1},
+    application_state::{MAX_APPLICATION_RESTORE_TABS, PersistedApplicationStateV2},
+    autosave_recovery::{DurabilityRuntime, RecoveryCandidate, RecoveryStatus},
     document_session::{
         DocumentLoadAcceptance, DocumentLoadCoordinator, DocumentLoadPreparation,
         DocumentLoadState, DocumentLoadTicket, DocumentOpenErrorKind, DocumentOpenErrorView,
-        DocumentViewMode, PreviewDocumentGeneration, ReadyDocumentSession, RealFileEditingMode,
-        SessionTransition, UiDocumentSession,
+        DocumentViewMode, PreviewDocumentGeneration, ReadyDocumentSession, ReadyFileBinding,
+        RealFileEditingMode, SessionTransition, UiDocumentSession,
     },
     document_surface::{
         SOURCE_EDITOR_DEMO_TEXT, render_document_error_surface, render_document_loading_surface,
@@ -61,7 +63,7 @@ use crate::{
         load_local_image_blocking,
     },
     read_only_document_surface::DocumentSourceSurface,
-    settings::{ThemeSelectionHandler, render_settings_content},
+    settings::{AutosaveSelectionHandler, ThemeSelectionHandler, render_settings_content},
     shell_layout::ShellLayout,
     shell_state::{AppShellState, ShellSurface, SystemAppearance, ThemePreference},
     source_editor_demo::SourceEditorDemo,
@@ -72,6 +74,11 @@ use crate::{
     theme_adapter::{ShellPalette, ShellTypography, sync_component_theme},
     title_bar::{TitleBarHandlers, render_workspace_title_bar},
     workspace_ui::WorkspaceUiModel,
+};
+
+pub use crate::autosave_recovery::{
+    NativeTerminationRecoveryIntent, NativeTerminationRecoveryOutcome, RecoveryRuntimeError,
+    TerminationRecoveryError,
 };
 
 #[cfg(debug_assertions)]
@@ -108,6 +115,8 @@ pub enum SafeTerminationAvailability {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum SafeTerminationGateState {
     StartupPending,
+    RecoveryValidationPending,
+    RecoveryValidationFailed,
     Enabled,
     PermanentlyFailed,
 }
@@ -116,9 +125,10 @@ impl SafeTerminationGateState {
     const fn availability(self) -> SafeTerminationAvailability {
         match self {
             Self::Enabled => SafeTerminationAvailability::Available,
-            Self::StartupPending | Self::PermanentlyFailed => {
-                SafeTerminationAvailability::Unavailable
-            }
+            Self::StartupPending
+            | Self::RecoveryValidationPending
+            | Self::RecoveryValidationFailed
+            | Self::PermanentlyFailed => SafeTerminationAvailability::Unavailable,
         }
     }
 }
@@ -150,6 +160,18 @@ pub enum TerminationDocumentState {
     DurabilityUncertain,
 }
 
+/// Backing kind visible to application-level termination planning.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum TerminationDocumentBacking {
+    /// A real file whose path save may be requested.
+    File {
+        /// Current canonical target.
+        path: PathBuf,
+    },
+    /// A pathless document that must rely on durable Recovery until Save As.
+    Untitled,
+}
+
 /// Bounded renderer-neutral identity and state for one termination decision.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TerminationDocumentSummary {
@@ -157,8 +179,8 @@ pub struct TerminationDocumentSummary {
     pub id: DocumentSessionId,
     /// Lossy display title only; path identity remains lossless.
     pub title: String,
-    /// Canonical path used by the persistence session.
-    pub path: PathBuf,
+    /// Whether Save All should use a file save or Recovery durability.
+    pub backing: TerminationDocumentBacking,
     /// Authoritative state classified from the document and save coordinator.
     pub state: TerminationDocumentState,
 }
@@ -203,6 +225,8 @@ pub enum TerminationControlError {
     SessionNotReady { session_id: DocumentSessionId },
     /// The save coordinator rejected or could not start a termination save.
     SaveDidNotStart { session_id: DocumentSessionId },
+    /// Native Save All attempted a file save for a pathless document.
+    SaveAsRequired { session_id: DocumentSessionId },
     /// No deferred conflict exists for this session.
     NoDeferredConflict { session_id: DocumentSessionId },
     /// A deferred conflict no longer belongs to any tab descriptor.
@@ -213,6 +237,10 @@ pub enum TerminationControlError {
     SafeTerminationPermanentlyUnavailable,
     /// The native termination review must finish before editing can be enabled.
     NativeTerminationReviewActive,
+    /// Crash Recovery storage was not configured, so editing remains closed.
+    RecoveryRuntimeUnavailable,
+    /// Background Recovery storage validation has not completed yet.
+    RecoveryValidationPending,
     /// Native termination authority was used outside an active review.
     NativeTerminationReviewNotActive,
 }
@@ -268,6 +296,11 @@ impl std::fmt::Display for TerminationControlError {
                 "termination save did not start for session {}",
                 session_id.get()
             ),
+            Self::SaveAsRequired { session_id } => write!(
+                formatter,
+                "document session {} is Untitled and requires Save As; native termination must use Recovery",
+                session_id.get()
+            ),
             Self::NoDeferredConflict { session_id } => write!(
                 formatter,
                 "document session {} has no deferred conflict",
@@ -286,6 +319,12 @@ impl std::fmt::Display for TerminationControlError {
             ),
             Self::NativeTerminationReviewActive => formatter.write_str(
                 "safe-termination editing cannot be enabled during native termination review",
+            ),
+            Self::RecoveryRuntimeUnavailable => {
+                formatter.write_str("safe editing requires configured crash Recovery storage")
+            }
+            Self::RecoveryValidationPending => formatter.write_str(
+                "safe editing is waiting for background crash Recovery storage validation",
             ),
             Self::NativeTerminationReviewNotActive => formatter
                 .write_str("native termination authority requires an active termination review"),
@@ -345,6 +384,7 @@ struct DocumentSessionSubscriptions {
 enum SaveAsConflictQueuePolicy {
     Independent,
     AdvanceAfterPanel,
+    CloseGuard,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -369,6 +409,7 @@ struct SaveAsInteraction {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum DocumentSaveOrigin {
     User,
+    Autosave,
     CloseGuard,
     SaveAsInteraction(SaveAsInteractionTicket),
     NativeTerminationCoordinator,
@@ -377,6 +418,54 @@ enum DocumentSaveOrigin {
 impl DocumentSaveOrigin {
     const fn is_native_termination_coordinator(self) -> bool {
         matches!(self, Self::NativeTerminationCoordinator)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum AutosaveDisposition {
+    StartSave,
+    RearmAfterActiveSave,
+    Pause,
+}
+
+const fn autosave_disposition(
+    file_backed: bool,
+    dirty: bool,
+    composition_active: bool,
+    persistence_state: &DocumentPersistenceState,
+    native_termination_review_active: bool,
+) -> AutosaveDisposition {
+    if !file_backed || !dirty || composition_active || native_termination_review_active {
+        return AutosaveDisposition::Pause;
+    }
+    match persistence_state {
+        DocumentPersistenceState::Clean | DocumentPersistenceState::Dirty => {
+            AutosaveDisposition::StartSave
+        }
+        DocumentPersistenceState::Saving { .. } => AutosaveDisposition::RearmAfterActiveSave,
+        DocumentPersistenceState::SaveFailed { .. }
+        | DocumentPersistenceState::Conflict { .. }
+        | DocumentPersistenceState::DurabilityUncertain { .. }
+        | DocumentPersistenceState::Closed => AutosaveDisposition::Pause,
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct PersistenceReschedule {
+    autosave: bool,
+    recovery: bool,
+}
+
+const fn persistence_reschedule_after_completion(
+    succeeded: bool,
+    has_follow_up: bool,
+    dirty: bool,
+    composition_active: bool,
+) -> PersistenceReschedule {
+    let terminal_dirty = !has_follow_up && dirty && !composition_active;
+    PersistenceReschedule {
+        autosave: terminal_dirty && succeeded,
+        recovery: terminal_dirty,
     }
 }
 
@@ -471,6 +560,16 @@ impl SaveTargetRegistry {
 /// Root view for the formal Umark window.
 pub struct UmarkRoot {
     state: AppShellState,
+    autosave_preferences: AutosavePreferences,
+    durability: DurabilityRuntime,
+    autosave_tasks: HashMap<DocumentSessionId, Task<()>>,
+    recovery_debounce_tasks: HashMap<DocumentSessionId, Task<()>>,
+    closing_recovery_sessions: HashSet<DocumentSessionId>,
+    recovery_candidates: VecDeque<RecoveryCandidate>,
+    recovery_prompt_active: bool,
+    recovery_prompt_retry_generation: u64,
+    recovery_prompt_retry_scheduled: bool,
+    next_recovery_identity: u64,
     shell_focus: gpui::FocusHandle,
     tree_focus: gpui::FocusHandle,
     tree_scroll: UniformListScrollHandle,
@@ -496,6 +595,7 @@ pub struct UmarkRoot {
     showing_welcome: bool,
     restore_interaction_generation: u64,
     shell_preferences_touched: bool,
+    autosave_preferences_touched: bool,
     workspace_root_touched: bool,
     workspace_expansion_touched: bool,
     tab_state_touched: bool,
@@ -503,7 +603,7 @@ pub struct UmarkRoot {
     tab_restore_permanently_invalidated: bool,
     document_intent_generation: u64,
     document_close_intents: HashMap<PathBuf, u64>,
-    pending_restore_state: Option<PersistedApplicationStateV1>,
+    pending_restore_state: Option<PersistedApplicationStateV2>,
     applying_restore: bool,
     preserve_transient_surface_during_restore: bool,
     workspace_root_request_generation: u64,
@@ -563,6 +663,8 @@ impl UmarkRoot {
         shell_focus.focus(window, cx);
         let appearance_subscription =
             cx.observe_window_appearance(window, Self::window_appearance_changed);
+        let activation_subscription =
+            cx.observe_window_activation(window, Self::window_activation_changed);
 
         let (scan_coordinator, load_coordinator, image_load_coordinator, last_shell_error) = match (
             WorkspaceScanCoordinator::new(),
@@ -584,6 +686,16 @@ impl UmarkRoot {
 
         Self {
             state,
+            autosave_preferences: AutosavePreferences::default(),
+            durability: DurabilityRuntime::default(),
+            autosave_tasks: HashMap::new(),
+            recovery_debounce_tasks: HashMap::new(),
+            closing_recovery_sessions: HashSet::new(),
+            recovery_candidates: VecDeque::new(),
+            recovery_prompt_active: false,
+            recovery_prompt_retry_generation: 0,
+            recovery_prompt_retry_scheduled: false,
+            next_recovery_identity: 0,
             shell_focus,
             tree_focus,
             tree_scroll,
@@ -610,6 +722,7 @@ impl UmarkRoot {
             showing_welcome: true,
             restore_interaction_generation: 0,
             shell_preferences_touched: false,
+            autosave_preferences_touched: false,
             workspace_root_touched: false,
             workspace_expansion_touched: false,
             tab_state_touched: false,
@@ -643,7 +756,7 @@ impl UmarkRoot {
             ime_spike: None,
             #[cfg(debug_assertions)]
             low_level_input_spike: None,
-            _subscriptions: vec![appearance_subscription],
+            _subscriptions: vec![appearance_subscription, activation_subscription],
         }
     }
 
@@ -659,18 +772,777 @@ impl UmarkRoot {
         &self.demo_document
     }
 
+    /// Configures the immutable Recovery directory without performing I/O.
+    ///
+    /// The application calls this immediately after window creation so an
+    /// early native Quit can still protect committed edits. Supplying the same
+    /// directory again is idempotent; changing it is rejected.
+    pub fn configure_recovery_directory(
+        &mut self,
+        directory: PathBuf,
+        cx: &mut Context<Self>,
+    ) -> Result<(), RecoveryRuntimeError> {
+        if !directory.is_absolute() {
+            let error = RecoveryRuntimeError::Coordination(String::from(
+                "Recovery directory must be an absolute path",
+            ));
+            self.record_shell_error(error.to_string(), cx);
+            return Err(error);
+        }
+        match self.durability.configure(directory) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                self.record_shell_error(error.to_string(), cx);
+                Err(error)
+            }
+        }
+    }
+
+    /// Starts the idempotent background launch scan after startup restore.
+    pub fn start_recovery_scan(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), RecoveryRuntimeError> {
+        let Some((generation, job)) = self.durability.start_scan()? else {
+            return Ok(());
+        };
+        let task = cx.background_executor().spawn(async move {
+            job.run().map(|completion| {
+                let (documents, diagnostics) = completion.into_parts();
+                let candidates = documents
+                    .into_iter()
+                    .map(RecoveryCandidate::inspect_source_blocking)
+                    .collect();
+                (candidates, diagnostics)
+            })
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            if let Err(error) = this.update_in(cx, |this, window, cx| {
+                this.accept_recovery_scan(generation, result, window, cx);
+            }) {
+                eprintln!("Umark Recovery scan could not reach its window: {error}");
+            }
+        })
+        .detach();
+        Ok(())
+    }
+
+    fn accept_recovery_scan(
+        &mut self,
+        generation: u64,
+        result: Result<
+            (
+                Vec<RecoveryCandidate>,
+                Vec<umark_workspace::RecoveryScanDiagnostic>,
+            ),
+            umark_document::RecoveryError,
+        >,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.durability.scan_is_current(generation) {
+            eprintln!("Umark Recovery scan ignored stale generation {generation}");
+            return;
+        }
+        let completion = match result {
+            Ok(completion) => completion,
+            Err(error) => {
+                if !self.durability.accept_scan_failure(generation) {
+                    eprintln!(
+                        "Umark Recovery scan failure ignored stale generation {generation}: {error}"
+                    );
+                    return;
+                }
+                self.fail_recovery_validation(
+                    format!(
+                        "Recovery storage validation failed; real-file editing remains disabled and scan may be retried: {error}"
+                    ),
+                    cx,
+                );
+                return;
+            }
+        };
+        if !self.durability.accept_scan_success(generation) {
+            eprintln!("Umark Recovery scan success ignored stale generation {generation}");
+            return;
+        }
+        self.finish_recovery_validation(cx);
+        let (candidates, diagnostics) = completion;
+        for diagnostic in &diagnostics {
+            eprintln!(
+                "Umark Recovery scan diagnostic: id={:?} error={}",
+                diagnostic.id(),
+                diagnostic.error()
+            );
+        }
+        if !diagnostics.is_empty() {
+            self.record_shell_notice(
+                format!(
+                    "Recovery found {} invalid item(s); valid documents remain available.",
+                    diagnostics.len()
+                ),
+                cx,
+            );
+        }
+        self.recovery_candidates.extend(candidates);
+        self.present_next_recovery_candidate(window, cx);
+    }
+
+    fn finish_recovery_validation(&mut self, cx: &mut Context<Self>) {
+        if !matches!(
+            self.safe_termination_gate_state,
+            SafeTerminationGateState::RecoveryValidationPending
+                | SafeTerminationGateState::RecoveryValidationFailed
+        ) {
+            return;
+        }
+        self.safe_termination_gate_state = SafeTerminationGateState::Enabled;
+        if !self.native_termination_review_active {
+            for session in self.sessions.values_mut() {
+                if let DocumentLoadState::Ready { session, .. } = &mut session.load_state {
+                    session.set_editing_mode(RealFileEditingMode::Editable, cx);
+                }
+            }
+        }
+        if self.last_shell_error.as_deref() == Some(SAFE_TERMINATION_UNAVAILABLE_DIAGNOSTIC) {
+            self.last_shell_error = None;
+        }
+        eprintln!("Umark Recovery: storage validation passed; real-file editing gate opened");
+        cx.notify();
+    }
+
+    fn fail_recovery_validation(&mut self, message: String, cx: &mut Context<Self>) {
+        if !matches!(
+            self.safe_termination_gate_state,
+            SafeTerminationGateState::PermanentlyFailed
+        ) {
+            self.safe_termination_gate_state = SafeTerminationGateState::RecoveryValidationFailed;
+        }
+        if !self.native_termination_review_active {
+            for session in self.sessions.values_mut() {
+                if let DocumentLoadState::Ready { session, .. } = &mut session.load_state {
+                    session.set_editing_mode(
+                        RealFileEditingMode::ReadOnlySafeTerminationUnavailable,
+                        cx,
+                    );
+                }
+            }
+        }
+        self.record_shell_error(message, cx);
+    }
+
+    fn present_next_recovery_candidate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.recovery_prompt_active {
+            return;
+        }
+        if self.recovery_candidates.is_empty() {
+            self.recovery_prompt_retry_scheduled = false;
+            return;
+        }
+        let dialog_active = window.has_active_dialog(cx);
+        self.present_next_recovery_candidate_with_dialog_state(dialog_active, window, cx);
+    }
+
+    fn present_next_recovery_candidate_with_dialog_state(
+        &mut self,
+        dialog_active: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.recovery_prompt_active {
+            return;
+        }
+        if self.recovery_candidates.is_empty() {
+            self.recovery_prompt_retry_scheduled = false;
+            return;
+        }
+        if dialog_active {
+            self.defer_recovery_prompt(window, cx);
+            return;
+        }
+        self.recovery_prompt_retry_scheduled = false;
+        let Some(candidate) = self.recovery_candidates.front() else {
+            return;
+        };
+        let title = candidate.document.source_path().map_or_else(
+            || String::from("Untitled recovery"),
+            |path| {
+                path.file_name()
+                    .unwrap_or(path.as_os_str())
+                    .to_string_lossy()
+                    .into_owned()
+            },
+        );
+        let source = candidate.document.source_path().map_or_else(
+            || String::from("No source path"),
+            |path| path.to_string_lossy().into_owned(),
+        );
+        let detail = format_recovery_prompt_detail(
+            &source,
+            candidate.source_status.label(),
+            candidate.document.captured_revision().get(),
+            candidate.document.id(),
+            candidate.record_revision().file_revision(),
+            candidate.document.len_bytes(),
+        );
+        self.recovery_prompt_active = true;
+        let prompt = window.prompt(
+            PromptLevel::Warning,
+            &format!("Recover {title}?"),
+            Some(&detail),
+            &["Restore", "Discard", "Later"],
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            let answer = prompt.await;
+            if let Err(error) = this.update_in(cx, |this, window, cx| {
+                this.recovery_prompt_active = false;
+                match answer {
+                    Ok(0) => {
+                        if let Some(candidate) = this.recovery_candidates.pop_front() {
+                            this.restore_recovery_candidate(candidate, window, cx);
+                        }
+                        this.present_next_recovery_candidate(window, cx);
+                    }
+                    Ok(1) => {
+                        if let Some(candidate) = this.recovery_candidates.pop_front() {
+                            this.discard_recovery_candidate(candidate, window, cx);
+                        }
+                    }
+                    Ok(2) => {
+                        this.defer_current_recovery_candidate(cx);
+                        this.present_next_recovery_candidate(window, cx);
+                    }
+                    Ok(other) => this.record_shell_error(
+                        format!("Recovery prompt returned unexpected choice {other}."),
+                        cx,
+                    ),
+                    Err(error) => this
+                        .record_shell_error(format!("Recovery prompt failed closed: {error}"), cx),
+                }
+            }) {
+                eprintln!("Umark Recovery prompt could not reach its window: {error}");
+            }
+        })
+        .detach();
+    }
+
+    fn defer_current_recovery_candidate(&mut self, cx: &mut Context<Self>) {
+        if self.recovery_candidates.pop_front().is_some() {
+            self.record_shell_notice(
+                String::from("Recovery was deferred until the next launch; no record was removed."),
+                cx,
+            );
+        } else {
+            self.record_shell_error(
+                String::from(
+                    "Recovery defer choice had no matching candidate; the store was not changed.",
+                ),
+                cx,
+            );
+        }
+    }
+
+    fn defer_recovery_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.recovery_prompt_retry_scheduled {
+            return;
+        }
+        let Some(generation) = self.recovery_prompt_retry_generation.checked_add(1) else {
+            self.record_shell_error(
+                String::from(
+                    "Recovery prompt retry generation is exhausted; pending Recovery remains on disk.",
+                ),
+                cx,
+            );
+            return;
+        };
+        self.recovery_prompt_retry_generation = generation;
+        self.recovery_prompt_retry_scheduled = true;
+        cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(50))
+                .await;
+            if let Err(error) = this.update_in(cx, |this, window, cx| {
+                if this.recovery_prompt_retry_generation != generation {
+                    return;
+                }
+                this.recovery_prompt_retry_scheduled = false;
+                this.present_next_recovery_candidate(window, cx);
+            }) {
+                eprintln!(
+                    "Umark Recovery prompt retry could not reach its window for generation {generation}: {error}"
+                );
+            }
+        })
+        .detach();
+    }
+
+    fn discard_recovery_candidate(
+        &mut self,
+        candidate: RecoveryCandidate,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let job = match self.durability.prepare_candidate_discard(&candidate) {
+            Ok(job) => job,
+            Err(error) => {
+                self.record_shell_error(format!("Recovery discard could not start: {error}"), cx);
+                self.recovery_candidates.push_front(candidate);
+                return;
+            }
+        };
+        let reload = match self.durability.prepare_candidate_reload(&candidate) {
+            Ok(job) => job,
+            Err(error) => {
+                self.record_shell_error(format!("Recovery reload could not start: {error}"), cx);
+                self.recovery_candidates.push_front(candidate);
+                return;
+            }
+        };
+        let task = cx.background_executor().spawn(async move {
+            let result = job.run();
+            let refreshed = if matches!(
+                result,
+                Ok(umark_document::RecoveryRemovalOutcome::Missing)
+                    | Ok(umark_document::RecoveryRemovalOutcome::Removed)
+            ) {
+                None
+            } else {
+                Some(reload.run())
+            };
+            (candidate, result, refreshed)
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let (candidate, result, refreshed) = task.await;
+            if let Err(error) = this.update_in(cx, |this, window, cx| {
+                match result {
+                    Ok(umark_document::RecoveryRemovalOutcome::Missing)
+                    | Ok(umark_document::RecoveryRemovalOutcome::Removed) => {
+                        this.record_shell_notice(String::from("Recovery record discarded."), cx);
+                    }
+                    Ok(umark_document::RecoveryRemovalOutcome::Superseded { .. }) => {
+                        this.record_shell_error(
+                            String::from(
+                                "Recovery changed while it was being discarded; the newer record was kept.",
+                            ),
+                            cx,
+                        );
+                        this.requeue_recovery_candidate(candidate, refreshed, cx);
+                    }
+                    Err(error) => {
+                        this.record_shell_error(
+                            format!("Recovery record could not be discarded: {error}"),
+                            cx,
+                        );
+                        this.requeue_recovery_candidate(candidate, refreshed, cx);
+                    }
+                }
+                this.present_next_recovery_candidate(window, cx);
+            }) {
+                eprintln!("Umark Recovery discard could not reach its window: {error}");
+            }
+        })
+        .detach();
+    }
+
+    fn requeue_recovery_candidate(
+        &mut self,
+        original: RecoveryCandidate,
+        refreshed: Option<Result<RecoveryCandidate, umark_document::RecoveryError>>,
+        cx: &mut Context<Self>,
+    ) {
+        match refreshed {
+            Some(Ok(candidate)) => self.recovery_candidates.push_back(candidate),
+            Some(Err(error)) => {
+                self.record_shell_error(
+                    format!(
+                        "Recovery record remained actionable, but its latest bytes could not be reloaded: {error}"
+                    ),
+                    cx,
+                );
+                self.recovery_candidates.push_back(original);
+            }
+            None => self.recovery_candidates.push_back(original),
+        }
+    }
+
+    fn restore_recovery_candidate(
+        &mut self,
+        candidate: RecoveryCandidate,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let reload = match self.durability.prepare_candidate_reload(&candidate) {
+            Ok(job) => job,
+            Err(error) => {
+                self.record_shell_error(format!("Recovery restore could not start: {error}"), cx);
+                self.recovery_candidates.push_front(candidate);
+                return;
+            }
+        };
+        let task = cx.background_executor().spawn(async move { reload.run() });
+        cx.spawn_in(window, async move |this, cx| {
+            let refreshed = task.await;
+            if let Err(error) = this.update_in(cx, |this, window, cx| {
+                match refreshed {
+                    Ok(refreshed) => {
+                        if !this.install_recovery_candidate(refreshed, window, cx) {
+                            this.recovery_candidates.push_back(candidate);
+                        }
+                    }
+                    Err(error) => {
+                        this.record_shell_error(
+                            format!("Recovery could not be revalidated before restore: {error}"),
+                            cx,
+                        );
+                        this.recovery_candidates.push_back(candidate);
+                    }
+                }
+                this.present_next_recovery_candidate(window, cx);
+            }) {
+                eprintln!("Umark Recovery restore could not reach its window: {error}");
+            }
+        })
+        .detach();
+    }
+
+    fn install_recovery_candidate(
+        &mut self,
+        candidate: RecoveryCandidate,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let recovery_id = candidate.id();
+        let record_revision = candidate.record_revision();
+        let source_path = candidate.document.source_path().map(Path::to_path_buf);
+        let source_revision = candidate.document.source_revision();
+        let source = source_path
+            .as_ref()
+            .map(|path| path.to_string_lossy().into_owned());
+        let document = candidate.document.into_document();
+        let restored = match (source_path, source_revision) {
+            (Some(path), Some(revision)) if path.is_absolute() => {
+                if self.tabs.descriptor_for_canonical_path(&path).is_some() {
+                    self.record_shell_notice(
+                        String::from(
+                            "The Recovery source is already open; restored bytes are isolated in an Untitled tab to preserve both buffers.",
+                        ),
+                        cx,
+                    );
+                    self.install_pathless_document(
+                        recovery_id,
+                        document,
+                        Some(record_revision),
+                        window,
+                        cx,
+                    )
+                } else {
+                    self.install_recovered_file_document(
+                        path,
+                        revision,
+                        recovery_id,
+                        record_revision,
+                        document,
+                        window,
+                        cx,
+                    )
+                }
+            }
+            _ => self.install_pathless_document(
+                recovery_id,
+                document,
+                Some(record_revision),
+                window,
+                cx,
+            ),
+        };
+        if restored.is_some() {
+            self.record_shell_notice(
+                source.map_or_else(
+                    || String::from("Recovered unsaved text into an Untitled tab."),
+                    |path| {
+                        format!(
+                            "Recovered unsaved text from {path}; the source file was not overwritten."
+                        )
+                    },
+                ),
+                cx,
+            );
+        }
+        restored.is_some()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn install_recovered_file_document(
+        &mut self,
+        path: PathBuf,
+        source_revision: umark_document::FileRevision,
+        recovery_id: RecoveryId,
+        record_revision: umark_document::RecoveryRevision,
+        buffer: DocumentBuffer,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<DocumentSessionId> {
+        if self.tabs.len() >= MAX_APPLICATION_RESTORE_TABS {
+            self.record_shell_error(
+                format!(
+                    "Umark supports at most {MAX_APPLICATION_RESTORE_TABS} simultaneous document tabs."
+                ),
+                cx,
+            );
+            return None;
+        }
+        let outcome = match self.tabs.open_or_focus(path.clone(), path.clone()) {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                self.record_shell_error(format!("Recovered file tab could not open: {error}"), cx);
+                return None;
+            }
+        };
+        if outcome.status == TabOpenStatus::FocusedExisting {
+            self.record_shell_error(
+                String::from(
+                    "Recovered bytes were not applied because the same source file is already open.",
+                ),
+                cx,
+            );
+            return None;
+        }
+        let Some(descriptor) = self.tabs.descriptor(outcome.id).cloned() else {
+            self.record_shell_error(String::from("Recovered file descriptor is missing."), cx);
+            return None;
+        };
+        if let Err(error) =
+            self.durability
+                .register_session(outcome.id, recovery_id, self.autosave_preferences)
+        {
+            let _ = self.tabs.close(outcome.id);
+            self.record_shell_error(
+                format!("Recovered file durability coordination failed: {error}"),
+                cx,
+            );
+            return None;
+        }
+        self.durability
+            .seed_recovered_session(outcome.id, record_revision);
+
+        let document = cx.new(|_| buffer);
+        let theme = self.state.resolved_theme.clone();
+        let editor_document = document.clone();
+        let editor_theme = theme.clone();
+        let editing_mode = if self.native_termination_review_active {
+            RealFileEditingMode::SuspendedForTerminationReview
+        } else {
+            self.safe_termination_availability().normal_editing_mode()
+        };
+        let editor = cx.new(|cx| {
+            let mut editor =
+                umark_source_editor::SourceEditor::new(editor_document, editor_theme, window, cx);
+            editor.set_read_only(editing_mode.is_read_only(), cx);
+            editor
+        });
+        let preview = cx.new(move |cx| NativePreview::new(Arc::new(Default::default()), theme, cx));
+        let persistence =
+            match DocumentPersistenceSession::for_loaded_file(outcome.id, path, source_revision) {
+                Ok(persistence) => persistence,
+                Err(error) => {
+                    self.durability.close_session(outcome.id);
+                    let _ = self.tabs.close(outcome.id);
+                    self.record_shell_error(
+                        format!("Recovered file persistence failed: {error}"),
+                        cx,
+                    );
+                    return None;
+                }
+            };
+        let ready = match ReadyDocumentSession::try_new_with_editing_mode(
+            &descriptor,
+            document,
+            editor.clone(),
+            preview,
+            ReadyFileBinding::new(persistence, recovery_id, editing_mode),
+            cx,
+        ) {
+            Ok(ready) => ready,
+            Err(error) => {
+                self.durability.close_session(outcome.id);
+                let _ = self.tabs.close(outcome.id);
+                self.record_shell_error(
+                    format!("Recovered file entity invariant failed: {error}"),
+                    cx,
+                );
+                return None;
+            }
+        };
+        let session = match UiDocumentSession::ready_recovered_file(descriptor, ready) {
+            Ok(session) => session,
+            Err(error) => {
+                self.durability.close_session(outcome.id);
+                let _ = self.tabs.close(outcome.id);
+                self.record_shell_error(format!("Recovered file session failed: {error}"), cx);
+                return None;
+            }
+        };
+        self.install_ready_session_entities(outcome.id, session, editor, window, cx);
+        Some(outcome.id)
+    }
+
+    fn install_pathless_document(
+        &mut self,
+        recovery_id: RecoveryId,
+        buffer: DocumentBuffer,
+        record_revision: Option<umark_document::RecoveryRevision>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<DocumentSessionId> {
+        if self.tabs.len() >= MAX_APPLICATION_RESTORE_TABS {
+            self.record_shell_error(
+                format!(
+                    "Umark supports at most {MAX_APPLICATION_RESTORE_TABS} simultaneous document tabs."
+                ),
+                cx,
+            );
+            return None;
+        }
+        let outcome = match self.tabs.open_untitled(recovery_id) {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                self.record_shell_error(format!("Untitled tab could not open: {error}"), cx);
+                return None;
+            }
+        };
+        if outcome.status == TabOpenStatus::FocusedExisting {
+            self.activate_tab(outcome.id, window, cx);
+            return Some(outcome.id);
+        }
+        let Some(descriptor) = self.tabs.descriptor(outcome.id).cloned() else {
+            self.record_shell_error(String::from("Untitled tab descriptor is missing."), cx);
+            return None;
+        };
+        if let Err(error) =
+            self.durability
+                .register_session(outcome.id, recovery_id, self.autosave_preferences)
+        {
+            let _ = self.tabs.close(outcome.id);
+            self.record_shell_error(
+                format!("Untitled durability coordination could not start: {error}"),
+                cx,
+            );
+            return None;
+        }
+        if let Some(revision) = record_revision {
+            self.durability.seed_recovered_session(outcome.id, revision);
+        }
+
+        let document = cx.new(|_| buffer);
+        let theme = self.state.resolved_theme.clone();
+        let editor_theme = theme.clone();
+        let editor_document = document.clone();
+        let editing_mode = if self.native_termination_review_active {
+            RealFileEditingMode::SuspendedForTerminationReview
+        } else {
+            self.safe_termination_availability().normal_editing_mode()
+        };
+        let editor = cx.new(|cx| {
+            let mut editor =
+                umark_source_editor::SourceEditor::new(editor_document, editor_theme, window, cx);
+            editor.set_read_only(editing_mode.is_read_only(), cx);
+            editor
+        });
+        let preview = cx.new(move |cx| NativePreview::new(Arc::new(Default::default()), theme, cx));
+        let persistence = match DocumentPersistenceSession::for_untitled(outcome.id) {
+            Ok(persistence) => persistence,
+            Err(error) => {
+                self.durability.close_session(outcome.id);
+                let _ = self.tabs.close(outcome.id);
+                self.record_shell_error(
+                    format!("Untitled persistence could not start: {error}"),
+                    cx,
+                );
+                return None;
+            }
+        };
+        let ready = match ReadyDocumentSession::try_new_untitled(
+            &descriptor,
+            document,
+            editor.clone(),
+            preview,
+            persistence,
+            editing_mode,
+            cx,
+        ) {
+            Ok(ready) => ready,
+            Err(error) => {
+                self.durability.close_session(outcome.id);
+                let _ = self.tabs.close(outcome.id);
+                self.record_shell_error(format!("Untitled entity invariant failed: {error}"), cx);
+                return None;
+            }
+        };
+        let session = match UiDocumentSession::ready_untitled(descriptor, ready) {
+            Ok(session) => session,
+            Err(error) => {
+                self.durability.close_session(outcome.id);
+                let _ = self.tabs.close(outcome.id);
+                self.record_shell_error(format!("Untitled session failed: {error}"), cx);
+                return None;
+            }
+        };
+        self.install_ready_session_entities(outcome.id, session, editor, window, cx);
+        Some(outcome.id)
+    }
+
+    fn install_ready_session_entities(
+        &mut self,
+        session_id: DocumentSessionId,
+        session: UiDocumentSession,
+        editor: Entity<umark_source_editor::SourceEditor>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.sessions.insert(session_id, session);
+        let editor_for_subscription = editor.clone();
+        let surface = cx.new(|cx| DocumentSourceSurface::new(editor, window, cx));
+        self.source_surfaces.insert(session_id, surface);
+        let source_subscription = cx.subscribe_in(
+            &editor_for_subscription,
+            window,
+            move |this, _, event: &umark_source_editor::SourceEditorEvent, window, cx| {
+                this.handle_document_source_event(session_id, *event, window, cx);
+            },
+        );
+        self.session_subscriptions.insert(
+            session_id,
+            DocumentSessionSubscriptions {
+                _source: source_subscription,
+                preview: None,
+            },
+        );
+        self.show_product_surface();
+        self.schedule_initial_document_analysis(session_id, cx);
+        self.mark_tab_state_changed(cx);
+        Self::emit_document_persistence_changed(session_id, cx);
+        self.focus_active_document(window, cx);
+        self.synchronize_window_document_state(window, cx);
+        cx.notify();
+    }
+
     /// Returns the application-verified native termination safety gate.
     #[must_use]
     pub const fn safe_termination_availability(&self) -> SafeTerminationAvailability {
         self.safe_termination_gate_state.availability()
     }
 
-    /// Enables real-file editing after the application coordinator is attached.
+    /// Requests real-file editing after the application coordinator is attached.
     ///
-    /// This is the sole upgrade operation for the fail-closed gate. It changes
-    /// every already Ready real-file Source Editor to editable mode, while
-    /// subsequently loaded sessions inherit the same availability. The caller
-    /// must invoke it only after both the native bridge and application-level
+    /// This is the sole upgrade operation for the fail-closed gate. When the
+    /// background Recovery storage probe already passed, it changes every
+    /// Ready Source Editor to editable mode immediately. Otherwise it records
+    /// the verified native-termination request while keeping all sessions
+    /// read-only; accepting the Recovery scan opens the gate. The caller must
+    /// invoke it only after both the native bridge and application-level
     /// termination coordinator have been installed successfully.
     ///
     /// # Errors
@@ -685,8 +1557,27 @@ impl UmarkRoot {
         if self.native_termination_review_active {
             return Err(TerminationControlError::NativeTerminationReviewActive);
         }
+        if !self.durability.is_configured() {
+            return Err(TerminationControlError::RecoveryRuntimeUnavailable);
+        }
         match self.safe_termination_gate_state {
-            SafeTerminationGateState::StartupPending => {}
+            SafeTerminationGateState::StartupPending => {
+                if !self.durability.is_validated() {
+                    self.safe_termination_gate_state =
+                        SafeTerminationGateState::RecoveryValidationPending;
+                    eprintln!(
+                        "Umark Recovery: safe editing requested; waiting for background storage validation"
+                    );
+                    cx.notify();
+                    return Ok(());
+                }
+            }
+            SafeTerminationGateState::RecoveryValidationPending => {
+                return Err(TerminationControlError::RecoveryValidationPending);
+            }
+            SafeTerminationGateState::RecoveryValidationFailed => {
+                return Err(TerminationControlError::RecoveryRuntimeUnavailable);
+            }
             SafeTerminationGateState::Enabled => {
                 return Err(TerminationControlError::SafeTerminationAlreadyAvailable);
             }
@@ -735,10 +1626,10 @@ impl UmarkRoot {
                     detail: "tab and UI session identities differ",
                 });
             }
-            if session.descriptor.canonical_path != descriptor.canonical_path {
+            if session.descriptor.location != descriptor.location {
                 return Err(TerminationControlError::InvalidReadySession {
                     session_id: descriptor.id,
-                    detail: "tab and UI session canonical paths differ",
+                    detail: "tab and UI session backing identities differ",
                 });
             }
             let session = match &session.load_state {
@@ -758,11 +1649,15 @@ impl UmarkRoot {
                     detail: "persistence belongs to another session",
                 });
             }
-            if session.persistence().target() != descriptor.canonical_path.as_path() {
-                return Err(TerminationControlError::InvalidReadySession {
-                    session_id: descriptor.id,
-                    detail: "persistence target differs from canonical tab path",
-                });
+            match (session.persistence().target(), descriptor.canonical_path()) {
+                (Some(target), Some(canonical_path)) if target == canonical_path => {}
+                (None, None) if descriptor.is_untitled() => {}
+                _ => {
+                    return Err(TerminationControlError::InvalidReadySession {
+                        session_id: descriptor.id,
+                        detail: "persistence target differs from tab backing",
+                    });
+                }
             }
             let (editor_document_id, editor_read_only) =
                 session.source_editor().read_with(cx, |editor, _| {
@@ -813,7 +1708,12 @@ impl UmarkRoot {
             documents.push(TerminationDocumentSummary {
                 id: descriptor.id,
                 title: descriptor.title.to_string_lossy().into_owned(),
-                path: descriptor.canonical_path.clone(),
+                backing: descriptor.canonical_path().map_or(
+                    TerminationDocumentBacking::Untitled,
+                    |path| TerminationDocumentBacking::File {
+                        path: path.to_path_buf(),
+                    },
+                ),
                 state,
             });
         }
@@ -854,6 +1754,13 @@ impl UmarkRoot {
     ) -> Result<TerminationSnapshot, TerminationControlError> {
         let snapshot = self.termination_snapshot(cx)?;
         self.native_termination_review_active = true;
+        // Native review takes exclusive ownership of persistence. Dropping
+        // the ordinary debounce tasks cancels delayed callbacks before an
+        // explicit Save All or Don't Save establishes its final decision.
+        // Recovery callbacks also check the gate because one may already be
+        // queued on the foreground executor when review begins.
+        self.autosave_tasks.clear();
+        self.recovery_debounce_tasks.clear();
         for session in self.sessions.values_mut() {
             if let DocumentLoadState::Ready { session, .. } = &mut session.load_state {
                 session.set_editing_mode(RealFileEditingMode::SuspendedForTerminationReview, cx);
@@ -861,6 +1768,250 @@ impl UmarkRoot {
         }
         cx.notify();
         Ok(snapshot)
+    }
+
+    /// Prepares and waits for aggregate Recovery durability during native quit.
+    ///
+    /// The returned task is internally bounded to ten seconds. It owns
+    /// generation checks and never exposes document or Recovery-store objects
+    /// to the application coordinator.
+    pub fn prepare_recovery_for_native_termination(
+        &mut self,
+        intent: NativeTerminationRecoveryIntent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<
+        Task<Result<NativeTerminationRecoveryOutcome, TerminationRecoveryError>>,
+        TerminationRecoveryError,
+    > {
+        if !self.native_termination_review_active {
+            return Err(TerminationRecoveryError::NativeReviewNotActive);
+        }
+        if !self.durability.is_configured() {
+            if self.safe_termination_availability() != SafeTerminationAvailability::Unavailable {
+                return Err(TerminationRecoveryError::RuntimeNotConfigured);
+            }
+            let safe_ready_count = self
+                .sessions
+                .values()
+                .filter(|ui_session| {
+                    matches!(ui_session.load_state, DocumentLoadState::Ready { .. })
+                })
+                .try_fold(0usize, |count, ui_session| {
+                    let DocumentLoadState::Ready { session, .. } = &ui_session.load_state else {
+                        return Ok(count);
+                    };
+                    if ui_session.descriptor.is_untitled()
+                        || session.is_dirty(cx)
+                        || session.editing_mode()
+                            != RealFileEditingMode::SuspendedForTerminationReview
+                        || !session.source_editor().read(cx).is_read_only()
+                        || self.durability.has_session(ui_session.descriptor.id)
+                    {
+                        return Err(TerminationRecoveryError::RuntimeNotConfigured);
+                    }
+                    Ok(count + 1)
+                })?;
+            if !self.closing_recovery_sessions.is_empty() {
+                return Err(TerminationRecoveryError::RuntimeNotConfigured);
+            }
+            return Ok(Task::ready(Ok(NativeTerminationRecoveryOutcome {
+                intent,
+                processed: safe_ready_count,
+                retained: 0,
+            })));
+        }
+        let generation = self.durability.next_termination_generation()?;
+        let mut targets = Vec::new();
+        let ready_ids = self
+            .tabs
+            .tabs()
+            .iter()
+            .filter_map(|descriptor| {
+                matches!(
+                    self.sessions
+                        .get(&descriptor.id)
+                        .map(|session| &session.load_state),
+                    Some(DocumentLoadState::Ready { .. })
+                )
+                .then_some(descriptor.id)
+            })
+            .collect::<Vec<_>>();
+
+        for session_id in ready_ids {
+            match intent {
+                NativeTerminationRecoveryIntent::EnsureDurable => {
+                    let (document, source_path, source_revision, dirty) = self
+                        .sessions
+                        .get(&session_id)
+                        .and_then(|session| match &session.load_state {
+                            DocumentLoadState::Ready { session, .. } => Some((
+                                session.document().clone(),
+                                session.persistence().target().map(Path::to_path_buf),
+                                session.persistence().file_revision(),
+                                session.is_dirty(cx),
+                            )),
+                            _ => None,
+                        })
+                        .ok_or_else(|| TerminationRecoveryError::SnapshotFailed {
+                            session_id,
+                            message: String::from("Ready session disappeared"),
+                        })?;
+                    let (preparation, expected_revision) = if dirty {
+                        let snapshot =
+                            document.read(cx).committed_snapshot().map_err(
+                                |error| match error {
+                                    umark_document::TransactionError::CompositionInProgress {
+                                        ..
+                                    } => TerminationRecoveryError::CompositionInProgress {
+                                        session_id,
+                                    },
+                                    other => TerminationRecoveryError::SnapshotFailed {
+                                        session_id,
+                                        message: other.to_string(),
+                                    },
+                                },
+                            )?;
+                        let revision = snapshot.revision();
+                        let preparation = self
+                            .durability
+                            .prepare_recovery_write(
+                                session_id,
+                                snapshot,
+                                source_path,
+                                source_revision,
+                            )
+                            .map_err(|error| TerminationRecoveryError::SnapshotFailed {
+                                session_id,
+                                message: error.to_string(),
+                            })?;
+                        (preparation, Some(revision))
+                    } else {
+                        let preparation = self
+                            .durability
+                            .prepare_recovery_cleanup(session_id)
+                            .map_err(|error| TerminationRecoveryError::SnapshotFailed {
+                                session_id,
+                                message: error.to_string(),
+                            })?;
+                        (preparation, None)
+                    };
+                    if let Some(job) = preparation.into_job() {
+                        self.spawn_recovery_job(job, window, cx);
+                    }
+                    targets.push((session_id, expected_revision));
+                }
+                NativeTerminationRecoveryIntent::Discard => {
+                    let preparation = self
+                        .durability
+                        .prepare_recovery_cleanup(session_id)
+                        .map_err(|error| TerminationRecoveryError::SnapshotFailed {
+                            session_id,
+                            message: error.to_string(),
+                        })?;
+                    if let Some(job) = preparation.into_job() {
+                        self.spawn_recovery_job(job, window, cx);
+                    }
+                    targets.push((session_id, None));
+                }
+            }
+        }
+
+        // A tab can disappear from the renderer while its revision-guarded
+        // Recovery cleanup is still serialized behind an older write. Native
+        // termination must wait for those detached lanes too; otherwise a
+        // just-closed document could reappear on the next launch.
+        let closing_ids = self
+            .closing_recovery_sessions
+            .iter()
+            .copied()
+            .collect::<Vec<_>>();
+        for session_id in closing_ids {
+            let preparation = self
+                .durability
+                .prepare_recovery_cleanup(session_id)
+                .map_err(|error| TerminationRecoveryError::SnapshotFailed {
+                    session_id,
+                    message: error.to_string(),
+                })?;
+            if let Some(job) = preparation.into_job() {
+                self.spawn_recovery_job(job, window, cx);
+            }
+            targets.push((session_id, None));
+        }
+
+        if targets.is_empty() {
+            return Ok(Task::ready(Ok(NativeTerminationRecoveryOutcome {
+                intent,
+                processed: 0,
+                retained: 0,
+            })));
+        }
+        let processed = targets.len();
+        Ok(cx.spawn_in(window, async move |this, cx| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let poll = this
+                    .update_in(cx, |this, _, _| {
+                        this.poll_native_termination_recovery(generation, intent, &targets)
+                    })
+                    .map_err(|_| TerminationRecoveryError::ShellUnavailable)?;
+                match poll {
+                    Ok(Some(retained)) => {
+                        return Ok(NativeTerminationRecoveryOutcome {
+                            intent,
+                            processed,
+                            retained,
+                        });
+                    }
+                    Ok(None) => {}
+                    Err(error) => return Err(error),
+                }
+                if Instant::now() >= deadline {
+                    return Err(TerminationRecoveryError::TimedOut);
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(20))
+                    .await;
+            }
+        }))
+    }
+
+    fn poll_native_termination_recovery(
+        &self,
+        generation: u64,
+        intent: NativeTerminationRecoveryIntent,
+        targets: &[(DocumentSessionId, Option<umark_document::DocumentRevision>)],
+    ) -> Result<Option<usize>, TerminationRecoveryError> {
+        if !self
+            .durability
+            .termination_generation_is_current(generation)
+        {
+            return Err(TerminationRecoveryError::StaleGeneration);
+        }
+        let mut retained = 0;
+        for (session_id, expected) in targets {
+            match self
+                .durability
+                .recovery_status(*session_id, *expected, intent)
+            {
+                RecoveryStatus::Pending => return Ok(None),
+                RecoveryStatus::Complete {
+                    retained: session_retained,
+                } => retained += usize::from(session_retained),
+                RecoveryStatus::Failed(message) => {
+                    return Err(TerminationRecoveryError::WorkerFailed { message });
+                }
+            }
+        }
+        if intent == NativeTerminationRecoveryIntent::Discard && retained != 0 {
+            return Err(TerminationRecoveryError::WorkerFailed {
+                message: String::from(
+                    "one or more newer Recovery records were retained during explicit discard",
+                ),
+            });
+        }
+        Ok(Some(retained))
     }
 
     /// Invalidates unstarted writes for native Don't Save.
@@ -944,7 +2095,11 @@ impl UmarkRoot {
     }
 
     /// Cancels native termination review and restores the gate-defined mode.
-    pub fn cancel_native_termination_review(&mut self, cx: &mut Context<Self>) {
+    pub fn cancel_native_termination_review(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.native_termination_review_active = false;
         let mode = self.safe_termination_availability().normal_editing_mode();
         for session in self.sessions.values_mut() {
@@ -952,6 +2107,26 @@ impl UmarkRoot {
                 session.set_editing_mode(mode, cx);
             }
         }
+        let dirty_sessions = self
+            .sessions
+            .iter()
+            .filter_map(|(session_id, ui_session)| match &ui_session.load_state {
+                DocumentLoadState::Ready { session, .. }
+                    if session.is_dirty(cx)
+                        && session.document().read(cx).composition().is_none() =>
+                {
+                    Some((*session_id, !session.persistence().is_untitled()))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        for (session_id, file_backed) in dirty_sessions {
+            if file_backed {
+                self.schedule_debounced_autosave(session_id, window, cx);
+            }
+            self.schedule_debounced_recovery(session_id, window, cx);
+        }
+        self.finish_terminal_closing_recovery_sessions(cx);
         cx.notify();
     }
 
@@ -997,6 +2172,14 @@ impl UmarkRoot {
             .is_some_and(|session| matches!(session.load_state, DocumentLoadState::Ready { .. }))
         {
             return Err(TerminationControlError::SessionNotReady { session_id });
+        }
+        if self.sessions.get(&session_id).is_some_and(|session| {
+            matches!(
+                &session.load_state,
+                DocumentLoadState::Ready { session, .. } if session.persistence().is_untitled()
+            )
+        }) {
+            return Err(TerminationControlError::SaveAsRequired { session_id });
         }
         if self.start_document_save(
             session_id,
@@ -1098,7 +2281,7 @@ impl UmarkRoot {
 
     /// Captures the bounded path-only state owned by the current shell.
     #[must_use]
-    pub fn persistence_snapshot(&self) -> PersistedApplicationStateV1 {
+    pub fn persistence_snapshot(&self) -> PersistedApplicationStateV2 {
         let mut expanded_directories = self
             .workspace_ui
             .expanded_paths()
@@ -1110,16 +2293,17 @@ impl UmarkRoot {
             .tabs
             .tabs()
             .iter()
-            .map(|tab| tab.path.clone())
+            .filter_map(|tab| tab.path().map(Path::to_path_buf))
             .collect::<Vec<_>>();
         let active_tab = self
             .tabs
             .active()
             .and_then(|id| self.tabs.descriptor(id))
-            .map(|tab| tab.path.clone());
+            .and_then(|tab| tab.path().map(Path::to_path_buf));
 
-        PersistedApplicationStateV1 {
+        PersistedApplicationStateV2 {
             shell: self.state.ui_preferences(),
+            autosave: self.autosave_preferences,
             workspace: WorkspaceRestoreStateV1 {
                 root: self
                     .workspace_ui
@@ -1130,7 +2314,7 @@ impl UmarkRoot {
                 active_tab,
                 ..WorkspaceRestoreStateV1::default()
             },
-            ..PersistedApplicationStateV1::default()
+            ..PersistedApplicationStateV2::default()
         }
     }
 
@@ -1141,7 +2325,7 @@ impl UmarkRoot {
     /// changed since launch. It therefore remains a complete shutdown
     /// fallback without pretending that unvalidated paths are already open.
     #[must_use]
-    pub fn persistence_snapshot_for_storage(&self) -> PersistedApplicationStateV1 {
+    pub fn persistence_snapshot_for_storage(&self) -> PersistedApplicationStateV2 {
         let current = self.persistence_snapshot();
         match &self.pending_restore_state {
             Some(pending) => {
@@ -1149,6 +2333,7 @@ impl UmarkRoot {
                     pending.clone(),
                     current,
                     self.shell_preferences_touched,
+                    self.autosave_preferences_touched,
                     self.workspace_root_touched,
                     self.workspace_expansion_touched,
                     self.tab_state_touched,
@@ -1163,7 +2348,7 @@ impl UmarkRoot {
     /// blocking the first rendered window on filesystem probes.
     pub fn restore_application_state(
         &mut self,
-        state: PersistedApplicationStateV1,
+        state: PersistedApplicationStateV2,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1172,6 +2357,7 @@ impl UmarkRoot {
             state,
             current_state,
             self.shell_preferences_touched,
+            self.autosave_preferences_touched,
             self.workspace_root_touched,
             self.workspace_expansion_touched,
             self.tab_state_touched,
@@ -1183,6 +2369,22 @@ impl UmarkRoot {
                 format!("Startup tab merge was limited to {MAX_APPLICATION_RESTORE_TABS} paths."),
                 cx,
             );
+        }
+        if !self.autosave_preferences_touched {
+            match self.apply_autosave_preferences(state.autosave, window, cx) {
+                Ok(()) => {}
+                Err(error) => {
+                    if let Some(pending) = self.pending_restore_state.as_mut() {
+                        pending.autosave = self.autosave_preferences;
+                    }
+                    self.record_shell_error(
+                        format!(
+                            "Restored autosave preferences could not reach every open document session: {error}"
+                        ),
+                        cx,
+                    );
+                }
+            }
         }
         if !self.shell_preferences_touched {
             self.state
@@ -1235,6 +2437,13 @@ impl UmarkRoot {
     fn mark_shell_preferences_changed(&mut self, cx: &mut Context<Self>) {
         if !self.applying_restore {
             self.shell_preferences_touched = true;
+        }
+        self.emit_persistence_changed(cx);
+    }
+
+    fn mark_autosave_preferences_changed(&mut self, cx: &mut Context<Self>) {
+        if !self.applying_restore {
+            self.autosave_preferences_touched = true;
         }
         self.emit_persistence_changed(cx);
     }
@@ -1457,6 +2666,48 @@ impl UmarkRoot {
         self.show_source_editor(window, cx);
     }
 
+    fn new_document_action(
+        &mut self,
+        _: &NewDocument,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.safe_termination_availability() != SafeTerminationAvailability::Available
+            || !self.durability.is_configured()
+        {
+            self.record_shell_error(
+                String::from(
+                    "New documents require active safe termination and crash Recovery storage.",
+                ),
+                cx,
+            );
+            return;
+        }
+        let recovery_id = match self.allocate_session_recovery_id() {
+            Ok(id) => id,
+            Err(message) => {
+                self.record_shell_error(message, cx);
+                return;
+            }
+        };
+        let _ =
+            self.install_pathless_document(recovery_id, DocumentBuffer::new(), None, window, cx);
+    }
+
+    fn allocate_session_recovery_id(&mut self) -> Result<RecoveryId, String> {
+        let next = self
+            .next_recovery_identity
+            .checked_add(1)
+            .ok_or_else(|| String::from("UI Recovery identity generation is exhausted."))?;
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|error| format!("System clock cannot allocate an Untitled identity: {error}"))?
+            .as_nanos();
+        self.next_recovery_identity = next;
+        let key = format!("umark-ui-session-v1:{}:{nanos}:{next}", std::process::id());
+        Ok(RecoveryId::from_stable_key(key.as_bytes()))
+    }
+
     fn open_settings_click(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.open_settings(window, cx);
     }
@@ -1510,12 +2761,13 @@ impl UmarkRoot {
                     let settings = content_shell.read_with(cx, |this, _| {
                         (
                             this.state.theme_preference,
+                            this.autosave_preferences,
                             ShellPalette::from_theme(&this.state.resolved_theme),
                         )
                     });
 
                     match settings {
-                        Ok((preference, palette)) => {
+                        Ok((preference, autosave, palette)) => {
                             let theme_shell = content_shell.clone();
                             let on_select: ThemeSelectionHandler =
                                 Rc::new(move |preference, window, cx| {
@@ -1525,7 +2777,22 @@ impl UmarkRoot {
                                         });
                                     }
                                 });
-                            content.child(render_settings_content(preference, &palette, on_select))
+                            let autosave_shell = content_shell.clone();
+                            let on_autosave_select: AutosaveSelectionHandler =
+                                Rc::new(move |enabled, window, cx| {
+                                    if let Some(shell) = autosave_shell.upgrade() {
+                                        shell.update(cx, |this, cx| {
+                                            this.set_autosave_enabled(enabled, window, cx);
+                                        });
+                                    }
+                                });
+                            content.child(render_settings_content(
+                                preference,
+                                autosave,
+                                &palette,
+                                on_select,
+                                on_autosave_select,
+                            ))
                         }
                         Err(error) => {
                             let message = format!("Settings state unavailable: {error}");
@@ -1577,6 +2844,64 @@ impl UmarkRoot {
         self.mark_shell_preferences_changed(cx);
     }
 
+    fn set_autosave_enabled(&mut self, enabled: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.autosave_preferences.enabled == enabled {
+            return;
+        }
+        let preferences =
+            match AutosavePreferences::try_new(enabled, self.autosave_preferences.delay_ms) {
+                Ok(preferences) => preferences,
+                Err(error) => {
+                    self.record_shell_error(
+                        format!("Autosave preferences could not be applied: {error}"),
+                        cx,
+                    );
+                    return;
+                }
+            };
+        if let Err(error) = self.apply_autosave_preferences(preferences, window, cx) {
+            self.record_shell_error(
+                format!("Autosave session preferences could not be updated: {error}"),
+                cx,
+            );
+            return;
+        }
+        self.mark_autosave_preferences_changed(cx);
+        cx.notify();
+    }
+
+    fn apply_autosave_preferences(
+        &mut self,
+        preferences: AutosavePreferences,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        self.durability.update_autosave_preferences(preferences)?;
+        self.autosave_tasks.clear();
+        self.autosave_preferences = preferences;
+        if !preferences.enabled || self.native_termination_review_active {
+            return Ok(());
+        }
+        let dirty_file_sessions = self
+            .sessions
+            .iter()
+            .filter_map(|(session_id, ui_session)| match &ui_session.load_state {
+                DocumentLoadState::Ready { session, .. }
+                    if !session.persistence().is_untitled()
+                        && session.is_dirty(cx)
+                        && session.document().read(cx).composition().is_none() =>
+                {
+                    Some(*session_id)
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        for session_id in dirty_file_sessions {
+            self.schedule_debounced_autosave(session_id, window, cx);
+        }
+        Ok(())
+    }
+
     fn cycle_theme_action(&mut self, _: &CycleTheme, window: &mut Window, cx: &mut Context<Self>) {
         let next = match self.state.theme_preference {
             ThemePreference::System => ThemePreference::Light,
@@ -1592,6 +2917,17 @@ impl UmarkRoot {
             .set_system_appearance(map_window_appearance(window.appearance()));
         if before != self.state.resolved_theme {
             self.apply_resolved_theme(window, cx);
+        }
+    }
+
+    fn window_activation_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if window.is_window_active() || self.native_termination_review_active {
+            return;
+        }
+        if let Some(session_id) = self.tabs.active() {
+            self.schedule_immediate_autosave(session_id, AutosaveTrigger::WindowBlur, window, cx);
+            self.recovery_debounce_tasks.remove(&session_id);
+            self.prepare_current_recovery_write(session_id, window, cx);
         }
     }
 
@@ -2223,13 +3559,51 @@ impl UmarkRoot {
                     );
                     return;
                 };
+                let Some(canonical_path) = descriptor.canonical_path().map(Path::to_path_buf)
+                else {
+                    self.fail_accepted_document_load(
+                        session_id,
+                        generation,
+                        String::from("A file load completed for an Untitled tab."),
+                        cx,
+                    );
+                    return;
+                };
+                let recovery_id = match self.allocate_session_recovery_id() {
+                    Ok(recovery_id) => recovery_id,
+                    Err(error) => {
+                        self.fail_accepted_document_load(
+                            session_id,
+                            generation,
+                            format!("Recovery identity could not be allocated: {error}"),
+                            cx,
+                        );
+                        return;
+                    }
+                };
+                if self.durability.is_configured()
+                    && let Err(error) = self.durability.register_session(
+                        session_id,
+                        recovery_id,
+                        self.autosave_preferences,
+                    )
+                {
+                    self.fail_accepted_document_load(
+                        session_id,
+                        generation,
+                        format!("Document durability coordination failed: {error}"),
+                        cx,
+                    );
+                    return;
+                }
                 let persistence = match DocumentPersistenceSession::for_loaded_file(
                     session_id,
-                    descriptor.canonical_path.clone(),
+                    canonical_path,
                     file_revision,
                 ) {
                     Ok(persistence) => persistence,
                     Err(error) => {
+                        self.durability.close_session(session_id);
                         self.fail_accepted_document_load(
                             session_id,
                             generation,
@@ -2244,12 +3618,12 @@ impl UmarkRoot {
                     document,
                     editor.clone(),
                     preview,
-                    persistence,
-                    editing_mode,
+                    ReadyFileBinding::new(persistence, recovery_id, editing_mode),
                     cx,
                 ) {
                     Ok(ready) => ready,
                     Err(error) => {
+                        self.durability.close_session(session_id);
                         self.fail_accepted_document_load(
                             session_id,
                             generation,
@@ -2337,7 +3711,7 @@ impl UmarkRoot {
         let Some(path) = self
             .tabs
             .descriptor(session_id)
-            .map(|descriptor| descriptor.canonical_path.clone())
+            .and_then(|descriptor| descriptor.canonical_path().map(Path::to_path_buf))
         else {
             self.record_shell_error(String::from("Reload target tab no longer exists."), cx);
             return;
@@ -2390,18 +3764,33 @@ impl UmarkRoot {
                 return;
             }
         };
-        let (ready, editor) = match self
-            .build_ready_document_session(session_id, loaded, window, cx)
-        {
-            Ok(ready) => ready,
-            Err(message) => {
-                self.record_shell_error(
-                    format!("Reloaded bytes were rejected; local text remains intact: {message}"),
-                    cx,
-                );
-                return;
-            }
+        let Some(recovery_id) =
+            self.sessions
+                .get(&session_id)
+                .and_then(|session| match &session.load_state {
+                    DocumentLoadState::Ready { session, .. } => Some(session.recovery_id()),
+                    DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+                })
+        else {
+            self.record_shell_error(
+                String::from("Reloaded document lost its Recovery session identity."),
+                cx,
+            );
+            return;
         };
+        let (ready, editor) =
+            match self.build_ready_document_session(session_id, loaded, recovery_id, window, cx) {
+                Ok(ready) => ready,
+                Err(message) => {
+                    self.record_shell_error(
+                        format!(
+                            "Reloaded bytes were rejected; local text remains intact: {message}"
+                        ),
+                        cx,
+                    );
+                    return;
+                }
+            };
         let replacement = self
             .sessions
             .get_mut(&session_id)
@@ -2418,6 +3807,13 @@ impl UmarkRoot {
             );
             return;
         }
+        // Reload is an explicit decision to discard the prior in-memory
+        // candidate. Cancel ordinary timers first, then exact-clean the old
+        // Recovery record. Otherwise a delayed callback could resurrect the
+        // discarded bytes after the clean replacement is live.
+        self.autosave_tasks.remove(&session_id);
+        self.recovery_debounce_tasks.remove(&session_id);
+        self.schedule_recovery_cleanup_current(session_id, window, cx);
         let editor_for_subscription = editor.clone();
         let surface = cx.new(|cx| DocumentSourceSurface::new(editor, window, cx));
         self.source_surfaces.insert(session_id, surface);
@@ -2452,6 +3848,7 @@ impl UmarkRoot {
         &self,
         session_id: DocumentSessionId,
         loaded: LoadedDocument,
+        recovery_id: RecoveryId,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<
@@ -2487,19 +3884,19 @@ impl UmarkRoot {
             editor
         });
         let preview = cx.new(move |cx| NativePreview::new(Arc::new(Default::default()), theme, cx));
-        let persistence = DocumentPersistenceSession::for_loaded_file(
-            session_id,
-            descriptor.canonical_path.clone(),
-            file_revision,
-        )
-        .map_err(|error| format!("Document persistence initialization failed: {error}"))?;
+        let canonical_path = descriptor
+            .canonical_path()
+            .map(Path::to_path_buf)
+            .ok_or_else(|| String::from("A disk reload cannot target an Untitled tab."))?;
+        let persistence =
+            DocumentPersistenceSession::for_loaded_file(session_id, canonical_path, file_revision)
+                .map_err(|error| format!("Document persistence initialization failed: {error}"))?;
         let ready = ReadyDocumentSession::try_new_with_editing_mode(
             &descriptor,
             document,
             editor.clone(),
             preview,
-            persistence,
-            editing_mode,
+            ReadyFileBinding::new(persistence, recovery_id, editing_mode),
             cx,
         )
         .map_err(|error| format!("Loaded document session invariant failed: {error}"))?;
@@ -2709,6 +4106,8 @@ impl UmarkRoot {
                     session.synchronize_document_dirty(cx);
                 }
                 Self::emit_document_persistence_changed(session_id, cx);
+                self.schedule_debounced_autosave(session_id, window, cx);
+                self.schedule_debounced_recovery(session_id, window, cx);
                 self.schedule_initial_document_analysis(session_id, cx);
                 self.synchronize_window_document_state(window, cx);
                 cx.notify();
@@ -2741,9 +4140,268 @@ impl UmarkRoot {
                     editor.update(cx, |editor, cx| editor.reveal_selection(cx));
                 }
             }
-            umark_source_editor::SourceEditorEvent::CompositionChanged
-            | umark_source_editor::SourceEditorEvent::FocusChanged { .. } => {}
+            umark_source_editor::SourceEditorEvent::CompositionChanged => {
+                let composition_active = self.sessions.get(&session_id).is_some_and(|session| {
+                    matches!(
+                        &session.load_state,
+                        DocumentLoadState::Ready { session, .. }
+                            if session.document().read(cx).composition().is_some()
+                    )
+                });
+                if !composition_active {
+                    let dirty_file = self.sessions.get(&session_id).is_some_and(|session| {
+                        matches!(
+                            &session.load_state,
+                            DocumentLoadState::Ready { session, .. }
+                                if session.is_dirty(cx) && !session.persistence().is_untitled()
+                        )
+                    });
+                    if dirty_file {
+                        self.schedule_debounced_autosave(session_id, window, cx);
+                    }
+                    self.schedule_debounced_recovery(session_id, window, cx);
+                }
+            }
+            umark_source_editor::SourceEditorEvent::FocusChanged { .. } => {}
         }
+    }
+
+    fn schedule_debounced_autosave(
+        &mut self,
+        session_id: DocumentSessionId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.durability.has_session(session_id) {
+            return;
+        }
+        let Some(revision) = self.ready_document_revision(session_id, cx) else {
+            return;
+        };
+        let intent = match self
+            .durability
+            .prepare_debounced_autosave(session_id, revision)
+        {
+            Ok(Some(intent)) => intent,
+            Ok(None) => {
+                self.autosave_tasks.remove(&session_id);
+                return;
+            }
+            Err(error) => {
+                self.record_shell_error(format!("Autosave could not be scheduled: {error}"), cx);
+                return;
+            }
+        };
+        self.autosave_tasks.remove(&session_id);
+        let delay = Duration::from_millis(intent.delay_ms());
+        let task = cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(delay).await;
+            if let Err(error) = this.update_in(cx, |this, window, cx| {
+                this.evaluate_autosave_intent(intent, window, cx);
+            }) {
+                eprintln!("Umark autosave timer could not reach its window: {error}");
+            }
+        });
+        self.autosave_tasks.insert(session_id, task);
+    }
+
+    fn schedule_immediate_autosave(
+        &mut self,
+        session_id: DocumentSessionId,
+        trigger: AutosaveTrigger,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.durability.has_session(session_id) {
+            return;
+        }
+        let Some(revision) = self.ready_document_revision(session_id, cx) else {
+            return;
+        };
+        let intent = match self
+            .durability
+            .prepare_immediate_autosave(session_id, revision, trigger)
+        {
+            Ok(Some(intent)) => intent,
+            Ok(None) => return,
+            Err(error) => {
+                self.record_shell_error(format!("Autosave could not be flushed: {error}"), cx);
+                return;
+            }
+        };
+        self.autosave_tasks.remove(&session_id);
+        self.evaluate_autosave_intent(intent, window, cx);
+    }
+
+    fn evaluate_autosave_intent(
+        &mut self,
+        intent: umark_workspace::AutosaveIntent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let session_id = intent.ticket().session_id();
+        let Some(revision) = self.ready_document_revision(session_id, cx) else {
+            return;
+        };
+        match self.durability.accept_autosave(&intent, revision) {
+            AutosaveAcceptance::Accepted { .. } => {
+                let disposition =
+                    self.sessions
+                        .get(&session_id)
+                        .map_or(AutosaveDisposition::Pause, |session| {
+                            match &session.load_state {
+                                DocumentLoadState::Ready { session, .. } => autosave_disposition(
+                                    !session.persistence().is_untitled(),
+                                    session.is_dirty(cx),
+                                    session.document().read(cx).composition().is_some(),
+                                    session.persistence().state(),
+                                    self.native_termination_review_active,
+                                ),
+                                DocumentLoadState::Loading(_)
+                                | DocumentLoadState::Failed { .. } => AutosaveDisposition::Pause,
+                            }
+                        });
+                if disposition == AutosaveDisposition::StartSave {
+                    let _ = self.start_document_save(
+                        session_id,
+                        None,
+                        DocumentSaveOrigin::Autosave,
+                        window,
+                        cx,
+                    );
+                } else if disposition == AutosaveDisposition::RearmAfterActiveSave {
+                    // The intent was consumed while an older immutable save
+                    // candidate was running. Re-arm the latest revision so the
+                    // edit cannot remain dirty without another user event.
+                    self.schedule_debounced_autosave(session_id, window, cx);
+                }
+            }
+            AutosaveAcceptance::Disabled
+            | AutosaveAcceptance::StaleGeneration
+            | AutosaveAcceptance::StaleRevision
+            | AutosaveAcceptance::Duplicate
+            | AutosaveAcceptance::Closed => {}
+            AutosaveAcceptance::ForeignCoordinator => self.record_shell_error(
+                format!(
+                    "A foreign autosave intent reached document session {}.",
+                    session_id.get()
+                ),
+                cx,
+            ),
+        }
+    }
+
+    fn schedule_debounced_recovery(
+        &mut self,
+        session_id: DocumentSessionId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.durability.has_session(session_id) {
+            return;
+        }
+        self.recovery_debounce_tasks.remove(&session_id);
+        let task = cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(650))
+                .await;
+            if let Err(error) = this.update_in(cx, |this, window, cx| {
+                this.prepare_current_recovery_write(session_id, window, cx);
+            }) {
+                eprintln!("Umark Recovery debounce could not reach its window: {error}");
+            }
+        });
+        self.recovery_debounce_tasks.insert(session_id, task);
+    }
+
+    fn prepare_current_recovery_write(
+        &mut self,
+        session_id: DocumentSessionId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.durability.has_session(session_id) {
+            return;
+        }
+        if self.native_termination_review_active {
+            eprintln!(
+                "Umark Recovery debounce suppressed during native termination review: session={}",
+                session_id.get()
+            );
+            return;
+        }
+        let Some((document, source_path, source_revision, dirty)) = self
+            .sessions
+            .get(&session_id)
+            .and_then(|session| match &session.load_state {
+                DocumentLoadState::Ready { session, .. } => Some((
+                    session.document().clone(),
+                    session.persistence().target().map(Path::to_path_buf),
+                    session.persistence().file_revision(),
+                    session.is_dirty(cx),
+                )),
+                _ => None,
+            })
+        else {
+            return;
+        };
+        if !dirty {
+            self.schedule_recovery_cleanup_current(session_id, window, cx);
+            return;
+        }
+        let snapshot = match document.read(cx).committed_snapshot() {
+            Ok(snapshot) => snapshot,
+            Err(umark_document::TransactionError::CompositionInProgress { .. }) => {
+                eprintln!(
+                    "Umark Recovery deferred for session {} because marked text is active",
+                    session_id.get()
+                );
+                return;
+            }
+            Err(error) => {
+                self.record_shell_error(
+                    format!(
+                        "Recovery snapshot failed for document session {}: {error}",
+                        session_id.get()
+                    ),
+                    cx,
+                );
+                return;
+            }
+        };
+        match self.durability.prepare_recovery_write(
+            session_id,
+            snapshot,
+            source_path,
+            source_revision,
+        ) {
+            Ok(preparation) => {
+                if let Some(job) = preparation.into_job() {
+                    self.spawn_recovery_job(job, window, cx);
+                }
+            }
+            Err(error) => self.record_shell_error(
+                format!(
+                    "Recovery could not be scheduled for document session {}: {error}",
+                    session_id.get()
+                ),
+                cx,
+            ),
+        }
+    }
+
+    fn ready_document_revision(
+        &self,
+        session_id: DocumentSessionId,
+        cx: &Context<Self>,
+    ) -> Option<umark_document::DocumentRevision> {
+        self.sessions.get(&session_id).and_then(|session| {
+            if let DocumentLoadState::Ready { session, .. } = &session.load_state {
+                Some(session.document().read(cx).revision())
+            } else {
+                None
+            }
+        })
     }
 
     fn handle_document_preview_event(
@@ -2801,8 +4459,14 @@ impl UmarkRoot {
                 let Some(document_path) = self
                     .sessions
                     .get(&session_id)
-                    .map(|session| session.descriptor.canonical_path.clone())
+                    .and_then(|session| session.descriptor.canonical_path().map(Path::to_path_buf))
                 else {
+                    self.record_shell_notice(
+                        String::from(
+                            "Relative Preview resources are unavailable until this Untitled document is saved.",
+                        ),
+                        cx,
+                    );
                     return;
                 };
                 let Some(coordinator) = self.image_load_coordinator.as_mut() else {
@@ -3027,8 +4691,19 @@ impl UmarkRoot {
     }
 
     fn activate_tab(&mut self, id: DocumentSessionId, window: &mut Window, cx: &mut Context<Self>) {
+        let previous = self.tabs.active();
         match self.tabs.activate(id) {
             Ok(()) => {
+                if let Some(previous) = previous.filter(|previous| *previous != id) {
+                    self.schedule_immediate_autosave(
+                        previous,
+                        AutosaveTrigger::TabSwitch,
+                        window,
+                        cx,
+                    );
+                    self.recovery_debounce_tasks.remove(&previous);
+                    self.prepare_current_recovery_write(previous, window, cx);
+                }
                 self.show_product_surface();
                 self.reveal_active_document(cx);
                 self.focus_active_document(window, cx);
@@ -3097,7 +4772,7 @@ impl UmarkRoot {
             .tabs
             .active()
             .and_then(|id| self.tabs.descriptor(id))
-            .map(|tab| tab.canonical_path.clone())
+            .and_then(|tab| tab.canonical_path().map(Path::to_path_buf))
         else {
             return;
         };
@@ -3210,6 +4885,14 @@ impl UmarkRoot {
         }
     }
 
+    fn abort_close_guard_save_as(&mut self, ticket: SaveAsInteractionTicket) {
+        if ticket.conflict_queue_policy == SaveAsConflictQueuePolicy::CloseGuard
+            && self.close_save_waiting == Some(ticket.session_id)
+        {
+            self.abort_pending_close();
+        }
+    }
+
     fn advance_deferred_conflicts_after_save_as_panel(
         &mut self,
         ticket: SaveAsInteractionTicket,
@@ -3235,7 +4918,17 @@ impl UmarkRoot {
         let Some(id) = self.tabs.active() else {
             return;
         };
-        let _ = self.start_document_save(id, None, DocumentSaveOrigin::User, window, cx);
+        let requires_save_as = self.sessions.get(&id).is_some_and(|session| {
+            matches!(
+                &session.load_state,
+                DocumentLoadState::Ready { session, .. } if session.persistence().is_untitled()
+            )
+        });
+        if requires_save_as {
+            self.prompt_for_save_as(id, SaveAsConflictQueuePolicy::Independent, window, cx);
+        } else {
+            let _ = self.start_document_save(id, None, DocumentSaveOrigin::User, window, cx);
+        }
     }
 
     fn save_document_as_action(
@@ -3294,15 +4987,17 @@ impl UmarkRoot {
             return;
         }
         let default_directory = descriptor
-            .path
-            .parent()
+            .path()
+            .and_then(Path::parent)
             .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
         let suggested_name = descriptor
-            .path
-            .file_name()
+            .path()
+            .and_then(Path::file_name)
             .and_then(|name| name.to_str())
-            .unwrap_or("document.md")
-            .to_owned();
+            .map_or_else(
+                || format!("{}.md", descriptor.title.to_string_lossy()),
+                str::to_owned,
+            );
         let Some(ticket) = self.begin_save_as_interaction(id, conflict_queue_policy, cx) else {
             if conflict_queue_policy == SaveAsConflictQueuePolicy::AdvanceAfterPanel {
                 self.deferred_conflict_sessions.insert(id);
@@ -3326,6 +5021,7 @@ impl UmarkRoot {
                         if this.native_termination_review_active {
                             this.finish_save_as_interaction(ticket);
                             this.requeue_conflict_save_as(ticket);
+                            this.abort_close_guard_save_as(ticket);
                             this.record_shell_notice(
                                 String::from(
                                     "Save As selection was not written because application termination review had begun.",
@@ -3339,15 +5035,18 @@ impl UmarkRoot {
                     Ok(Ok(None)) => {
                         this.finish_save_as_interaction(ticket);
                         this.requeue_conflict_save_as(ticket);
+                        this.abort_close_guard_save_as(ticket);
                     }
                     Ok(Err(error)) => {
                         this.finish_save_as_interaction(ticket);
                         this.requeue_conflict_save_as(ticket);
+                        this.abort_close_guard_save_as(ticket);
                         this.record_shell_error(format!("Save As panel failed: {error}"), cx);
                     }
                     Err(error) => {
                         this.finish_save_as_interaction(ticket);
                         this.requeue_conflict_save_as(ticket);
+                        this.abort_close_guard_save_as(ticket);
                         this.record_shell_error(
                             format!("Save As panel was canceled internally: {error}"),
                             cx,
@@ -3404,6 +5103,7 @@ impl UmarkRoot {
         if self.native_termination_review_active {
             self.finish_save_as_interaction(ticket);
             self.requeue_conflict_save_as(ticket);
+            self.abort_close_guard_save_as(ticket);
             self.record_shell_notice(
                 String::from(
                     "Save As target inspection completed after termination review began; no write was started.",
@@ -3459,6 +5159,7 @@ impl UmarkRoot {
         self.finish_save_as_interaction(ticket);
         if !started {
             self.requeue_conflict_save_as(ticket);
+            self.abort_close_guard_save_as(ticket);
         }
         if !self.native_termination_review_active && !self.deferred_conflict_sessions.is_empty() {
             self.advance_deferred_conflict_queue(window, cx);
@@ -3474,6 +5175,13 @@ impl UmarkRoot {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if !self.durability.has_session(id) {
+            self.record_shell_error(
+                String::from("Saving is disabled because crash Recovery storage is unavailable."),
+                cx,
+            );
+            return false;
+        }
         if self.native_termination_review_active && !origin.is_native_termination_coordinator() {
             self.record_shell_notice(
                 String::from(
@@ -3609,6 +5317,44 @@ impl UmarkRoot {
                 this.accept_save_completion(completion, window, cx);
             }) {
                 eprintln!("Umark save completion could not reach its window: {error}");
+            }
+        })
+        .detach();
+    }
+
+    fn spawn_recovery_job(
+        &mut self,
+        job: umark_workspace::RecoveryJob,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let task = cx.background_executor().spawn(async move { job.run() });
+        cx.spawn_in(window, async move |this, cx| {
+            let completion = task.await;
+            if let Err(error) = this.update_in(cx, |this, window, cx| {
+                let accepted = this.durability.accept_recovery(completion);
+                let session_id = accepted.session_id;
+                let completion_failed = accepted.error.is_some();
+                if let Some(message) = accepted.error {
+                    this.record_shell_error(
+                        format!(
+                            "Recovery failed for document session {}: {message}",
+                            session_id.get()
+                        ),
+                        cx,
+                    );
+                }
+                if let Some(follow_up) = accepted.follow_up {
+                    this.spawn_recovery_job(follow_up, window, cx);
+                } else if this.closing_recovery_sessions.contains(&session_id)
+                    && !this.native_termination_review_active
+                    && let Some(message) = this.finish_closing_recovery_session(session_id)
+                    && !completion_failed
+                {
+                    this.record_shell_error(message, cx);
+                }
+            }) {
+                eprintln!("Umark Recovery completion could not reach its window: {error}");
             }
         })
         .detach();
@@ -3800,6 +5546,26 @@ impl UmarkRoot {
         if let Some(job) = follow_up {
             self.spawn_save_job(*job, window, cx);
         }
+        if succeeded && !has_follow_up && !dirty {
+            self.schedule_recovery_cleanup_current(id, window, cx);
+        }
+        let reschedule = persistence_reschedule_after_completion(
+            succeeded,
+            has_follow_up,
+            dirty,
+            composition_active,
+        );
+        if reschedule.recovery {
+            // The just-committed file revision is now the Recovery
+            // precondition for still-dirty latest text. A terminal follow-up
+            // failure must also rewrite Recovery against the last successful
+            // disk revision. Save As similarly turns pathless Recovery metadata
+            // into path-associated metadata without changing its session slot.
+            self.schedule_debounced_recovery(id, window, cx);
+        }
+        if reschedule.autosave {
+            self.schedule_debounced_autosave(id, window, cx);
+        }
         if succeeded && !has_follow_up && self.close_save_waiting == Some(id) {
             self.close_save_waiting = None;
             if !dirty && !composition_active {
@@ -3810,6 +5576,119 @@ impl UmarkRoot {
         Self::emit_document_persistence_changed(id, cx);
         self.synchronize_window_document_state(window, cx);
         cx.notify();
+    }
+
+    fn schedule_recovery_cleanup_current(
+        &mut self,
+        session_id: DocumentSessionId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.durability.has_session(session_id) {
+            return;
+        }
+        match self.durability.prepare_recovery_cleanup(session_id) {
+            Ok(preparation) => {
+                if let Some(job) = preparation.into_job() {
+                    self.spawn_recovery_job(job, window, cx);
+                }
+            }
+            Err(error) => self.record_shell_error(
+                format!(
+                    "Recovery cleanup could not be prepared for document session {}: {error}",
+                    session_id.get()
+                ),
+                cx,
+            ),
+        }
+    }
+
+    fn begin_closing_recovery_session(
+        &mut self,
+        session_id: DocumentSessionId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.durability.has_session(session_id) {
+            let safe_unregistered_close = self.sessions.get(&session_id).is_some_and(|session| {
+                matches!(
+                    &session.load_state,
+                    DocumentLoadState::Ready { session, .. }
+                        if session.editing_mode()
+                            == RealFileEditingMode::ReadOnlySafeTerminationUnavailable
+                            && !session.is_dirty(cx)
+                            && !session.persistence().is_untitled()
+                )
+            });
+            if safe_unregistered_close {
+                return true;
+            }
+            self.record_shell_error(
+                format!(
+                    "Tab close refused an unregistered durability lane for document session {}.",
+                    session_id.get()
+                ),
+                cx,
+            );
+            return false;
+        }
+        match self.durability.prepare_recovery_cleanup(session_id) {
+            Ok(umark_workspace::RecoveryPreparation::NoRecord) => {
+                self.durability.close_session(session_id);
+                true
+            }
+            Ok(umark_workspace::RecoveryPreparation::Spawn(job)) => {
+                self.closing_recovery_sessions.insert(session_id);
+                self.spawn_recovery_job(job, window, cx);
+                true
+            }
+            Ok(umark_workspace::RecoveryPreparation::PendingLatest { .. }) => {
+                self.closing_recovery_sessions.insert(session_id);
+                true
+            }
+            Err(error) => {
+                self.record_shell_error(
+                    format!(
+                        "Tab close could not revision-guard Recovery for document session {}: {error}",
+                        session_id.get()
+                    ),
+                    cx,
+                );
+                false
+            }
+        }
+    }
+
+    fn finish_closing_recovery_session(&mut self, session_id: DocumentSessionId) -> Option<String> {
+        match self.durability.recovery_status(
+            session_id,
+            None,
+            NativeTerminationRecoveryIntent::EnsureDurable,
+        ) {
+            RecoveryStatus::Pending => None,
+            RecoveryStatus::Complete { .. } => {
+                self.closing_recovery_sessions.remove(&session_id);
+                self.durability.close_session(session_id);
+                None
+            }
+            RecoveryStatus::Failed(message) => Some(format!(
+                "Closed document session {} retained Recovery because cleanup failed: {message}",
+                session_id.get()
+            )),
+        }
+    }
+
+    fn finish_terminal_closing_recovery_sessions(&mut self, cx: &mut Context<Self>) {
+        let session_ids = self
+            .closing_recovery_sessions
+            .iter()
+            .copied()
+            .collect::<Vec<_>>();
+        for session_id in session_ids {
+            if let Some(message) = self.finish_closing_recovery_session(session_id) {
+                self.record_shell_error(message, cx);
+            }
+        }
     }
 
     fn show_save_conflict_prompt(
@@ -3906,15 +5785,29 @@ impl UmarkRoot {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let was_ready = matches!(
+            self.sessions.get(&id).map(|session| &session.load_state),
+            Some(DocumentLoadState::Ready { .. })
+        );
+        if was_ready && !self.begin_closing_recovery_session(id, window, cx) {
+            return;
+        }
         match self.tabs.close(id) {
             Ok(closed) => {
-                self.record_document_close_intents(std::iter::once(closed.canonical_path), cx);
+                if !was_ready {
+                    self.durability.close_session(id);
+                }
+                if let Some(canonical_path) = closed.canonical_path().map(Path::to_path_buf) {
+                    self.record_document_close_intents(std::iter::once(canonical_path), cx);
+                }
                 if let Some(coordinator) = self.load_coordinator.as_mut() {
                     coordinator.close(id);
                 }
                 if let Some(mut session) = self.sessions.remove(&id) {
                     session.close();
                 }
+                self.autosave_tasks.remove(&id);
+                self.recovery_debounce_tasks.remove(&id);
                 self.source_surfaces.remove(&id);
                 self.session_subscriptions.remove(&id);
                 self.conflict_prompt_sessions.remove(&id);
@@ -4133,7 +6026,28 @@ impl UmarkRoot {
                 match answer {
                     Ok(0) => {
                         this.close_save_waiting = Some(id);
-                        if !this.start_document_save(
+                        let requires_save_as = this.sessions.get(&id).is_some_and(|session| {
+                            matches!(
+                                &session.load_state,
+                                DocumentLoadState::Ready { session, .. }
+                                    if session.persistence().is_untitled()
+                            )
+                        });
+                        if requires_save_as {
+                            this.prompt_for_save_as(
+                                id,
+                                SaveAsConflictQueuePolicy::CloseGuard,
+                                window,
+                                cx,
+                            );
+                            if !this.save_as_interaction.is_some_and(|interaction| {
+                                interaction.ticket.session_id == id
+                                    && interaction.ticket.conflict_queue_policy
+                                        == SaveAsConflictQueuePolicy::CloseGuard
+                            }) {
+                                this.abort_pending_close();
+                            }
+                        } else if !this.start_document_save(
                             id,
                             None,
                             DocumentSaveOrigin::CloseGuard,
@@ -4248,7 +6162,13 @@ impl UmarkRoot {
     }
 
     fn next_tab_action(&mut self, _: &NextTab, window: &mut Window, cx: &mut Context<Self>) {
+        let previous = self.tabs.active();
         if self.tabs.activate_next().is_some() {
+            if let Some(previous) = previous.filter(|id| Some(*id) != self.tabs.active()) {
+                self.schedule_immediate_autosave(previous, AutosaveTrigger::TabSwitch, window, cx);
+                self.recovery_debounce_tasks.remove(&previous);
+                self.prepare_current_recovery_write(previous, window, cx);
+            }
             self.show_product_surface();
             self.reveal_active_document(cx);
             self.focus_active_document(window, cx);
@@ -4264,7 +6184,13 @@ impl UmarkRoot {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let previous = self.tabs.active();
         if self.tabs.activate_previous().is_some() {
+            if let Some(previous) = previous.filter(|id| Some(*id) != self.tabs.active()) {
+                self.schedule_immediate_autosave(previous, AutosaveTrigger::TabSwitch, window, cx);
+                self.recovery_debounce_tasks.remove(&previous);
+                self.prepare_current_recovery_write(previous, window, cx);
+            }
             self.show_product_surface();
             self.reveal_active_document(cx);
             self.focus_active_document(window, cx);
@@ -4284,7 +6210,7 @@ impl UmarkRoot {
             .tabs
             .active()
             .and_then(|id| self.tabs.descriptor(id))
-            .map(|tab| tab.path.clone())
+            .and_then(|tab| tab.path().map(Path::to_path_buf))
         else {
             self.record_shell_error(String::from("No active document to reveal."), cx);
             return;
@@ -4606,7 +6532,18 @@ impl UmarkRoot {
             );
             return;
         };
-        let ticket = match coordinator.prepare_retry(id, descriptor.canonical_path.clone()) {
+        let Some(canonical_path) = descriptor.canonical_path().map(Path::to_path_buf) else {
+            self.record_shell_error(
+                String::from("Untitled documents do not load from disk."),
+                cx,
+            );
+            return;
+        };
+        let Some(display_path) = descriptor.path().map(Path::to_path_buf) else {
+            self.record_shell_error(String::from("Untitled documents have no retry path."), cx);
+            return;
+        };
+        let ticket = match coordinator.prepare_retry(id, canonical_path) {
             Ok(DocumentLoadPreparation::Spawn(ticket)) => ticket,
             Ok(DocumentLoadPreparation::Coalesced(_)) => return,
             Err(error) => {
@@ -4625,7 +6562,7 @@ impl UmarkRoot {
             return;
         }
         self.source_surfaces.remove(&id);
-        self.spawn_document_load(ticket, descriptor.path, window, cx);
+        self.spawn_document_load(ticket, display_path, window, cx);
         cx.notify();
     }
 
@@ -5188,7 +7125,13 @@ impl UmarkRoot {
             .map(|descriptor| {
                 let id = descriptor.id;
                 let title: SharedString = descriptor.title.to_string_lossy().into_owned().into();
-                let full_path: SharedString = descriptor.path.to_string_lossy().into_owned().into();
+                let full_path: SharedString = descriptor
+                    .path()
+                    .map_or_else(
+                        || String::from("Unsaved document · Recovery protected"),
+                        |path| path.to_string_lossy().into_owned(),
+                    )
+                    .into();
                 let visual_state = match self.sessions.get(&id).map(|session| &session.load_state) {
                     Some(DocumentLoadState::Loading(_)) | None => DocumentTabVisualState::Loading,
                     Some(DocumentLoadState::Ready { session, .. }) => {
@@ -5557,6 +7500,7 @@ impl Render for UmarkRoot {
             .on_action(cx.listener(Self::show_source_editor_action))
             .on_action(cx.listener(Self::cycle_theme_action))
             .on_action(cx.listener(Self::open_file_action))
+            .on_action(cx.listener(Self::new_document_action))
             .on_action(cx.listener(Self::open_folder_action))
             .on_action(cx.listener(Self::save_document_action))
             .on_action(cx.listener(Self::save_document_as_action))
@@ -5994,15 +7938,19 @@ fn classify_dropped_paths_blocking(paths: Vec<PathBuf>) -> DroppedPathClassifica
 }
 
 fn merge_restore_with_user_state(
-    mut saved: PersistedApplicationStateV1,
-    current: PersistedApplicationStateV1,
+    mut saved: PersistedApplicationStateV2,
+    current: PersistedApplicationStateV2,
     shell_preferences_touched: bool,
+    autosave_preferences_touched: bool,
     workspace_root_touched: bool,
     workspace_expansion_touched: bool,
     tab_state_touched: bool,
-) -> (PersistedApplicationStateV1, bool) {
+) -> (PersistedApplicationStateV2, bool) {
     if shell_preferences_touched {
         saved.shell = current.shell;
+    }
+    if autosave_preferences_touched {
+        saved.autosave = current.autosave;
     }
     if workspace_root_touched {
         saved.workspace.root = current.workspace.root;
@@ -6020,6 +7968,24 @@ fn merge_restore_with_user_state(
         tabs_truncated = truncated;
     }
     (saved, tabs_truncated)
+}
+
+fn format_recovery_prompt_detail(
+    source: &str,
+    source_status: &str,
+    captured_revision: u64,
+    recovery_id: RecoveryId,
+    record_revision: umark_document::FileRevision,
+    recovered_bytes: usize,
+) -> String {
+    let slot = recovery_id.to_hex();
+    let record_hash = record_revision.content_hash().to_hex();
+    format!(
+        "Source: {source}\nStatus: {source_status}\nCaptured document revision: {captured_revision}\nRecovery slot: {}\nRecovery record: {} / {} bytes\n{recovered_bytes} bytes of committed unsaved text. This Recovery format does not store a wall-clock timestamp; revision identity is used instead.",
+        &slot[..12],
+        &record_hash[..12],
+        record_revision.byte_len(),
+    )
 }
 
 fn bounded_user_tab_state(
@@ -6215,7 +8181,7 @@ mod tests {
 
     use gpui::TestAppContext;
     use umark_document::{
-        EditKind, EditTransaction, SourceSpan, TextEdit, TransientEdit, Utf8Offset,
+        EditKind, EditTransaction, RecoveryStore, SourceSpan, TextEdit, TransientEdit, Utf8Offset,
     };
 
     use super::*;
@@ -6234,6 +8200,15 @@ mod tests {
         window: &mut Window,
         cx: &mut Context<UmarkRoot>,
     ) -> DocumentSessionId {
+        if !root.durability.is_configured() {
+            let recovery_directory = canonical_path
+                .parent()
+                .unwrap_or_else(|| Path::new("/tmp"))
+                .join(".umark-test-recovery");
+            root.configure_recovery_directory(recovery_directory, cx)
+                .unwrap_or_else(|error| panic!("failed to configure test Recovery: {error}"));
+        }
+        root.durability.mark_scan_validated_for_test();
         let outcome = root
             .tabs
             .open_or_focus(display_path, canonical_path.clone())
@@ -6259,8 +8234,14 @@ mod tests {
             UiDocumentSession::loading(descriptor, ticket)
                 .unwrap_or_else(|error| panic!("failed to create test UI session: {error}")),
         );
+        let recovery_id = root
+            .allocate_session_recovery_id()
+            .unwrap_or_else(|error| panic!("failed to allocate test Recovery id: {error}"));
+        root.durability
+            .register_session(outcome.id, recovery_id, root.autosave_preferences)
+            .unwrap_or_else(|error| panic!("failed to register test durability: {error}"));
         let (ready, _) = root
-            .build_ready_document_session(outcome.id, loaded, window, cx)
+            .build_ready_document_session(outcome.id, loaded, recovery_id, window, cx)
             .unwrap_or_else(|error| panic!("failed to build test Ready session: {error}"));
         assert_eq!(
             root.sessions
@@ -6294,6 +8275,1013 @@ mod tests {
             });
         }
         outcome.id
+    }
+
+    fn append_ready_test_document(
+        root: &UmarkRoot,
+        session_id: DocumentSessionId,
+        text: &str,
+        cx: &mut Context<UmarkRoot>,
+    ) {
+        let document = root
+            .sessions
+            .get(&session_id)
+            .and_then(|session| match &session.load_state {
+                DocumentLoadState::Ready { session, .. } => Some(session.document().clone()),
+                DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+            })
+            .unwrap_or_else(|| panic!("Ready test document missing"));
+        document.update(cx, |document, _| {
+            let at = Utf8Offset::new(document.len_bytes());
+            let selection = Selection::collapsed_at(at, AnchorBias::After);
+            let transaction = EditTransaction::try_new(
+                [TextEdit::new(SourceSpan::empty_at(at), text)],
+                selection,
+                selection,
+                EditKind::Insert,
+                document.revision(),
+            )
+            .unwrap_or_else(|error| panic!("failed to build test edit: {error}"));
+            document
+                .apply_transaction(transaction)
+                .unwrap_or_else(|error| panic!("failed to apply test edit: {error}"));
+        });
+    }
+
+    fn write_recovery_candidate(
+        store: &RecoveryStore,
+        id: RecoveryId,
+        text: &str,
+        source_path: Option<&Path>,
+        source_revision: Option<umark_document::FileRevision>,
+    ) -> RecoveryCandidate {
+        let document = DocumentBuffer::from_text(text);
+        let snapshot = document
+            .committed_snapshot()
+            .unwrap_or_else(|error| panic!("failed to snapshot Recovery fixture: {error}"));
+        store
+            .write_blocking(id, &snapshot, source_path, source_revision)
+            .unwrap_or_else(|error| panic!("failed to write Recovery fixture: {error}"));
+        RecoveryCandidate::inspect_source_blocking(
+            store
+                .read_blocking(id)
+                .unwrap_or_else(|error| panic!("failed to read Recovery fixture: {error}")),
+        )
+    }
+
+    fn accept_loaded_test_document(
+        root: &mut UmarkRoot,
+        display_path: PathBuf,
+        canonical_path: PathBuf,
+        loaded: LoadedDocument,
+        window: &mut Window,
+        cx: &mut Context<UmarkRoot>,
+    ) -> DocumentSessionId {
+        let outcome = root
+            .tabs
+            .open_or_focus(display_path, canonical_path.clone())
+            .unwrap_or_else(|error| panic!("failed to create test tab: {error}"));
+        let ticket = match root
+            .load_coordinator
+            .as_mut()
+            .unwrap_or_else(|| panic!("test shell has no load coordinator"))
+            .prepare(outcome.id, canonical_path)
+            .unwrap_or_else(|error| panic!("failed to prepare test load: {error}"))
+        {
+            DocumentLoadPreparation::Spawn(ticket) => ticket,
+            DocumentLoadPreparation::Coalesced(_) => panic!("test load unexpectedly coalesced"),
+        };
+        let descriptor = root
+            .tabs
+            .descriptor(outcome.id)
+            .cloned()
+            .unwrap_or_else(|| panic!("test tab descriptor missing"));
+        root.sessions.insert(
+            outcome.id,
+            UiDocumentSession::loading(descriptor, ticket.clone())
+                .unwrap_or_else(|error| panic!("failed to create test UI session: {error}")),
+        );
+        root.accept_document_load(ticket, Ok(loaded), window, cx);
+        outcome.id
+    }
+
+    #[gpui::test]
+    fn clean_tab_close_finishes_cleanup_queued_behind_active_recovery_write(
+        cx: &mut TestAppContext,
+    ) {
+        let root_path = scratch_directory("close-recovery-lane");
+        std::fs::create_dir_all(&root_path)
+            .unwrap_or_else(|error| panic!("failed to create test directory: {error}"));
+        let file = root_path.join("close.md");
+        std::fs::write(&file, b"# close\n")
+            .unwrap_or_else(|error| panic!("failed to write test file: {error}"));
+        let canonical = std::fs::canonicalize(&file)
+            .unwrap_or_else(|error| panic!("failed to canonicalize test file: {error}"));
+        let loaded = load_utf8_file_blocking(&canonical)
+            .unwrap_or_else(|error| panic!("failed to load test file: {error}"));
+        let recovery_directory = root_path.join(".umark-test-recovery");
+        let active_job = Rc::new(RefCell::new(None));
+        let active_job_for_window = Rc::clone(&active_job);
+        let session_id = Rc::new(RefCell::new(None));
+        let session_id_for_window = Rc::clone(&session_id);
+        let (root, cx) = cx.add_window_view(move |window, cx| {
+            let mut root = UmarkRoot::new(window, cx);
+            let id = install_ready_test_document(
+                &mut root,
+                file,
+                canonical.clone(),
+                loaded,
+                true,
+                window,
+                cx,
+            );
+            let document = root
+                .sessions
+                .get(&id)
+                .and_then(|session| match &session.load_state {
+                    DocumentLoadState::Ready { session, .. } => Some(session.document().clone()),
+                    DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+                })
+                .unwrap_or_else(|| panic!("Ready close test document missing"));
+            let recovery_snapshot = document
+                .read(cx)
+                .committed_snapshot()
+                .unwrap_or_else(|error| panic!("failed to capture Recovery snapshot: {error}"));
+            let job = root
+                .durability
+                .prepare_recovery_write(id, recovery_snapshot, None, None)
+                .unwrap_or_else(|error| panic!("failed to prepare Recovery write: {error}"))
+                .into_job()
+                .unwrap_or_else(|| panic!("first Recovery write was not runnable"));
+            let (_, save_point) = document
+                .update(cx, |document, _| document.snapshot_for_save())
+                .unwrap_or_else(|error| panic!("failed to capture test save point: {error}"));
+            document
+                .update(cx, |document, _| document.acknowledge_saved(&save_point))
+                .unwrap_or_else(|error| panic!("failed to acknowledge test save point: {error}"));
+            *active_job_for_window.borrow_mut() = Some(job);
+            *session_id_for_window.borrow_mut() = Some(id);
+            root.force_close_tab(id, window, cx);
+            assert!(root.closing_recovery_sessions.contains(&id));
+            assert!(!root.sessions.contains_key(&id));
+            root
+        });
+        let id = session_id
+            .borrow()
+            .unwrap_or_else(|| panic!("close test session id missing"));
+        let first_completion = active_job
+            .borrow_mut()
+            .take()
+            .unwrap_or_else(|| panic!("active Recovery job missing"))
+            .run();
+        let cleanup = root.update(cx, |root, _| {
+            root.durability
+                .accept_recovery(first_completion)
+                .follow_up
+                .unwrap_or_else(|| panic!("queued cleanup was not promoted"))
+        });
+        let cleanup_completion = cleanup.run();
+        root.update(cx, |root, _| {
+            let accepted = root.durability.accept_recovery(cleanup_completion);
+            assert!(accepted.error.is_none());
+            assert!(accepted.follow_up.is_none());
+            assert!(root.finish_closing_recovery_session(id).is_none());
+            assert!(!root.closing_recovery_sessions.contains(&id));
+        });
+        assert!(
+            RecoveryStore::new(recovery_directory)
+                .list_blocking()
+                .unwrap_or_else(|error| panic!("failed to list Recovery store: {error}"))
+                .is_empty()
+        );
+        std::fs::remove_dir_all(root_path)
+            .unwrap_or_else(|error| panic!("failed to remove test directory: {error}"));
+    }
+
+    #[gpui::test]
+    fn isolated_recovery_uses_a_distinct_untitled_slot(cx: &mut TestAppContext) {
+        let source_id = RecoveryId::from_source_path(Path::new("/tmp/umark-source.md"))
+            .unwrap_or_else(|error| panic!("failed to derive source Recovery id: {error}"));
+        let (root, cx) = cx.add_window_view(UmarkRoot::new);
+        root.update(cx, |root, _| {
+            let first = root
+                .allocate_session_recovery_id()
+                .unwrap_or_else(|error| panic!("failed to allocate isolated Recovery id: {error}"));
+            let second = root
+                .allocate_session_recovery_id()
+                .unwrap_or_else(|error| panic!("failed to allocate second Recovery id: {error}"));
+            assert_ne!(first, source_id);
+            assert_ne!(second, source_id);
+            assert_ne!(first, second);
+        });
+    }
+
+    #[gpui::test]
+    fn queued_recovery_prompt_retries_after_an_unrelated_dialog_closes(cx: &mut TestAppContext) {
+        let root_path = scratch_directory("recovery-prompt-retry");
+        let recovery_directory = root_path.join("recovery");
+        let store = RecoveryStore::new(recovery_directory.clone());
+        let recovery_id = RecoveryId::from_stable_key(b"recovery-prompt-retry");
+        let document = DocumentBuffer::from_text("# recovered\n");
+        let snapshot = document
+            .committed_snapshot()
+            .unwrap_or_else(|error| panic!("failed to snapshot Recovery fixture: {error}"));
+        store
+            .write_blocking(recovery_id, &snapshot, None, None)
+            .unwrap_or_else(|error| panic!("failed to write Recovery fixture: {error}"));
+        let candidate = RecoveryCandidate::inspect_source_blocking(
+            store
+                .read_blocking(recovery_id)
+                .unwrap_or_else(|error| panic!("failed to read Recovery fixture: {error}")),
+        );
+
+        let (root, cx) = cx.add_window_view(move |window, cx| {
+            let mut root = UmarkRoot::new(window, cx);
+            root.configure_recovery_directory(recovery_directory, cx)
+                .unwrap_or_else(|error| panic!("failed to configure Recovery: {error}"));
+            root.recovery_candidates.push_back(candidate);
+            root.present_next_recovery_candidate_with_dialog_state(true, window, cx);
+            assert!(root.recovery_prompt_retry_scheduled);
+            assert!(!root.recovery_prompt_active);
+
+            // This helper is the testable policy seam for the same callback
+            // after the unrelated component dialog has closed. The scheduled
+            // retry remains live and is harmless because the prompt-active
+            // guard is checked before consulting the component Root again.
+            root.present_next_recovery_candidate_with_dialog_state(false, window, cx);
+            assert!(root.recovery_prompt_active);
+            assert!(!root.recovery_prompt_retry_scheduled);
+            root
+        });
+        assert!(root.read_with(cx, |root, _| root.recovery_prompt_active));
+        assert!(!root.read_with(cx, |root, _| root.recovery_prompt_retry_scheduled));
+        cx.simulate_prompt_answer("Later");
+        cx.run_until_parked();
+        assert!(!root.read_with(cx, |root, _| root.recovery_prompt_active));
+        assert!(root.read_with(cx, |root, _| root.recovery_candidates.is_empty()));
+        assert!(
+            store.read_blocking(recovery_id).is_ok(),
+            "Later must leave the physical Recovery record for the next launch"
+        );
+        std::fs::remove_dir_all(root_path)
+            .unwrap_or_else(|error| panic!("failed to remove test directory: {error}"));
+    }
+
+    #[gpui::test]
+    fn new_document_is_pathless_and_save_routes_to_save_as(cx: &mut TestAppContext) {
+        let root_path = scratch_directory("untitled-save-as-action");
+        let recovery_directory = root_path.join("recovery");
+        let (root, cx) = cx.add_window_view(move |window, cx| {
+            let mut root = UmarkRoot::new(window, cx);
+            root.configure_recovery_directory(recovery_directory, cx)
+                .unwrap_or_else(|error| panic!("failed to configure Recovery: {error}"));
+            root.durability.mark_scan_validated_for_test();
+            root.enable_safe_termination_editing(cx)
+                .unwrap_or_else(|error| panic!("failed to enable safe editing: {error}"));
+            root.new_document_action(&NewDocument, window, cx);
+            let id = root
+                .tabs
+                .active()
+                .unwrap_or_else(|| panic!("Cmd-N did not create an active Untitled tab"));
+            let descriptor = root
+                .tabs
+                .descriptor(id)
+                .unwrap_or_else(|| panic!("Untitled tab descriptor missing"));
+            assert!(descriptor.is_untitled());
+            assert!(descriptor.path().is_none());
+            let ready = root
+                .sessions
+                .get(&id)
+                .and_then(|session| match &session.load_state {
+                    DocumentLoadState::Ready { session, .. } => Some(session),
+                    DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+                })
+                .unwrap_or_else(|| panic!("Untitled Ready session missing"));
+            assert!(ready.persistence().target().is_none());
+            root.save_document_action(&SaveDocument, window, cx);
+            assert!(root.save_as_interaction.is_some());
+            root
+        });
+        assert!(cx.did_prompt_for_new_path());
+        cx.simulate_new_path_selection(|_| None);
+        cx.run_until_parked();
+        assert!(root.read_with(cx, |root, _| root.save_as_interaction.is_none()));
+        assert!(root.read_with(cx, |root, _| {
+            root.tabs
+                .active()
+                .and_then(|id| root.tabs.descriptor(id))
+                .is_some_and(|descriptor| descriptor.path().is_none())
+        }));
+        assert!(!root_path.join("Untitled.md").exists());
+        if root_path.exists() {
+            std::fs::remove_dir_all(root_path)
+                .unwrap_or_else(|error| panic!("failed to remove test directory: {error}"));
+        }
+    }
+
+    #[gpui::test]
+    fn recovery_restore_preserves_file_backing_and_untitled_identity(cx: &mut TestAppContext) {
+        let root_path = scratch_directory("recovery-restore-backing");
+        std::fs::create_dir_all(&root_path)
+            .unwrap_or_else(|error| panic!("failed to create test directory: {error}"));
+        let source = root_path.join("source.md");
+        std::fs::write(&source, b"# disk\n")
+            .unwrap_or_else(|error| panic!("failed to write source file: {error}"));
+        let source = std::fs::canonicalize(source)
+            .unwrap_or_else(|error| panic!("failed to canonicalize source: {error}"));
+        let source_revision = read_file_revision_blocking(&source)
+            .unwrap_or_else(|error| panic!("failed to read source revision: {error}"));
+        let recovery_directory = root_path.join("recovery");
+        let store = RecoveryStore::new(recovery_directory.clone());
+        let file_id = RecoveryId::from_stable_key(b"path-backed-restore");
+        let untitled_id = RecoveryId::from_stable_key(b"untitled-restore");
+        let file_candidate = write_recovery_candidate(
+            &store,
+            file_id,
+            "# recovered file\n",
+            Some(&source),
+            Some(source_revision),
+        );
+        let untitled_candidate =
+            write_recovery_candidate(&store, untitled_id, "# recovered untitled\n", None, None);
+        let (root, cx) = cx.add_window_view(move |window, cx| {
+            let mut root = UmarkRoot::new(window, cx);
+            root.configure_recovery_directory(recovery_directory, cx)
+                .unwrap_or_else(|error| panic!("failed to configure Recovery: {error}"));
+            root.durability.mark_scan_validated_for_test();
+            root.enable_safe_termination_editing(cx)
+                .unwrap_or_else(|error| panic!("failed to enable safe editing: {error}"));
+            assert!(root.install_recovery_candidate(file_candidate, window, cx));
+            assert!(root.install_recovery_candidate(untitled_candidate, window, cx));
+
+            let file_descriptor = root
+                .tabs
+                .descriptor_for_canonical_path(&source)
+                .unwrap_or_else(|| panic!("path-backed Recovery did not retain its source"));
+            let file_ready = root
+                .sessions
+                .get(&file_descriptor.id)
+                .and_then(|session| match &session.load_state {
+                    DocumentLoadState::Ready { session, .. } => Some(session),
+                    DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+                })
+                .unwrap_or_else(|| panic!("path-backed recovered session missing"));
+            assert_eq!(file_ready.recovery_id(), file_id);
+            assert_eq!(file_ready.persistence().target(), Some(source.as_path()));
+
+            let untitled_descriptor = root
+                .tabs
+                .tabs()
+                .iter()
+                .find(|descriptor| descriptor.recovery_id() == Some(untitled_id))
+                .unwrap_or_else(|| panic!("Untitled Recovery tab missing"));
+            assert!(untitled_descriptor.is_untitled());
+            let untitled_ready = root
+                .sessions
+                .get(&untitled_descriptor.id)
+                .and_then(|session| match &session.load_state {
+                    DocumentLoadState::Ready { session, .. } => Some(session),
+                    DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+                })
+                .unwrap_or_else(|| panic!("Untitled recovered session missing"));
+            assert_eq!(untitled_ready.recovery_id(), untitled_id);
+            assert!(untitled_ready.persistence().target().is_none());
+            root
+        });
+        assert_eq!(root.read_with(cx, |root, _| root.tabs.len()), 2);
+        std::fs::remove_dir_all(root_path)
+            .unwrap_or_else(|error| panic!("failed to remove test directory: {error}"));
+    }
+
+    #[gpui::test]
+    fn recovery_later_advances_to_discardable_sibling(cx: &mut TestAppContext) {
+        let root_path = scratch_directory("recovery-later-sibling");
+        let recovery_directory = root_path.join("recovery");
+        let store = RecoveryStore::new(recovery_directory.clone());
+        let later_id = RecoveryId::from_stable_key(b"later-recovery");
+        let discard_id = RecoveryId::from_stable_key(b"discard-recovery");
+        let later = write_recovery_candidate(&store, later_id, "later", None, None);
+        let discard = write_recovery_candidate(&store, discard_id, "discard", None, None);
+        let (root, cx) = cx.add_window_view(move |window, cx| {
+            let mut root = UmarkRoot::new(window, cx);
+            root.configure_recovery_directory(recovery_directory, cx)
+                .unwrap_or_else(|error| panic!("failed to configure Recovery: {error}"));
+            root.recovery_candidates.extend([later, discard]);
+            root.defer_current_recovery_candidate(cx);
+            assert_eq!(root.recovery_candidates.len(), 1);
+            root.present_next_recovery_candidate_with_dialog_state(false, window, cx);
+            root
+        });
+        assert!(root.read_with(cx, |root, _| root.recovery_prompt_active));
+        assert_eq!(
+            root.read_with(cx, |root, _| root.recovery_candidates.len()),
+            1
+        );
+        cx.simulate_prompt_answer("Discard");
+        cx.run_until_parked();
+        assert!(!root.read_with(cx, |root, _| root.recovery_prompt_active));
+        assert!(root.read_with(cx, |root, _| root.recovery_candidates.is_empty()));
+        assert!(store.read_blocking(later_id).is_ok());
+        assert!(store.read_blocking(discard_id).is_err());
+        std::fs::remove_dir_all(root_path)
+            .unwrap_or_else(|error| panic!("failed to remove test directory: {error}"));
+    }
+
+    #[gpui::test]
+    fn native_termination_makes_dirty_untitled_recovery_durable(cx: &mut TestAppContext) {
+        let root_path = scratch_directory("native-untitled-recovery");
+        let recovery_directory = root_path.join("recovery");
+        let outcome = Rc::new(RefCell::new(None));
+        let outcome_for_window = Rc::clone(&outcome);
+        let recovery_id = Rc::new(RefCell::new(None));
+        let recovery_id_for_window = Rc::clone(&recovery_id);
+        let (root, cx) = cx.add_window_view(move |window, cx| {
+            let mut root = UmarkRoot::new(window, cx);
+            root.configure_recovery_directory(recovery_directory, cx)
+                .unwrap_or_else(|error| panic!("failed to configure Recovery: {error}"));
+            root.durability.mark_scan_validated_for_test();
+            root.enable_safe_termination_editing(cx)
+                .unwrap_or_else(|error| panic!("failed to enable safe editing: {error}"));
+            root.new_document_action(&NewDocument, window, cx);
+            let id = root
+                .tabs
+                .active()
+                .unwrap_or_else(|| panic!("Untitled session missing"));
+            let id_for_store = root
+                .sessions
+                .get(&id)
+                .and_then(|session| match &session.load_state {
+                    DocumentLoadState::Ready { session, .. } => Some(session.recovery_id()),
+                    DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+                })
+                .unwrap_or_else(|| panic!("Untitled Recovery identity missing"));
+            *recovery_id_for_window.borrow_mut() = Some(id_for_store);
+            append_ready_test_document(&root, id, "durable untitled", cx);
+            root.begin_native_termination_review(cx)
+                .unwrap_or_else(|error| panic!("failed to begin native review: {error}"));
+            let task = root
+                .prepare_recovery_for_native_termination(
+                    NativeTerminationRecoveryIntent::EnsureDurable,
+                    window,
+                    cx,
+                )
+                .unwrap_or_else(|error| panic!("failed to prepare native Recovery: {error}"));
+            cx.spawn_in(window, async move |_, _| {
+                *outcome_for_window.borrow_mut() = Some(task.await);
+            })
+            .detach();
+            root
+        });
+        cx.run_until_parked();
+        let result = outcome
+            .borrow_mut()
+            .take()
+            .unwrap_or_else(|| panic!("native Recovery task did not finish"));
+        assert!(matches!(
+            result,
+            Ok(NativeTerminationRecoveryOutcome {
+                processed: 1,
+                retained: 1,
+                ..
+            })
+        ));
+        let id = recovery_id
+            .borrow()
+            .unwrap_or_else(|| panic!("Recovery id missing"));
+        let recovered = RecoveryStore::new(root_path.join("recovery"))
+            .read_blocking(id)
+            .unwrap_or_else(|error| panic!("durable Untitled Recovery missing: {error}"));
+        assert_eq!(recovered.source_path(), None);
+        assert!(
+            recovered
+                .into_document()
+                .materialize_text()
+                .contains("durable untitled")
+        );
+        assert_eq!(root.read_with(cx, |root, _| root.tabs.len()), 1);
+        std::fs::remove_dir_all(root_path)
+            .unwrap_or_else(|error| panic!("failed to remove test directory: {error}"));
+    }
+
+    #[gpui::test]
+    fn native_termination_denies_when_untitled_recovery_write_fails(cx: &mut TestAppContext) {
+        let root_path = scratch_directory("native-untitled-recovery-failure");
+        std::fs::create_dir_all(&root_path)
+            .unwrap_or_else(|error| panic!("failed to create test directory: {error}"));
+        let recovery_path = root_path.join("recovery-is-a-file");
+        std::fs::write(&recovery_path, b"not a directory")
+            .unwrap_or_else(|error| panic!("failed to create Recovery failure fixture: {error}"));
+        let outcome = Rc::new(RefCell::new(None));
+        let outcome_for_window = Rc::clone(&outcome);
+        let (_root, cx) = cx.add_window_view(move |window, cx| {
+            let mut root = UmarkRoot::new(window, cx);
+            root.configure_recovery_directory(recovery_path, cx)
+                .unwrap_or_else(|error| panic!("failed to configure Recovery: {error}"));
+            root.durability.mark_scan_validated_for_test();
+            root.enable_safe_termination_editing(cx)
+                .unwrap_or_else(|error| panic!("failed to enable safe editing: {error}"));
+            root.new_document_action(&NewDocument, window, cx);
+            let id = root
+                .tabs
+                .active()
+                .unwrap_or_else(|| panic!("Untitled session missing"));
+            append_ready_test_document(&root, id, "must survive", cx);
+            root.begin_native_termination_review(cx)
+                .unwrap_or_else(|error| panic!("failed to begin native review: {error}"));
+            let task = root
+                .prepare_recovery_for_native_termination(
+                    NativeTerminationRecoveryIntent::EnsureDurable,
+                    window,
+                    cx,
+                )
+                .unwrap_or_else(|error| panic!("failed to prepare native Recovery: {error}"));
+            cx.spawn_in(window, async move |_, _| {
+                *outcome_for_window.borrow_mut() = Some(task.await);
+            })
+            .detach();
+            root
+        });
+        cx.run_until_parked();
+        assert!(matches!(
+            outcome.borrow_mut().take(),
+            Some(Err(TerminationRecoveryError::WorkerFailed { .. }))
+        ));
+        std::fs::remove_dir_all(root_path)
+            .unwrap_or_else(|error| panic!("failed to remove test directory: {error}"));
+    }
+
+    #[gpui::test]
+    fn tab_switch_window_blur_and_composition_end_drive_durability_boundaries(
+        cx: &mut TestAppContext,
+    ) {
+        let root_path = scratch_directory("durability-boundaries");
+        std::fs::create_dir_all(&root_path)
+            .unwrap_or_else(|error| panic!("failed to create test directory: {error}"));
+        let first = root_path.join("first.md");
+        let second = root_path.join("second.md");
+        std::fs::write(&first, b"# first\n")
+            .unwrap_or_else(|error| panic!("failed to write first test file: {error}"));
+        std::fs::write(&second, b"# second\n")
+            .unwrap_or_else(|error| panic!("failed to write second test file: {error}"));
+        let first_canonical = std::fs::canonicalize(&first)
+            .unwrap_or_else(|error| panic!("failed to canonicalize first file: {error}"));
+        let second_canonical = std::fs::canonicalize(&second)
+            .unwrap_or_else(|error| panic!("failed to canonicalize second file: {error}"));
+        let first_loaded = load_utf8_file_blocking(&first_canonical)
+            .unwrap_or_else(|error| panic!("failed to load first file: {error}"));
+        let second_loaded = load_utf8_file_blocking(&second_canonical)
+            .unwrap_or_else(|error| panic!("failed to load second file: {error}"));
+        let second_id = Rc::new(RefCell::new(None));
+        let second_id_for_window = Rc::clone(&second_id);
+        let (root, cx) = cx.add_window_view(move |window, cx| {
+            let mut root = UmarkRoot::new(window, cx);
+            let first_id = install_ready_test_document(
+                &mut root,
+                first,
+                first_canonical,
+                first_loaded,
+                true,
+                window,
+                cx,
+            );
+            let second_id = install_ready_test_document(
+                &mut root,
+                second,
+                second_canonical,
+                second_loaded,
+                false,
+                window,
+                cx,
+            );
+            root.enable_safe_termination_editing(cx)
+                .unwrap_or_else(|error| panic!("failed to enable safe editing: {error}"));
+            root.activate_tab(first_id, window, cx);
+            root.activate_tab(second_id, window, cx);
+            assert!(matches!(
+                root.sessions.get(&first_id).map(|session| &session.load_state),
+                Some(DocumentLoadState::Ready { session, .. })
+                    if matches!(session.persistence().state(), DocumentPersistenceState::Saving { .. })
+            ));
+
+            append_ready_test_document(&root, second_id, " blur-dirty", cx);
+            if let Some(DocumentLoadState::Ready { session, .. }) = root
+                .sessions
+                .get_mut(&second_id)
+                .map(|session| &mut session.load_state)
+            {
+                session.synchronize_document_dirty(cx);
+            }
+            root.autosave_tasks.clear();
+            root.recovery_debounce_tasks.clear();
+            root.handle_document_source_event(
+                second_id,
+                umark_source_editor::SourceEditorEvent::CompositionChanged,
+                window,
+                cx,
+            );
+            assert!(root.autosave_tasks.contains_key(&second_id));
+            assert!(root.recovery_debounce_tasks.contains_key(&second_id));
+            root.autosave_tasks.clear();
+            root.recovery_debounce_tasks.clear();
+            *second_id_for_window.borrow_mut() = Some(second_id);
+            root
+        });
+        cx.deactivate_window();
+        cx.update(|window, app| {
+            root.update(app, |root, cx| {
+                root.window_activation_changed(window, cx);
+            });
+        });
+        cx.run_until_parked();
+        let id = second_id
+            .borrow()
+            .unwrap_or_else(|| panic!("second session id missing"));
+        assert!(root.read_with(cx, |root, cx| matches!(
+            root.sessions.get(&id).map(|session| &session.load_state),
+            Some(DocumentLoadState::Ready { session, .. }) if !session.is_dirty(cx)
+        )));
+        let saved = std::fs::read_to_string(root_path.join("second.md"))
+            .unwrap_or_else(|error| panic!("failed to read blurred save: {error}"));
+        assert!(saved.ends_with(" blur-dirty"));
+        std::fs::remove_dir_all(root_path)
+            .unwrap_or_else(|error| panic!("failed to remove test directory: {error}"));
+    }
+
+    #[gpui::test]
+    fn autosave_rearms_while_save_is_active_and_after_native_review_cancel(
+        cx: &mut TestAppContext,
+    ) {
+        let root_path = scratch_directory("autosave-rearm");
+        std::fs::create_dir_all(&root_path)
+            .unwrap_or_else(|error| panic!("failed to create test directory: {error}"));
+        let file = root_path.join("rearm.md");
+        std::fs::write(&file, b"# rearm\n")
+            .unwrap_or_else(|error| panic!("failed to write test file: {error}"));
+        let canonical = std::fs::canonicalize(&file)
+            .unwrap_or_else(|error| panic!("failed to canonicalize test file: {error}"));
+        let loaded = load_utf8_file_blocking(&canonical)
+            .unwrap_or_else(|error| panic!("failed to load test file: {error}"));
+        let (root, cx) = cx.add_window_view(move |window, cx| {
+            let mut root = UmarkRoot::new(window, cx);
+            let id =
+                install_ready_test_document(&mut root, file, canonical, loaded, true, window, cx);
+            let document = root
+                .sessions
+                .get(&id)
+                .and_then(|session| match &session.load_state {
+                    DocumentLoadState::Ready { session, .. } => Some(session.document().clone()),
+                    DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+                })
+                .unwrap_or_else(|| panic!("Ready autosave test document missing"));
+            let (snapshot, save_point) = document
+                .update(cx, |document, _| document.snapshot_for_save())
+                .unwrap_or_else(|error| panic!("failed to capture active save: {error}"));
+            let ready = root
+                .sessions
+                .get_mut(&id)
+                .and_then(|session| match &mut session.load_state {
+                    DocumentLoadState::Ready { session, .. } => Some(session),
+                    DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+                })
+                .unwrap_or_else(|| panic!("Ready autosave persistence missing"));
+            ready.synchronize_document_dirty(cx);
+            let active_save = match ready
+                .persistence_mut()
+                .prepare_save(snapshot, save_point)
+                .unwrap_or_else(|error| panic!("failed to prepare active save: {error}"))
+            {
+                SavePreparation::Spawn(job) => job,
+                SavePreparation::PendingLatest { .. } => {
+                    panic!("first save unexpectedly became pending")
+                }
+            };
+            document.update(cx, |document, _| {
+                let at = Utf8Offset::new(document.len_bytes());
+                let selection = Selection::collapsed_at(at, AnchorBias::After);
+                let transaction = EditTransaction::try_new(
+                    [TextEdit::new(SourceSpan::empty_at(at), " latest")],
+                    selection,
+                    selection,
+                    EditKind::Insert,
+                    document.revision(),
+                )
+                .unwrap_or_else(|error| panic!("failed to build latest edit: {error}"));
+                document
+                    .apply_transaction(transaction)
+                    .unwrap_or_else(|error| panic!("failed to apply latest edit: {error}"));
+            });
+            let revision = document.read(cx).revision();
+            let intent = root
+                .durability
+                .prepare_debounced_autosave(id, revision)
+                .unwrap_or_else(|error| panic!("failed to prepare autosave intent: {error}"))
+                .unwrap_or_else(|| panic!("autosave intent was disabled"));
+            root.evaluate_autosave_intent(intent, window, cx);
+            assert!(root.autosave_tasks.contains_key(&id));
+            root.autosave_tasks.clear();
+            root.recovery_debounce_tasks.clear();
+            root.accept_save_completion(active_save.run(), window, cx);
+            assert!(root.autosave_tasks.contains_key(&id));
+            assert!(root.recovery_debounce_tasks.contains_key(&id));
+
+            root.begin_native_termination_review(cx)
+                .unwrap_or_else(|error| panic!("failed to begin native review: {error}"));
+            assert!(root.autosave_tasks.is_empty());
+            assert!(root.recovery_debounce_tasks.is_empty());
+            root.prepare_current_recovery_write(id, window, cx);
+            assert!(!root.durability.has_recovery_activity(id));
+            root.cancel_native_termination_review(window, cx);
+            assert!(root.autosave_tasks.contains_key(&id));
+            assert!(root.recovery_debounce_tasks.contains_key(&id));
+            root
+        });
+        assert_eq!(root.read_with(cx, |root, _| root.sessions.len()), 1);
+        std::fs::remove_dir_all(root_path)
+            .unwrap_or_else(|error| panic!("failed to remove test directory: {error}"));
+    }
+
+    #[gpui::test]
+    fn restored_and_toggled_autosave_preferences_rearm_dirty_file_sessions(
+        cx: &mut TestAppContext,
+    ) {
+        let root_path = scratch_directory("autosave-preference-rearm");
+        std::fs::create_dir_all(&root_path)
+            .unwrap_or_else(|error| panic!("failed to create test directory: {error}"));
+        let file = root_path.join("preferences.md");
+        std::fs::write(&file, b"# preferences\n")
+            .unwrap_or_else(|error| panic!("failed to write test file: {error}"));
+        let canonical = std::fs::canonicalize(&file)
+            .unwrap_or_else(|error| panic!("failed to canonicalize test file: {error}"));
+        let loaded = load_utf8_file_blocking(&canonical)
+            .unwrap_or_else(|error| panic!("failed to load test file: {error}"));
+        let (root, cx) = cx.add_window_view(move |window, cx| {
+            let mut root = UmarkRoot::new(window, cx);
+            let id =
+                install_ready_test_document(&mut root, file, canonical, loaded, true, window, cx);
+            root.autosave_tasks.clear();
+            let restored = PersistedApplicationStateV2 {
+                autosave: AutosavePreferences::try_new(true, 1_200)
+                    .unwrap_or_else(|error| panic!("invalid restored preferences: {error}")),
+                ..PersistedApplicationStateV2::default()
+            };
+            root.restore_application_state(restored, window, cx);
+            assert_eq!(root.autosave_preferences.delay_ms, 1_200);
+            assert!(root.autosave_tasks.contains_key(&id));
+
+            root.set_autosave_enabled(false, window, cx);
+            assert!(!root.autosave_preferences.enabled);
+            assert!(root.autosave_tasks.is_empty());
+            root.set_autosave_enabled(true, window, cx);
+            assert!(root.autosave_preferences.enabled);
+            assert!(root.autosave_tasks.contains_key(&id));
+            root
+        });
+        assert!(root.read_with(cx, |root, _| root.autosave_preferences.enabled));
+        std::fs::remove_dir_all(root_path)
+            .unwrap_or_else(|error| panic!("failed to remove test directory: {error}"));
+    }
+
+    #[test]
+    fn terminal_follow_up_failure_rearms_recovery_against_last_successful_revision() {
+        let successful_with_follow_up =
+            persistence_reschedule_after_completion(true, true, true, false);
+        assert_eq!(
+            successful_with_follow_up,
+            PersistenceReschedule {
+                autosave: false,
+                recovery: false,
+            }
+        );
+        let terminal_failure = persistence_reschedule_after_completion(false, false, true, false);
+        assert_eq!(
+            terminal_failure,
+            PersistenceReschedule {
+                autosave: false,
+                recovery: true,
+            }
+        );
+    }
+
+    #[test]
+    fn autosave_pauses_after_conflict_or_save_failure_instead_of_blind_retry() {
+        let session_id = DocumentSessionId::try_new(77)
+            .unwrap_or_else(|error| panic!("invalid test session id: {error}"));
+        let conflict = DocumentPersistenceState::Conflict {
+            disk_revision: None,
+        };
+        let failed = DocumentPersistenceState::SaveFailed {
+            error: Arc::new(DocumentSaveError::SaveAsRequired { session_id }),
+        };
+        assert_eq!(
+            autosave_disposition(true, true, false, &conflict, false),
+            AutosaveDisposition::Pause
+        );
+        assert_eq!(
+            autosave_disposition(true, true, false, &failed, false),
+            AutosaveDisposition::Pause
+        );
+        assert_eq!(
+            autosave_disposition(true, true, false, &DocumentPersistenceState::Dirty, false,),
+            AutosaveDisposition::StartSave
+        );
+        assert_eq!(
+            autosave_disposition(false, true, false, &DocumentPersistenceState::Dirty, false,),
+            AutosaveDisposition::Pause,
+            "Untitled documents rely on Recovery until explicit Save As"
+        );
+    }
+
+    #[gpui::test]
+    fn confirmed_disk_reload_cancels_timers_and_exact_cleans_recovery(cx: &mut TestAppContext) {
+        let root_path = scratch_directory("reload-recovery-cleanup");
+        std::fs::create_dir_all(&root_path)
+            .unwrap_or_else(|error| panic!("failed to create test directory: {error}"));
+        let file = root_path.join("reload.md");
+        std::fs::write(&file, b"# disk\n")
+            .unwrap_or_else(|error| panic!("failed to write test file: {error}"));
+        let canonical = std::fs::canonicalize(&file)
+            .unwrap_or_else(|error| panic!("failed to canonicalize test file: {error}"));
+        let loaded = load_utf8_file_blocking(&canonical)
+            .unwrap_or_else(|error| panic!("failed to load initial test file: {error}"));
+        let reloaded = load_utf8_file_blocking(&canonical)
+            .unwrap_or_else(|error| panic!("failed to load replacement test file: {error}"));
+        let recovery_directory = root_path.join(".umark-test-recovery");
+        let (root, cx) = cx.add_window_view(move |window, cx| {
+            let mut root = UmarkRoot::new(window, cx);
+            let id = install_ready_test_document(
+                &mut root,
+                file,
+                canonical.clone(),
+                loaded,
+                true,
+                window,
+                cx,
+            );
+            let (document, source_revision) = root
+                .sessions
+                .get(&id)
+                .and_then(|session| match &session.load_state {
+                    DocumentLoadState::Ready { session, .. } => Some((
+                        session.document().clone(),
+                        session.persistence().file_revision(),
+                    )),
+                    DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+                })
+                .unwrap_or_else(|| panic!("Ready reload test document missing"));
+            let snapshot = document
+                .read(cx)
+                .committed_snapshot()
+                .unwrap_or_else(|error| panic!("failed to capture Recovery snapshot: {error}"));
+            let write = root
+                .durability
+                .prepare_recovery_write(id, snapshot, Some(canonical), source_revision)
+                .unwrap_or_else(|error| panic!("failed to prepare Recovery write: {error}"))
+                .into_job()
+                .unwrap_or_else(|| panic!("Recovery write was not runnable"));
+            let accepted = root.durability.accept_recovery(write.run());
+            assert!(accepted.error.is_none());
+
+            root.schedule_debounced_autosave(id, window, cx);
+            root.schedule_debounced_recovery(id, window, cx);
+            assert!(root.autosave_tasks.contains_key(&id));
+            assert!(root.recovery_debounce_tasks.contains_key(&id));
+
+            let generation = 1;
+            root.conflict_reload_generation = generation;
+            root.conflict_reload_requests.insert(id, generation);
+            root.accept_conflict_reload(id, generation, Ok(reloaded), window, cx);
+            assert!(!root.autosave_tasks.contains_key(&id));
+            assert!(!root.recovery_debounce_tasks.contains_key(&id));
+            root
+        });
+        cx.run_until_parked();
+        assert_eq!(root.read_with(cx, |root, _| root.sessions.len()), 1);
+        assert!(
+            RecoveryStore::new(recovery_directory)
+                .list_blocking()
+                .unwrap_or_else(|error| panic!("failed to list Recovery store: {error}"))
+                .is_empty()
+        );
+        std::fs::remove_dir_all(root_path)
+            .unwrap_or_else(|error| panic!("failed to remove test directory: {error}"));
+    }
+
+    #[gpui::test]
+    fn save_as_with_a_newer_edit_rearms_path_associated_recovery(cx: &mut TestAppContext) {
+        let root_path = scratch_directory("save-as-recovery-rearm");
+        std::fs::create_dir_all(&root_path)
+            .unwrap_or_else(|error| panic!("failed to create test directory: {error}"));
+        let recovery_directory = root_path.join("recovery");
+        let target = root_path.join("saved.md");
+        let target_for_window = target.clone();
+        let (root, cx) = cx.add_window_view(move |window, cx| {
+            let mut root = UmarkRoot::new(window, cx);
+            root.configure_recovery_directory(recovery_directory, cx)
+                .unwrap_or_else(|error| panic!("failed to configure Recovery: {error}"));
+            let recovery_id = root
+                .allocate_session_recovery_id()
+                .unwrap_or_else(|error| panic!("failed to allocate Recovery identity: {error}"));
+            let id = root
+                .install_pathless_document(recovery_id, DocumentBuffer::new(), None, window, cx)
+                .unwrap_or_else(|| panic!("failed to install Untitled session"));
+            let document = root
+                .sessions
+                .get(&id)
+                .and_then(|session| match &session.load_state {
+                    DocumentLoadState::Ready { session, .. } => Some(session.document().clone()),
+                    DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+                })
+                .unwrap_or_else(|| panic!("Untitled document missing"));
+            document.update(cx, |document, _| {
+                let at = Utf8Offset::new(0);
+                let selection = Selection::collapsed_at(at, AnchorBias::After);
+                let transaction = EditTransaction::try_new(
+                    [TextEdit::new(SourceSpan::empty_at(at), "v1")],
+                    selection,
+                    selection,
+                    EditKind::Insert,
+                    document.revision(),
+                )
+                .unwrap_or_else(|error| panic!("failed to build first edit: {error}"));
+                document
+                    .apply_transaction(transaction)
+                    .unwrap_or_else(|error| panic!("failed to apply first edit: {error}"));
+            });
+            let (snapshot, save_point) = document
+                .update(cx, |document, _| document.snapshot_for_save())
+                .unwrap_or_else(|error| panic!("failed to capture Save As candidate: {error}"));
+            let staged = PreparedSaveAsTarget {
+                display_path: target_for_window.clone(),
+                canonical_path: target_for_window.clone(),
+                precondition: SavePrecondition::Missing,
+            };
+            root.save_targets
+                .reserve(id, staged.clone())
+                .unwrap_or_else(|owner| panic!("Save As target owned by session {}", owner.get()));
+            let save_job = root
+                .sessions
+                .get_mut(&id)
+                .and_then(|session| match &mut session.load_state {
+                    DocumentLoadState::Ready { session, .. } => Some(session),
+                    DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+                })
+                .unwrap_or_else(|| panic!("Untitled persistence missing"))
+                .persistence_mut()
+                .prepare_save_to(
+                    snapshot,
+                    save_point,
+                    staged.canonical_path,
+                    staged.precondition,
+                )
+                .unwrap_or_else(|error| panic!("failed to prepare Save As: {error}"))
+                .into_job()
+                .unwrap_or_else(|| panic!("Save As unexpectedly became pending"));
+            document.update(cx, |document, _| {
+                let at = Utf8Offset::new(document.len_bytes());
+                let selection = Selection::collapsed_at(at, AnchorBias::After);
+                let transaction = EditTransaction::try_new(
+                    [TextEdit::new(SourceSpan::empty_at(at), " v2")],
+                    selection,
+                    selection,
+                    EditKind::Insert,
+                    document.revision(),
+                )
+                .unwrap_or_else(|error| panic!("failed to build newer edit: {error}"));
+                document
+                    .apply_transaction(transaction)
+                    .unwrap_or_else(|error| panic!("failed to apply newer edit: {error}"));
+            });
+            root.accept_save_completion(save_job.run(), window, cx);
+            let descriptor = root
+                .tabs
+                .descriptor(id)
+                .unwrap_or_else(|| panic!("retargeted tab missing"));
+            assert_eq!(
+                descriptor.canonical_path(),
+                Some(target_for_window.as_path())
+            );
+            let ready = root
+                .sessions
+                .get(&id)
+                .and_then(|session| match &session.load_state {
+                    DocumentLoadState::Ready { session, .. } => Some(session),
+                    DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+                })
+                .unwrap_or_else(|| panic!("retargeted Ready session missing"));
+            assert!(ready.persistence().file_revision().is_some());
+            assert!(ready.is_dirty(cx));
+            assert!(root.autosave_tasks.contains_key(&id));
+            assert!(root.recovery_debounce_tasks.contains_key(&id));
+            root
+        });
+        assert_eq!(
+            std::fs::read_to_string(&target)
+                .unwrap_or_else(|error| panic!("failed to read Save As target: {error}")),
+            "v1"
+        );
+        assert_eq!(root.read_with(cx, |root, _| root.sessions.len()), 1);
+        std::fs::remove_dir_all(root_path)
+            .unwrap_or_else(|error| panic!("failed to remove test directory: {error}"));
     }
 
     #[gpui::test]
@@ -6332,80 +9320,82 @@ mod tests {
             root
         });
 
-        root.update(cx, |root, cx| {
-            assert_eq!(
-                root.safe_termination_availability(),
-                SafeTerminationAvailability::Unavailable
-            );
-            assert!(root.sessions.values().all(|session| {
-                matches!(
-                    &session.load_state,
-                    DocumentLoadState::Ready { session, .. }
-                        if session.editing_mode()
-                            == RealFileEditingMode::ReadOnlySafeTerminationUnavailable
-                            && session.source_editor().read(cx).is_read_only()
-                )
-            }));
-            let snapshot = root
-                .begin_native_termination_review(cx)
-                .unwrap_or_else(|error| panic!("termination review failed: {error}"));
-            assert_eq!(snapshot.documents.len(), 2);
-            assert!(
-                snapshot
-                    .documents
-                    .iter()
-                    .all(|document| document.state == TerminationDocumentState::Clean)
-            );
-            assert!(matches!(
-                root.enable_safe_termination_editing(cx),
-                Err(TerminationControlError::NativeTerminationReviewActive)
-            ));
-            assert!(root.sessions.values().all(|session| {
-                matches!(
-                    &session.load_state,
-                    DocumentLoadState::Ready { session, .. }
-                        if session.editing_mode()
-                            == RealFileEditingMode::SuspendedForTerminationReview
-                            && session.source_editor().read(cx).is_read_only()
-                )
-            }));
-            root.cancel_native_termination_review(cx);
-            assert!(root.sessions.values().all(|session| {
-                matches!(
-                    &session.load_state,
-                    DocumentLoadState::Ready { session, .. }
-                        if session.editing_mode()
-                            == RealFileEditingMode::ReadOnlySafeTerminationUnavailable
-                            && session.source_editor().read(cx).is_read_only()
-                )
-            }));
+        cx.update(|window, app| {
+            root.update(app, |root, cx| {
+                assert_eq!(
+                    root.safe_termination_availability(),
+                    SafeTerminationAvailability::Unavailable
+                );
+                assert!(root.sessions.values().all(|session| {
+                    matches!(
+                        &session.load_state,
+                        DocumentLoadState::Ready { session, .. }
+                            if session.editing_mode()
+                                == RealFileEditingMode::ReadOnlySafeTerminationUnavailable
+                                && session.source_editor().read(cx).is_read_only()
+                    )
+                }));
+                let snapshot = root
+                    .begin_native_termination_review(cx)
+                    .unwrap_or_else(|error| panic!("termination review failed: {error}"));
+                assert_eq!(snapshot.documents.len(), 2);
+                assert!(
+                    snapshot
+                        .documents
+                        .iter()
+                        .all(|document| document.state == TerminationDocumentState::Clean)
+                );
+                assert!(matches!(
+                    root.enable_safe_termination_editing(cx),
+                    Err(TerminationControlError::NativeTerminationReviewActive)
+                ));
+                assert!(root.sessions.values().all(|session| {
+                    matches!(
+                        &session.load_state,
+                        DocumentLoadState::Ready { session, .. }
+                            if session.editing_mode()
+                                == RealFileEditingMode::SuspendedForTerminationReview
+                                && session.source_editor().read(cx).is_read_only()
+                    )
+                }));
+                root.cancel_native_termination_review(window, cx);
+                assert!(root.sessions.values().all(|session| {
+                    matches!(
+                        &session.load_state,
+                        DocumentLoadState::Ready { session, .. }
+                            if session.editing_mode()
+                                == RealFileEditingMode::ReadOnlySafeTerminationUnavailable
+                                && session.source_editor().read(cx).is_read_only()
+                    )
+                }));
 
-            root.enable_safe_termination_editing(cx)
-                .unwrap_or_else(|error| panic!("failed to enable safe editing: {error}"));
-            assert_eq!(
-                root.safe_termination_availability(),
-                SafeTerminationAvailability::Available
-            );
-            assert!(root.sessions.values().all(|session| {
-                matches!(
-                    &session.load_state,
-                    DocumentLoadState::Ready { session, .. }
-                        if session.editing_mode() == RealFileEditingMode::Editable
-                            && !session.source_editor().read(cx).is_read_only()
-                )
-            }));
-            assert!(matches!(
-                root.enable_safe_termination_editing(cx),
-                Err(TerminationControlError::SafeTerminationAlreadyAvailable)
-            ));
-            root.disable_safe_termination_editing(
-                String::from("termination coordinator detached"),
-                cx,
-            );
-            assert!(matches!(
-                root.enable_safe_termination_editing(cx),
-                Err(TerminationControlError::SafeTerminationPermanentlyUnavailable)
-            ));
+                root.enable_safe_termination_editing(cx)
+                    .unwrap_or_else(|error| panic!("failed to enable safe editing: {error}"));
+                assert_eq!(
+                    root.safe_termination_availability(),
+                    SafeTerminationAvailability::Available
+                );
+                assert!(root.sessions.values().all(|session| {
+                    matches!(
+                        &session.load_state,
+                        DocumentLoadState::Ready { session, .. }
+                            if session.editing_mode() == RealFileEditingMode::Editable
+                                && !session.source_editor().read(cx).is_read_only()
+                    )
+                }));
+                assert!(matches!(
+                    root.enable_safe_termination_editing(cx),
+                    Err(TerminationControlError::SafeTerminationAlreadyAvailable)
+                ));
+                root.disable_safe_termination_editing(
+                    String::from("termination coordinator detached"),
+                    cx,
+                );
+                assert!(matches!(
+                    root.enable_safe_termination_editing(cx),
+                    Err(TerminationControlError::SafeTerminationPermanentlyUnavailable)
+                ));
+            });
         });
         std::fs::remove_dir_all(root_path)
             .unwrap_or_else(|error| panic!("failed to remove test directory: {error}"));
@@ -6428,10 +9418,10 @@ mod tests {
         let missing_path = root_path.join("missing-session.md");
         let (root, cx) = cx.add_window_view(move |window, cx| {
             let mut root = UmarkRoot::new(window, cx);
-            root.enable_safe_termination_editing(cx)
-                .unwrap_or_else(|error| panic!("failed to enable test gate: {error}"));
             let dirty_id =
                 install_ready_test_document(&mut root, file, canonical, loaded, true, window, cx);
+            root.enable_safe_termination_editing(cx)
+                .unwrap_or_else(|error| panic!("failed to enable test gate: {error}"));
             let snapshot = root
                 .termination_snapshot(cx)
                 .unwrap_or_else(|error| panic!("dirty termination snapshot failed: {error}"));
@@ -6495,6 +9485,281 @@ mod tests {
     }
 
     #[gpui::test]
+    fn unavailable_recovery_keeps_real_files_ready_read_only_and_cleanly_closable(
+        cx: &mut TestAppContext,
+    ) {
+        let root_path = scratch_directory("recovery-unavailable-read-only");
+        std::fs::create_dir_all(&root_path)
+            .unwrap_or_else(|error| panic!("failed to create test directory: {error}"));
+        let file = root_path.join("read-only.md");
+        std::fs::write(&file, b"# still visible\n")
+            .unwrap_or_else(|error| panic!("failed to write test file: {error}"));
+        let canonical = std::fs::canonicalize(&file)
+            .unwrap_or_else(|error| panic!("failed to canonicalize test file: {error}"));
+        let loaded = load_utf8_file_blocking(&canonical)
+            .unwrap_or_else(|error| panic!("failed to load test file: {error}"));
+        let (root, cx) = cx.add_window_view(move |window, cx| {
+            let mut root = UmarkRoot::new(window, cx);
+            assert!(!root.durability.is_configured());
+            let outcome = root
+                .tabs
+                .open_or_focus(file, canonical.clone())
+                .unwrap_or_else(|error| panic!("failed to create test tab: {error}"));
+            let ticket = match root
+                .load_coordinator
+                .as_mut()
+                .unwrap_or_else(|| panic!("test shell has no load coordinator"))
+                .prepare(outcome.id, canonical)
+                .unwrap_or_else(|error| panic!("failed to prepare test load: {error}"))
+            {
+                DocumentLoadPreparation::Spawn(ticket) => ticket,
+                DocumentLoadPreparation::Coalesced(_) => {
+                    panic!("test load unexpectedly coalesced")
+                }
+            };
+            let descriptor = root
+                .tabs
+                .descriptor(outcome.id)
+                .cloned()
+                .unwrap_or_else(|| panic!("test tab descriptor missing"));
+            root.sessions.insert(
+                outcome.id,
+                UiDocumentSession::loading(descriptor, ticket.clone())
+                    .unwrap_or_else(|error| panic!("failed to create test UI session: {error}")),
+            );
+            root.accept_document_load(ticket, Ok(loaded), window, cx);
+            let ready = root
+                .sessions
+                .get(&outcome.id)
+                .and_then(|session| match &session.load_state {
+                    DocumentLoadState::Ready { session, .. } => Some(session),
+                    DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+                })
+                .unwrap_or_else(|| panic!("file did not become Ready without Recovery"));
+            assert!(ready.source_editor().read(cx).is_read_only());
+            assert!(!ready.is_dirty(cx));
+            assert!(!root.durability.has_session(outcome.id));
+            assert!(!root.start_document_save(
+                outcome.id,
+                None,
+                DocumentSaveOrigin::User,
+                window,
+                cx,
+            ));
+            root.begin_native_termination_review(cx)
+                .unwrap_or_else(|error| panic!("clean termination review failed: {error}"));
+            let recovery = root.prepare_recovery_for_native_termination(
+                NativeTerminationRecoveryIntent::EnsureDurable,
+                window,
+                cx,
+            );
+            assert!(recovery.is_ok());
+            root.cancel_native_termination_review(window, cx);
+
+            let document = root
+                .sessions
+                .get(&outcome.id)
+                .and_then(|session| match &session.load_state {
+                    DocumentLoadState::Ready { session, .. } => Some(session.document().clone()),
+                    DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+                })
+                .unwrap_or_else(|| panic!("read-only test document disappeared"));
+            document.update(cx, |document, _| {
+                let at = Utf8Offset::new(document.len_bytes());
+                let selection = Selection::collapsed_at(at, AnchorBias::After);
+                let transaction = EditTransaction::try_new(
+                    [TextEdit::new(SourceSpan::empty_at(at), " synthetic-dirty")],
+                    selection,
+                    selection,
+                    EditKind::Insert,
+                    document.revision(),
+                )
+                .unwrap_or_else(|error| panic!("failed to build synthetic dirty edit: {error}"));
+                document
+                    .apply_transaction(transaction)
+                    .unwrap_or_else(|error| {
+                        panic!("failed to apply synthetic dirty edit: {error}")
+                    });
+            });
+            root.begin_native_termination_review(cx)
+                .unwrap_or_else(|error| panic!("dirty termination review failed: {error}"));
+            assert!(matches!(
+                root.prepare_recovery_for_native_termination(
+                    NativeTerminationRecoveryIntent::EnsureDurable,
+                    window,
+                    cx,
+                ),
+                Err(TerminationRecoveryError::RuntimeNotConfigured)
+            ));
+            root.cancel_native_termination_review(window, cx);
+            root.force_close_tab(outcome.id, window, cx);
+            assert!(root.tabs.descriptor(outcome.id).is_some());
+
+            let (_, save_point) = document
+                .update(cx, |document, _| document.snapshot_for_save())
+                .unwrap_or_else(|error| panic!("failed to snapshot synthetic dirty edit: {error}"));
+            document
+                .update(cx, |document, _| document.acknowledge_saved(&save_point))
+                .unwrap_or_else(|error| panic!("failed to acknowledge synthetic save: {error}"));
+            root.force_close_tab(outcome.id, window, cx);
+            assert!(root.tabs.is_empty());
+            assert!(root.sessions.is_empty());
+            assert!(root.closing_recovery_sessions.is_empty());
+            root
+        });
+        assert_eq!(root.read_with(cx, |root, _| root.tabs.len()), 0);
+        std::fs::remove_dir_all(root_path)
+            .unwrap_or_else(|error| panic!("failed to remove test directory: {error}"));
+    }
+
+    #[gpui::test]
+    fn recovery_storage_must_pass_background_probe_before_editing_unlocks(cx: &mut TestAppContext) {
+        let root_path = scratch_directory("recovery-validation-gate");
+        std::fs::create_dir_all(&root_path)
+            .unwrap_or_else(|error| panic!("failed to create test directory: {error}"));
+        let document_path = root_path.join("visible.md");
+        std::fs::write(&document_path, b"# visible read-only\n")
+            .unwrap_or_else(|error| panic!("failed to write test document: {error}"));
+        let canonical = std::fs::canonicalize(&document_path)
+            .unwrap_or_else(|error| panic!("failed to canonicalize test document: {error}"));
+        let loaded = load_utf8_file_blocking(&canonical)
+            .unwrap_or_else(|error| panic!("failed to load test document: {error}"));
+        let invalid_recovery_root = root_path.join("recovery-is-a-file");
+        std::fs::write(&invalid_recovery_root, b"not a directory")
+            .unwrap_or_else(|error| panic!("failed to create invalid Recovery root: {error}"));
+        let recovery_root_for_repair = invalid_recovery_root.clone();
+        let (root, cx) = cx.add_window_view(move |window, cx| {
+            let mut root = UmarkRoot::new(window, cx);
+            root.configure_recovery_directory(invalid_recovery_root, cx)
+                .unwrap_or_else(|error| panic!("failed to configure Recovery path: {error}"));
+            let id = accept_loaded_test_document(
+                &mut root,
+                document_path,
+                canonical,
+                loaded,
+                window,
+                cx,
+            );
+            root.enable_safe_termination_editing(cx)
+                .unwrap_or_else(|error| panic!("failed to request safe editing: {error}"));
+            assert_eq!(
+                root.safe_termination_gate_state,
+                SafeTerminationGateState::RecoveryValidationPending
+            );
+            assert_eq!(
+                root.safe_termination_availability(),
+                SafeTerminationAvailability::Unavailable
+            );
+            assert!(matches!(
+                root.sessions.get(&id).map(|session| &session.load_state),
+                Some(DocumentLoadState::Ready { session, .. })
+                    if session.source_editor().read(cx).is_read_only()
+            ));
+            root.start_recovery_scan(window, cx)
+                .unwrap_or_else(|error| panic!("failed to start Recovery probe: {error}"));
+            root
+        });
+        cx.run_until_parked();
+        assert!(root.read_with(cx, |root, cx| {
+            root.safe_termination_gate_state == SafeTerminationGateState::RecoveryValidationFailed
+                && root.safe_termination_availability() == SafeTerminationAvailability::Unavailable
+                && root
+                    .sessions
+                    .values()
+                    .all(|session| match &session.load_state {
+                        DocumentLoadState::Ready { session, .. } => {
+                            session.source_editor().read(cx).is_read_only()
+                        }
+                        DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => true,
+                    })
+                && root
+                    .last_shell_error
+                    .as_deref()
+                    .is_some_and(|message| message.contains("storage validation failed"))
+        }));
+        std::fs::remove_file(&recovery_root_for_repair)
+            .unwrap_or_else(|error| panic!("failed to repair Recovery root: {error}"));
+        cx.update(|window, app| {
+            root.update(app, |root, cx| {
+                root.start_recovery_scan(window, cx)
+                    .unwrap_or_else(|error| panic!("failed to retry Recovery probe: {error}"));
+            });
+        });
+        cx.run_until_parked();
+        assert!(root.read_with(cx, |root, cx| {
+            root.safe_termination_gate_state == SafeTerminationGateState::Enabled
+                && root.safe_termination_availability() == SafeTerminationAvailability::Available
+                && root
+                    .sessions
+                    .values()
+                    .all(|session| match &session.load_state {
+                        DocumentLoadState::Ready { session, .. } => {
+                            !session.source_editor().read(cx).is_read_only()
+                        }
+                        DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => true,
+                    })
+        }));
+        std::fs::remove_dir_all(root_path)
+            .unwrap_or_else(|error| panic!("failed to remove test directory: {error}"));
+    }
+
+    #[gpui::test]
+    fn successful_background_recovery_probe_opens_a_pending_editing_gate(cx: &mut TestAppContext) {
+        let root_path = scratch_directory("recovery-validation-success");
+        std::fs::create_dir_all(&root_path)
+            .unwrap_or_else(|error| panic!("failed to create test directory: {error}"));
+        let document_path = root_path.join("editable-after-probe.md");
+        std::fs::write(&document_path, b"# probe first\n")
+            .unwrap_or_else(|error| panic!("failed to write test document: {error}"));
+        let canonical = std::fs::canonicalize(&document_path)
+            .unwrap_or_else(|error| panic!("failed to canonicalize test document: {error}"));
+        let loaded = load_utf8_file_blocking(&canonical)
+            .unwrap_or_else(|error| panic!("failed to load test document: {error}"));
+        let recovery_root = root_path.join("new-recovery-root");
+        let recovery_root_for_assert = recovery_root.clone();
+        let (root, cx) = cx.add_window_view(move |window, cx| {
+            let mut root = UmarkRoot::new(window, cx);
+            root.configure_recovery_directory(recovery_root, cx)
+                .unwrap_or_else(|error| panic!("failed to configure Recovery path: {error}"));
+            let id = accept_loaded_test_document(
+                &mut root,
+                document_path,
+                canonical,
+                loaded,
+                window,
+                cx,
+            );
+            root.enable_safe_termination_editing(cx)
+                .unwrap_or_else(|error| panic!("failed to request safe editing: {error}"));
+            assert!(matches!(
+                root.sessions.get(&id).map(|session| &session.load_state),
+                Some(DocumentLoadState::Ready { session, .. })
+                    if session.source_editor().read(cx).is_read_only()
+            ));
+            root.start_recovery_scan(window, cx)
+                .unwrap_or_else(|error| panic!("failed to start Recovery probe: {error}"));
+            root
+        });
+        cx.run_until_parked();
+        assert!(root.read_with(cx, |root, cx| {
+            root.safe_termination_gate_state == SafeTerminationGateState::Enabled
+                && root.safe_termination_availability() == SafeTerminationAvailability::Available
+                && root
+                    .sessions
+                    .values()
+                    .all(|session| match &session.load_state {
+                        DocumentLoadState::Ready { session, .. } => {
+                            !session.source_editor().read(cx).is_read_only()
+                        }
+                        DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => true,
+                    })
+        }));
+        assert!(recovery_root_for_assert.is_dir());
+        std::fs::remove_dir_all(root_path)
+            .unwrap_or_else(|error| panic!("failed to remove test directory: {error}"));
+    }
+
+    #[gpui::test]
     fn native_termination_fails_closed_without_freezing_active_ime_composition(
         cx: &mut TestAppContext,
     ) {
@@ -6541,34 +9806,36 @@ mod tests {
             root
         });
 
-        root.update(cx, |root, cx| {
-            let id = root
-                .tabs
-                .active()
-                .unwrap_or_else(|| panic!("composition document is not active"));
-            assert!(matches!(
-                root.termination_snapshot(cx),
-                Err(TerminationControlError::CompositionInProgress { session_id })
-                    if session_id == id
-            ));
-            assert!(matches!(
-                root.begin_native_termination_review(cx),
-                Err(TerminationControlError::CompositionInProgress { session_id })
-                    if session_id == id
-            ));
-            assert!(!root.native_termination_review_active);
-            let ready = root
-                .sessions
-                .get(&id)
-                .and_then(|session| match &session.load_state {
-                    DocumentLoadState::Ready { session, .. } => Some(session),
-                    DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
-                })
-                .unwrap_or_else(|| panic!("Ready composition session missing after denial"));
-            assert_eq!(ready.editing_mode(), RealFileEditingMode::Editable);
-            ready.document().read_with(cx, |document, _| {
-                assert!(document.composition().is_some());
-                assert!(document.materialize_text().ends_with('中'));
+        cx.update(|_window, app| {
+            root.update(app, |root, cx| {
+                let id = root
+                    .tabs
+                    .active()
+                    .unwrap_or_else(|| panic!("composition document is not active"));
+                assert!(matches!(
+                    root.termination_snapshot(cx),
+                    Err(TerminationControlError::CompositionInProgress { session_id })
+                        if session_id == id
+                ));
+                assert!(matches!(
+                    root.begin_native_termination_review(cx),
+                    Err(TerminationControlError::CompositionInProgress { session_id })
+                        if session_id == id
+                ));
+                assert!(!root.native_termination_review_active);
+                let ready = root
+                    .sessions
+                    .get(&id)
+                    .and_then(|session| match &session.load_state {
+                        DocumentLoadState::Ready { session, .. } => Some(session),
+                        DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+                    })
+                    .unwrap_or_else(|| panic!("Ready composition session missing after denial"));
+                assert_eq!(ready.editing_mode(), RealFileEditingMode::Editable);
+                ready.document().read_with(cx, |document, _| {
+                    assert!(document.composition().is_some());
+                    assert!(document.materialize_text().ends_with('中'));
+                });
             });
         });
         cx.update(|window, app| {
@@ -6617,10 +9884,10 @@ mod tests {
         let save_job_for_window = Rc::clone(&save_job);
         let (root, cx) = cx.add_window_view(move |window, cx| {
             let mut root = UmarkRoot::new(window, cx);
-            root.enable_safe_termination_editing(cx)
-                .unwrap_or_else(|error| panic!("failed to enable editing gate: {error}"));
             let id =
                 install_ready_test_document(&mut root, file, canonical, loaded, false, window, cx);
+            root.enable_safe_termination_editing(cx)
+                .unwrap_or_else(|error| panic!("failed to enable editing gate: {error}"));
             let document = root
                 .sessions
                 .get(&id)
@@ -6760,7 +10027,7 @@ mod tests {
                 root.present_next_deferred_conflict(window, cx),
                 Err(TerminationControlError::NativeTerminationReviewActive)
             ));
-            root.cancel_native_termination_review(cx);
+            root.cancel_native_termination_review(window, cx);
             assert_eq!(root.next_deferred_conflict_in_tab_order(), Some(first));
             assert_eq!(
                 conflict_queue_continuation(&Ok::<usize, ()>(0)),
@@ -6986,7 +10253,7 @@ mod tests {
                 0
             );
             assert!(root.save_as_interaction.is_none());
-            root.cancel_native_termination_review(cx);
+            root.cancel_native_termination_review(window, cx);
             root.accept_save_as_target_inspection(
                 ticket,
                 Ok(PreparedSaveAsTarget {
@@ -7040,9 +10307,9 @@ mod tests {
             .unwrap_or_else(|error| panic!("failed to load test document: {error}"));
         let (root, cx) = cx.add_window_view(move |window, cx| {
             let mut root = UmarkRoot::new(window, cx);
+            install_ready_test_document(&mut root, file, canonical, loaded, true, window, cx);
             root.enable_safe_termination_editing(cx)
                 .unwrap_or_else(|error| panic!("failed to enable test gate: {error}"));
-            install_ready_test_document(&mut root, file, canonical, loaded, true, window, cx);
             root
         });
         let id = root
@@ -7239,23 +10506,65 @@ mod tests {
             root
         });
 
-        root.update(cx, |root, cx| {
-            let id = root
-                .tabs
-                .active()
-                .unwrap_or_else(|| panic!("test document is not active"));
-            let document = root
-                .sessions
-                .get(&id)
-                .and_then(|session| match &session.load_state {
-                    DocumentLoadState::Ready { session, .. } => Some(session.document().clone()),
-                    DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
-                })
-                .unwrap_or_else(|| panic!("Ready test document missing"));
-            let (active_snapshot, active_point) = document
-                .update(cx, |document, _| document.snapshot_for_save())
-                .unwrap_or_else(|error| panic!("failed to capture active save: {error}"));
-            let active_job = {
+        cx.update(|window, app| {
+            root.update(app, |root, cx| {
+                let id = root
+                    .tabs
+                    .active()
+                    .unwrap_or_else(|| panic!("test document is not active"));
+                let document = root
+                    .sessions
+                    .get(&id)
+                    .and_then(|session| match &session.load_state {
+                        DocumentLoadState::Ready { session, .. } => {
+                            Some(session.document().clone())
+                        }
+                        DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+                    })
+                    .unwrap_or_else(|| panic!("Ready test document missing"));
+                let (active_snapshot, active_point) = document
+                    .update(cx, |document, _| document.snapshot_for_save())
+                    .unwrap_or_else(|error| panic!("failed to capture active save: {error}"));
+                let active_job = {
+                    let ready =
+                        root.sessions
+                            .get_mut(&id)
+                            .and_then(|session| match &mut session.load_state {
+                                DocumentLoadState::Ready { session, .. } => Some(session),
+                                DocumentLoadState::Loading(_)
+                                | DocumentLoadState::Failed { .. } => None,
+                            })
+                            .unwrap_or_else(|| panic!("Ready test persistence missing"));
+                    match ready
+                        .persistence_mut()
+                        .prepare_save(active_snapshot, active_point)
+                        .unwrap_or_else(|error| panic!("failed to prepare active save: {error}"))
+                    {
+                        SavePreparation::Spawn(job) => job,
+                        SavePreparation::PendingLatest { .. } => {
+                            panic!("first save unexpectedly became pending")
+                        }
+                    }
+                };
+
+                document.update(cx, |document, _| {
+                    let at = Utf8Offset::new(document.len_bytes());
+                    let selection = Selection::collapsed_at(at, AnchorBias::After);
+                    let transaction = EditTransaction::try_new(
+                        [TextEdit::new(SourceSpan::empty_at(at), " latest")],
+                        selection,
+                        selection,
+                        EditKind::Insert,
+                        document.revision(),
+                    )
+                    .unwrap_or_else(|error| panic!("failed to build latest edit: {error}"));
+                    document
+                        .apply_transaction(transaction)
+                        .unwrap_or_else(|error| panic!("failed to apply latest edit: {error}"));
+                });
+                let (pending_snapshot, pending_point) = document
+                    .update(cx, |document, _| document.snapshot_for_save())
+                    .unwrap_or_else(|error| panic!("failed to capture pending save: {error}"));
                 let ready = root
                     .sessions
                     .get_mut(&id)
@@ -7264,113 +10573,76 @@ mod tests {
                         DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
                     })
                     .unwrap_or_else(|| panic!("Ready test persistence missing"));
-                match ready
-                    .persistence_mut()
-                    .prepare_save(active_snapshot, active_point)
-                    .unwrap_or_else(|error| panic!("failed to prepare active save: {error}"))
-                {
-                    SavePreparation::Spawn(job) => job,
-                    SavePreparation::PendingLatest { .. } => {
-                        panic!("first save unexpectedly became pending")
-                    }
-                }
-            };
+                assert!(matches!(
+                    ready
+                        .persistence_mut()
+                        .prepare_save(pending_snapshot, pending_point),
+                    Ok(SavePreparation::PendingLatest { .. })
+                ));
+                assert!(ready.persistence().has_pending_latest());
 
-            document.update(cx, |document, _| {
-                let at = Utf8Offset::new(document.len_bytes());
-                let selection = Selection::collapsed_at(at, AnchorBias::After);
-                let transaction = EditTransaction::try_new(
-                    [TextEdit::new(SourceSpan::empty_at(at), " latest")],
-                    selection,
-                    selection,
-                    EditKind::Insert,
-                    document.revision(),
-                )
-                .unwrap_or_else(|error| panic!("failed to build latest edit: {error}"));
+                root.begin_native_termination_review(cx)
+                    .unwrap_or_else(|error| panic!("termination review failed: {error}"));
+                let ready = root
+                    .sessions
+                    .get(&id)
+                    .and_then(|session| match &session.load_state {
+                        DocumentLoadState::Ready { session, .. } => Some(session),
+                        DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+                    })
+                    .unwrap_or_else(|| panic!("Ready test persistence missing after review"));
+                assert!(ready.persistence().has_pending_latest());
+                root.cancel_native_termination_review(window, cx);
+                let ready = root
+                    .sessions
+                    .get(&id)
+                    .and_then(|session| match &session.load_state {
+                        DocumentLoadState::Ready { session, .. } => Some(session),
+                        DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+                    })
+                    .unwrap_or_else(|| panic!("Ready test persistence missing after cancel"));
+                assert!(ready.persistence().has_pending_latest());
+
+                let acceptance = root
+                    .sessions
+                    .get_mut(&id)
+                    .and_then(|session| match &mut session.load_state {
+                        DocumentLoadState::Ready { session, .. } => Some(session),
+                        DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+                    })
+                    .unwrap_or_else(|| panic!("Ready test persistence missing for completion"))
+                    .persistence_mut()
+                    .accept(active_job.run());
+                let (completion, follow_up) = match acceptance {
+                    SaveAcceptance::Accepted {
+                        completion,
+                        follow_up,
+                    } => (completion, follow_up),
+                    other => panic!("active completion was not accepted: {other:?}"),
+                };
+                let follow_up = follow_up.unwrap_or_else(|| {
+                    panic!("pending latest save was not promoted after active save")
+                });
+                assert_eq!(follow_up.ticket().session_id(), id);
                 document
-                    .apply_transaction(transaction)
-                    .unwrap_or_else(|error| panic!("failed to apply latest edit: {error}"));
+                    .update(cx, |document, _| {
+                        document.acknowledge_saved(completion.save_point())
+                    })
+                    .unwrap_or_else(|error| panic!("failed to acknowledge active save: {error}"));
+                let ready = root
+                    .sessions
+                    .get_mut(&id)
+                    .and_then(|session| match &mut session.load_state {
+                        DocumentLoadState::Ready { session, .. } => Some(session),
+                        DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+                    })
+                    .unwrap_or_else(|| panic!("Ready test persistence missing after completion"));
+                assert!(ready.synchronize_document_dirty(cx));
+                assert!(matches!(
+                    ready.persistence().state(),
+                    DocumentPersistenceState::Saving { .. }
+                ));
             });
-            let (pending_snapshot, pending_point) = document
-                .update(cx, |document, _| document.snapshot_for_save())
-                .unwrap_or_else(|error| panic!("failed to capture pending save: {error}"));
-            let ready = root
-                .sessions
-                .get_mut(&id)
-                .and_then(|session| match &mut session.load_state {
-                    DocumentLoadState::Ready { session, .. } => Some(session),
-                    DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
-                })
-                .unwrap_or_else(|| panic!("Ready test persistence missing"));
-            assert!(matches!(
-                ready
-                    .persistence_mut()
-                    .prepare_save(pending_snapshot, pending_point),
-                Ok(SavePreparation::PendingLatest { .. })
-            ));
-            assert!(ready.persistence().has_pending_latest());
-
-            root.begin_native_termination_review(cx)
-                .unwrap_or_else(|error| panic!("termination review failed: {error}"));
-            let ready = root
-                .sessions
-                .get(&id)
-                .and_then(|session| match &session.load_state {
-                    DocumentLoadState::Ready { session, .. } => Some(session),
-                    DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
-                })
-                .unwrap_or_else(|| panic!("Ready test persistence missing after review"));
-            assert!(ready.persistence().has_pending_latest());
-            root.cancel_native_termination_review(cx);
-            let ready = root
-                .sessions
-                .get(&id)
-                .and_then(|session| match &session.load_state {
-                    DocumentLoadState::Ready { session, .. } => Some(session),
-                    DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
-                })
-                .unwrap_or_else(|| panic!("Ready test persistence missing after cancel"));
-            assert!(ready.persistence().has_pending_latest());
-
-            let acceptance = root
-                .sessions
-                .get_mut(&id)
-                .and_then(|session| match &mut session.load_state {
-                    DocumentLoadState::Ready { session, .. } => Some(session),
-                    DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
-                })
-                .unwrap_or_else(|| panic!("Ready test persistence missing for completion"))
-                .persistence_mut()
-                .accept(active_job.run());
-            let (completion, follow_up) = match acceptance {
-                SaveAcceptance::Accepted {
-                    completion,
-                    follow_up,
-                } => (completion, follow_up),
-                other => panic!("active completion was not accepted: {other:?}"),
-            };
-            let follow_up = follow_up.unwrap_or_else(|| {
-                panic!("pending latest save was not promoted after active save")
-            });
-            assert_eq!(follow_up.ticket().session_id(), id);
-            document
-                .update(cx, |document, _| {
-                    document.acknowledge_saved(completion.save_point())
-                })
-                .unwrap_or_else(|error| panic!("failed to acknowledge active save: {error}"));
-            let ready = root
-                .sessions
-                .get_mut(&id)
-                .and_then(|session| match &mut session.load_state {
-                    DocumentLoadState::Ready { session, .. } => Some(session),
-                    DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
-                })
-                .unwrap_or_else(|| panic!("Ready test persistence missing after completion"));
-            assert!(ready.synchronize_document_dirty(cx));
-            assert!(matches!(
-                ready.persistence().state(),
-                DocumentPersistenceState::Saving { .. }
-            ));
         });
         std::fs::remove_dir_all(root_path)
             .unwrap_or_else(|error| panic!("failed to remove test directory: {error}"));
@@ -7820,30 +11092,34 @@ mod tests {
     #[test]
     fn startup_restore_merges_user_touched_scopes_without_losing_saved_workspace() {
         let saved_root = PathBuf::from("/saved/workspace");
-        let saved = PersistedApplicationStateV1 {
+        let saved = PersistedApplicationStateV2 {
             shell: ShellUiPreferences {
                 theme_preference: ThemePreference::Light,
                 ..ShellUiPreferences::default()
             },
+            autosave: AutosavePreferences::try_new(false, 800)
+                .unwrap_or_else(|error| panic!("saved autosave fixture failed: {error}")),
             workspace: WorkspaceRestoreStateV1 {
                 root: Some(saved_root.clone()),
                 open_tabs: vec![PathBuf::from("/saved/one.md")],
                 ..WorkspaceRestoreStateV1::default()
             },
-            ..PersistedApplicationStateV1::default()
+            ..PersistedApplicationStateV2::default()
         };
-        let current = PersistedApplicationStateV1 {
+        let current = PersistedApplicationStateV2 {
             shell: ShellUiPreferences {
                 theme_preference: ThemePreference::CatppuccinMacchiato,
                 ..ShellUiPreferences::default()
             },
+            autosave: AutosavePreferences::try_new(true, 1_200)
+                .unwrap_or_else(|error| panic!("current autosave fixture failed: {error}")),
             workspace: WorkspaceRestoreStateV1 {
                 root: Some(PathBuf::from("/new/workspace")),
                 open_tabs: vec![PathBuf::from("/new/two.md")],
                 active_tab: Some(PathBuf::from("/new/two.md")),
                 ..WorkspaceRestoreStateV1::default()
             },
-            ..PersistedApplicationStateV1::default()
+            ..PersistedApplicationStateV2::default()
         };
 
         let (shell_merged, truncated) = merge_restore_with_user_state(
@@ -7853,16 +11129,36 @@ mod tests {
             false,
             false,
             false,
+            false,
         );
         assert!(!truncated);
         assert_eq!(
             shell_merged.shell.theme_preference,
             ThemePreference::CatppuccinMacchiato
         );
+        assert!(!shell_merged.autosave.enabled);
+        assert_eq!(shell_merged.autosave.delay_ms, 800);
         assert_eq!(shell_merged.workspace.root, Some(saved_root));
 
+        let (autosave_merged, truncated) = merge_restore_with_user_state(
+            saved.clone(),
+            current.clone(),
+            false,
+            true,
+            false,
+            false,
+            false,
+        );
+        assert!(!truncated);
+        assert_eq!(
+            autosave_merged.shell.theme_preference,
+            ThemePreference::Light
+        );
+        assert!(autosave_merged.autosave.enabled);
+        assert_eq!(autosave_merged.autosave.delay_ms, 1_200);
+
         let (workspace_merged, truncated) =
-            merge_restore_with_user_state(saved, current, false, true, false, true);
+            merge_restore_with_user_state(saved, current, false, false, true, false, true);
         assert!(!truncated);
         assert_eq!(
             workspace_merged.workspace.root,
@@ -7879,14 +11175,35 @@ mod tests {
     }
 
     #[test]
+    fn recovery_prompt_distinguishes_slot_record_and_document_revision() {
+        let detail = format_recovery_prompt_detail(
+            "/tmp/source.md",
+            "Source exists",
+            42,
+            RecoveryId::from_stable_key(b"prompt-slot"),
+            umark_document::FileRevision::new(
+                umark_document::FileContentHash::from_bytes([0xab; 32]),
+                4_096,
+            ),
+            321,
+        );
+        assert!(detail.contains("Source: /tmp/source.md\nStatus: Source exists"));
+        assert!(detail.contains("Captured document revision: 42"));
+        assert!(detail.contains("Recovery slot: "));
+        assert!(detail.contains("Recovery record: abababababab / 4096 bytes"));
+        assert!(detail.contains("321 bytes of committed unsaved text"));
+        assert!(detail.contains("does not store a wall-clock timestamp"));
+    }
+
+    #[test]
     fn user_tab_state_is_authoritative_bounded_and_keeps_its_active_tab() {
-        let saved = PersistedApplicationStateV1 {
+        let saved = PersistedApplicationStateV2 {
             workspace: WorkspaceRestoreStateV1 {
                 open_tabs: vec![PathBuf::from("/saved/closed.md")],
                 active_tab: Some(PathBuf::from("/saved/closed.md")),
                 ..WorkspaceRestoreStateV1::default()
             },
-            ..PersistedApplicationStateV1::default()
+            ..PersistedApplicationStateV2::default()
         };
         let active = PathBuf::from("/current/active.md");
         let mut current_tabs = (0..MAX_APPLICATION_RESTORE_TABS)
@@ -7894,17 +11211,17 @@ mod tests {
             .collect::<Vec<_>>();
         current_tabs.push(active.clone());
         current_tabs.push(PathBuf::from("/current/0.md"));
-        let current = PersistedApplicationStateV1 {
+        let current = PersistedApplicationStateV2 {
             workspace: WorkspaceRestoreStateV1 {
                 open_tabs: current_tabs,
                 active_tab: Some(active.clone()),
                 ..WorkspaceRestoreStateV1::default()
             },
-            ..PersistedApplicationStateV1::default()
+            ..PersistedApplicationStateV2::default()
         };
 
         let (merged, truncated) =
-            merge_restore_with_user_state(saved, current, false, false, false, true);
+            merge_restore_with_user_state(saved, current, false, false, false, false, true);
 
         assert!(truncated);
         assert_eq!(

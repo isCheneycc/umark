@@ -1,8 +1,8 @@
 # Application State
 
-Step 8B persists only the structural information needed to reconstruct the
-Umark shell and read-only Workspace session. The state format deliberately
-excludes document and interaction payloads.
+Umark persists only the structural information needed to reconstruct the
+Shell and Workspace session plus bounded application preferences. The state
+format deliberately excludes document and interaction payloads.
 
 ## Storage boundary and path
 
@@ -20,18 +20,21 @@ ordered writes, corrupt-file backup, debounce, and shutdown handling.
 All persistence filesystem work is blocking by nature and is scheduled on a
 background worker. It is never performed during GPUI render.
 
-## Version 1 schema
+## Version 2 schema and Version 1 migration
 
-The outer schema is `PersistedApplicationStateV1`:
+The current outer schema is `PersistedApplicationStateV2`:
 
 ```text
-version: 1
+version: 2
 shell:
   theme_preference
   left_sidebar_visible
   left_sidebar_width
   right_sidebar_visible
   right_sidebar_width
+autosave:
+  enabled
+  delay_ms
 workspace:
   version: 1
   root
@@ -39,6 +42,16 @@ workspace:
   open_tabs
   active_tab
 ```
+
+Autosave defaults to enabled with an 800 ms delay. The delay is validated in
+the inclusive range 200 through 5,000 ms; invalid persisted values fail
+explicitly rather than being clamped.
+
+The Version 1 payload remains a historical read type. A valid Version 1 file
+is deliberately migrated in memory to Version 2 by supplying the default
+Autosave preference. The next accepted structural-state write persists the
+Version 2 form. Unknown future versions are rejected and quarantined; the
+reader does not guess their meaning.
 
 The workspace value is the path-only `WorkspaceRestoreStateV1` from Step 8A.
 It persists no `WorkspaceId`, `TreeNodeId`, `DocumentSessionId`, open file
@@ -48,7 +61,8 @@ Settings-open state, focus, responsive auto-collapse, and the editable
 development document are also transient.
 
 The format is strict: unknown fields, unknown outer/workspace versions,
-invalid sidebar widths, malformed JSON, and exceeded limits are typed errors.
+invalid sidebar widths or Autosave delay, malformed JSON, and exceeded limits
+are typed errors.
 The application restores at most 100 tabs. Workspace Restore retains its
 10,000-expanded-directory and path-state bounds. Both the UI schema and
 storage layer apply byte bounds; disk reads are capped at 4 MiB.
@@ -60,9 +74,10 @@ Operational in-process path identity remains lossless.
 ## Write protocol
 
 Structural changes emit one persistence event. Theme choice, manual sidebar
-visibility/width, Workspace root, expanded directories, tab order, and active
-tab are structural. Render frames, selection, scroll, search, and document
-input are not.
+visibility/width, Autosave preference, Workspace root, expanded directories,
+file-backed tab order, and active file-backed tab are structural. Render
+frames, selection, scroll, search, document input, Untitled content, and
+Recovery progress are not.
 
 Normal writes are debounced for 400 ms. The app snapshots DTO bytes on the
 main context and sends a prepared job to the background executor. Each job:
@@ -99,9 +114,11 @@ geometry settle before the Workspace scan finishes. Path normalization,
 Workspace construction, scans, and document loads then run on background
 workers. Saved state is synchronously merged with the current Shell before
 path work starts. Each user-owned scope has explicit precedence: changed
-theme/sidebar preferences replace saved preferences, a successfully installed
-user Workspace replaces the saved root, and any user tab-set mutation makes
-the current tab set authoritative. A checked tab-interaction generation
+theme/sidebar preferences replace saved Shell preferences, an Autosave toggle
+made during the read independently replaces saved Autosave preferences, a
+successfully installed user Workspace replaces the saved root, and any user
+tab-set mutation makes the current tab set authoritative. A checked
+tab-interaction generation
 rejects prepared saved tabs when that set changes again during path
 validation. Transient Welcome, Settings, and Developer surfaces are preserved,
 and late document loads cannot steal their focus.
@@ -123,6 +140,11 @@ selected. Only successful root construction marks the Workspace scope as
 changed. Therefore a failed or canceled root request leaves the saved root
 eligible for restoration, while a successful newer request wins over a late
 saved root.
+
+Only after application-state restoration reaches a terminal branch does Umark
+start the independent Recovery scan. This preserves the user's current focus
+and tab-interaction precedence while keeping every Recovery filesystem
+operation off the first-window path.
 
 If `state.json` is missing, startup uses defaults. If it is malformed,
 unsupported, or otherwise invalid, the original bytes are moved beside it to
@@ -158,9 +180,9 @@ The app continuously keeps the newest serializable snapshot available to the
 application lifecycle boundary. Cooperative application termination now
 enters the Step 10A-R native bridge before AppKit accepts exit. The bridge
 returns `NSTerminateLater`; after dirty-document policy has reached an allow
-state, the application coordinator prepares a final background state write and
-does not send `replyToApplicationShouldTerminate:YES` until that policy has
-completed.
+state and required Recovery durability is current, the application coordinator
+prepares a final background state write. It does not send
+`replyToApplicationShouldTerminate:YES` until those policies have completed.
 
 Final writes retain the normal checked generation protocol. When a worker
 reports a committed generation, the coordinator rechecks it against the latest
@@ -185,14 +207,17 @@ is used only for final cleanup/logging after AppKit accepts termination. It
 does not start the first save, ask the user for a decision, or serve as the
 authoritative final-state write boundary.
 
-Native clean/dirty allow and deny flows, including normal Cargo-run exit, were
-exercised through the application coordinator. The fresh complete automated
-state-persistence/Workspace gate passed; see `docs/STEP_10A_HANDOFF.md` for
-counts and commands.
+Native clean/dirty allow and deny flows are retained from the accepted Step
+10A bridge. Step 10B adds bounded exact save/Recovery/final-flush sequencing
+and stale timeout tests. The fresh complete automated
+state-persistence/Workspace gate passed; see `docs/STEP_10B_HANDOFF.md` for
+counts and commands. The current-build visible normal-close smoke remains
+user-manual because the Mac was locked during UI control.
 
 ## Security and privacy properties
 
 - The state file contains paths and Shell preferences only.
+- Autosave contributes only its enabled flag and bounded delay.
 - It never contains Markdown text, unsaved input, Undo, Recovery contents, or
   clipboard data.
 - Reads and writes are size-bounded.
@@ -201,5 +226,6 @@ counts and commands.
 - Corrupt input is preserved for diagnosis instead of silently discarded.
 - All file-I/O failures are observable and recoverable at launch.
 
-Step 10 may add document lifecycle state, but any schema change must use a new
-version and must not repurpose Version 1 fields.
+Future document-lifecycle schema changes must use a new version and must not
+repurpose Version 1 or Version 2 fields. Untitled content remains Recovery-only
+and is intentionally absent from application state.

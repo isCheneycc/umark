@@ -6,14 +6,21 @@
 
 #![forbid(unsafe_code)]
 
+mod autosave;
 mod document_session;
 mod file_filter;
 mod file_tree;
 mod persistence;
+mod recovery;
 mod save;
 mod tabs;
 mod workspace;
 
+pub use autosave::{
+    AutosaveAcceptance, AutosaveCoordinator, AutosaveError, AutosaveGeneration, AutosaveIntent,
+    AutosavePreferences, AutosavePreparation, AutosaveTicket, AutosaveTrigger,
+    DEFAULT_AUTOSAVE_DELAY_MS, MAX_AUTOSAVE_DELAY_MS, MIN_AUTOSAVE_DELAY_MS,
+};
 pub use document_session::{
     AnalysisCompletionAcceptance, AnalysisDebounceOutcome, AnalysisRequestRejection,
     AnalysisRequestToken, DocumentAnalysisDiagnostics, DocumentAnalysisError,
@@ -29,12 +36,17 @@ pub use persistence::{
     RestoreDiagnosticKind, WORKSPACE_RESTORE_VERSION, WorkspaceRestoreLoad,
     WorkspaceRestoreStateV1,
 };
+pub use recovery::{
+    RecoveryAcceptance, RecoveryCompletion, RecoveryCoordinationError, RecoveryCoordinator,
+    RecoveryGeneration, RecoveryJob, RecoveryJobOutcome, RecoveryOperation, RecoveryPreparation,
+    RecoveryScanCompletion, RecoveryScanDiagnostic, RecoveryScanJob, RecoveryTicket,
+};
 pub use save::{
     DocumentPersistenceSession, DocumentPersistenceState, DocumentSaveError, PendingSaveDiscard,
     SaveAcceptance, SaveCompletion, SaveCoordinator, SaveGeneration, SaveJob, SavePreparation,
     SaveTicket,
 };
-pub use tabs::{TabDescriptor, TabModel, TabOpenOutcome, TabOpenStatus};
+pub use tabs::{TabDescriptor, TabLocation, TabModel, TabOpenOutcome, TabOpenStatus};
 pub use workspace::{
     DocumentSessionId, IdentityAllocator, ScanAcceptance, ScanPreparation, TreeNodeId,
     WorkspaceError, WorkspaceId, WorkspaceRoot, WorkspaceScanCompletion, WorkspaceScanCoordinator,

@@ -537,10 +537,11 @@ fn validate_snapshot_physical_length(
 
 /// Writes caller-provided bytes through the shared atomic persistence path.
 ///
-/// Recovery uses this helper with [`SavePrecondition::Any`] so document saves
-/// and recovery snapshots have identical temp-file, sync, rename, and cleanup
-/// behavior. The parent directory must already exist. This function blocks and
-/// must not run on the UI thread.
+/// Recovery uses this helper with an explicit unconditional or
+/// revision-checked precondition so document saves and recovery snapshots have
+/// identical temp-file, sync, rename, and cleanup behavior. The parent
+/// directory must already exist. This function blocks and must not run on the
+/// UI thread.
 pub(crate) fn write_file_atomic_blocking<F>(
     target: &Path,
     precondition: SavePrecondition,

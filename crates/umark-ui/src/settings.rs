@@ -4,6 +4,7 @@ use std::rc::Rc;
 
 use gpui::{AnyElement, App, IntoElement as _, ParentElement as _, Styled as _, Window, div};
 use gpui_component::{Selectable as _, StyledExt as _, button::Button, v_flex};
+use umark_workspace::AutosavePreferences;
 
 use crate::{shell_state::ThemePreference, theme_adapter::ShellPalette};
 
@@ -39,13 +40,17 @@ pub const THEME_OPTIONS: [ThemeOption; 3] = [
 
 /// Shared callback used by live Appearance controls.
 pub type ThemeSelectionHandler = Rc<dyn Fn(ThemePreference, &mut Window, &mut App) + 'static>;
+/// Shared callback used by the live autosave toggle.
+pub type AutosaveSelectionHandler = Rc<dyn Fn(bool, &mut Window, &mut App) + 'static>;
 
 /// Renders Settings content without reading or writing persistent storage.
 #[must_use]
 pub fn render_settings_content(
     active_preference: ThemePreference,
+    autosave: AutosavePreferences,
     palette: &ShellPalette,
     on_select: ThemeSelectionHandler,
+    on_autosave_select: AutosaveSelectionHandler,
 ) -> AnyElement {
     let options = THEME_OPTIONS.map(|option| {
         let on_select = on_select.clone();
@@ -78,6 +83,31 @@ pub fn render_settings_content(
         .child(
             v_flex()
                 .gap_2()
+                .child(div().text_sm().font_semibold().child("Files"))
+                .child(
+                    Button::new("autosave-enabled")
+                        .label("Autosave")
+                        .tooltip("Save file-backed documents after committed edits")
+                        .selected(autosave.enabled)
+                        .toggled(autosave.enabled)
+                        .on_click(move |_, window, cx| {
+                            on_autosave_select(!autosave.enabled, window, cx);
+                        }),
+                )
+                .child(
+                    div()
+                        .pl_2()
+                        .text_xs()
+                        .text_color(palette.text_muted)
+                        .child(format!(
+                            "When enabled, saves {} ms after the latest committed edit.",
+                            autosave.delay_ms
+                        )),
+                ),
+        )
+        .child(
+            v_flex()
+                .gap_2()
                 .child(div().text_sm().font_semibold().child("Appearance"))
                 .children(options),
         )
@@ -96,12 +126,9 @@ pub fn render_settings_content(
                         .child("Apple Silicon · macOS 14+"),
                 ),
         )
-        .child(
-            div()
-                .text_xs()
-                .text_color(palette.text_muted)
-                .child("Preferences stay in memory in Step 7. Persistence will be integrated with application state later."),
-        )
+        .child(div().text_xs().text_color(palette.text_muted).child(
+            "Appearance and autosave preferences are stored in versioned application state.",
+        ))
         .into_any_element()
 }
 
@@ -118,5 +145,12 @@ mod tests {
             THEME_OPTIONS[2].preference,
             ThemePreference::CatppuccinMacchiato
         );
+    }
+
+    #[test]
+    fn autosave_defaults_match_the_live_settings_control() {
+        let preferences = AutosavePreferences::default();
+        assert!(preferences.enabled);
+        assert_eq!(preferences.delay_ms, 800);
     }
 }

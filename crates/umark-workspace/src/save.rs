@@ -80,6 +80,13 @@ pub enum DocumentSaveError {
         session_id: DocumentSessionId,
     },
 
+    /// A pathless Untitled document requires an explicit Save As destination.
+    #[error("untitled document session {session_id:?} requires Save As before it can be saved")]
+    SaveAsRequired {
+        /// Pathless document session.
+        session_id: DocumentSessionId,
+    },
+
     /// The destination changed after it was loaded or last saved.
     #[error(
         "save conflict for {path}: expected {expected:?}, observed {disk_revision:?}; local text was not written"
@@ -672,7 +679,7 @@ pub enum DocumentPersistenceState {
 #[derive(Debug)]
 pub struct DocumentPersistenceSession {
     session_id: DocumentSessionId,
-    target: PathBuf,
+    target: Option<PathBuf>,
     file_revision: Option<FileRevision>,
     document_dirty: bool,
     state: DocumentPersistenceState,
@@ -691,7 +698,7 @@ impl DocumentPersistenceSession {
         target: PathBuf,
         file_revision: FileRevision,
     ) -> Result<Self, DocumentSaveError> {
-        Self::new(session_id, target, Some(file_revision))
+        Self::new(session_id, Some(target), Some(file_revision))
     }
 
     /// Creates a clean session whose chosen target must still be absent.
@@ -707,12 +714,25 @@ impl DocumentPersistenceSession {
         session_id: DocumentSessionId,
         target: PathBuf,
     ) -> Result<Self, DocumentSaveError> {
-        Self::new(session_id, target, None)
+        Self::new(session_id, Some(target), None)
+    }
+
+    /// Creates a clean pathless Untitled persistence session.
+    ///
+    /// Autosave must not invent a destination for this session. Explicit save
+    /// uses [`Self::prepare_save_to`] after a Save As panel supplies a path.
+    ///
+    /// # Errors
+    ///
+    /// Returns a coordinator identity error if checked process-local identity
+    /// allocation is exhausted.
+    pub fn for_untitled(session_id: DocumentSessionId) -> Result<Self, DocumentSaveError> {
+        Self::new(session_id, None, None)
     }
 
     fn new(
         session_id: DocumentSessionId,
-        target: PathBuf,
+        target: Option<PathBuf>,
         file_revision: Option<FileRevision>,
     ) -> Result<Self, DocumentSaveError> {
         Ok(Self {
@@ -758,10 +778,16 @@ impl DocumentPersistenceSession {
         snapshot: DocumentSnapshot,
         save_point: DocumentSavePoint,
     ) -> Result<SavePreparation, DocumentSaveError> {
+        let target = self
+            .target
+            .clone()
+            .ok_or(DocumentSaveError::SaveAsRequired {
+                session_id: self.session_id,
+            })?;
         let precondition = self
             .file_revision
             .map_or(SavePrecondition::Missing, SavePrecondition::Unmodified);
-        self.prepare_save_to(snapshot, save_point, self.target.clone(), precondition)
+        self.prepare_save_to(snapshot, save_point, target, precondition)
     }
 
     /// Prepares a Save As candidate without changing the current path first.
@@ -808,7 +834,7 @@ impl DocumentPersistenceSession {
         {
             match &completion.result {
                 Ok(outcome) => {
-                    self.target = completion.target().to_path_buf();
+                    self.target = Some(completion.target().to_path_buf());
                     self.file_revision = Some(outcome.file_revision());
                     self.state = if let Some(job) = follow_up {
                         DocumentPersistenceState::Saving {
@@ -830,7 +856,7 @@ impl DocumentPersistenceSession {
                         committed_revision,
                         ..
                     } => {
-                        self.target = completion.target().to_path_buf();
+                        self.target = Some(completion.target().to_path_buf());
                         self.file_revision = Some(*committed_revision);
                         self.document_dirty = true;
                         self.state = DocumentPersistenceState::DurabilityUncertain {
@@ -861,10 +887,16 @@ impl DocumentPersistenceSession {
         self.session_id
     }
 
-    /// Returns the current committed file target.
+    /// Returns the current committed file target, or `None` for Untitled.
     #[must_use]
-    pub fn target(&self) -> &Path {
-        &self.target
+    pub fn target(&self) -> Option<&Path> {
+        self.target.as_deref()
+    }
+
+    /// Reports whether this session still has no chosen file path.
+    #[must_use]
+    pub const fn is_untitled(&self) -> bool {
+        self.target.is_none()
     }
 
     /// Returns the exact revision last loaded or committed by this session.
@@ -1011,6 +1043,54 @@ mod tests {
         assert!(session.document_dirty());
         session.set_document_dirty(false);
         assert!(matches!(session.state(), DocumentPersistenceState::Clean));
+        Ok(())
+    }
+
+    #[test]
+    fn untitled_is_pathless_and_requires_save_as_without_writing_a_default_file()
+    -> Result<(), Box<dyn Error>> {
+        let id = session_id(17)?;
+        let mut session = DocumentPersistenceSession::for_untitled(id)?;
+        let mut buffer = DocumentBuffer::new();
+        replace_all(&mut buffer, "untitled text")?;
+        session.set_document_dirty(buffer.is_dirty());
+        let (snapshot, point) = save_pair(&mut buffer)?;
+
+        assert!(session.is_untitled());
+        assert_eq!(session.target(), None);
+        assert!(matches!(
+            session.prepare_save(snapshot, point),
+            Err(DocumentSaveError::SaveAsRequired { session_id }) if session_id == id
+        ));
+        assert!(buffer.is_dirty());
+        assert!(matches!(session.state(), DocumentPersistenceState::Dirty));
+        Ok(())
+    }
+
+    #[test]
+    fn untitled_becomes_file_backed_only_after_successful_save_as() -> Result<(), Box<dyn Error>> {
+        let path = scratch_path("untitled-save-as.md");
+        let mut session = DocumentPersistenceSession::for_untitled(session_id(18)?)?;
+        let mut buffer = DocumentBuffer::new();
+        replace_all(&mut buffer, "saved untitled")?;
+        session.set_document_dirty(buffer.is_dirty());
+        let (snapshot, point) = save_pair(&mut buffer)?;
+        let job = spawned(session.prepare_save_to(
+            snapshot,
+            point,
+            path.clone(),
+            SavePrecondition::Missing,
+        )?)?;
+        assert!(session.is_untitled());
+
+        let (completion, follow_up) = accepted(session.accept(job.run()))?;
+        assert!(follow_up.is_none());
+        buffer.acknowledge_saved(completion.save_point())?;
+        session.set_document_dirty(buffer.is_dirty());
+        assert!(!session.is_untitled());
+        assert_eq!(session.target(), Some(path.as_path()));
+        assert_eq!(fs::read_to_string(&path)?, "saved untitled");
+        fs::remove_file(path)?;
         Ok(())
     }
 
@@ -1195,7 +1275,7 @@ mod tests {
         buffer.acknowledge_saved(latest_completion.save_point())?;
         session.set_document_dirty(buffer.is_dirty());
         assert!(!buffer.is_dirty());
-        assert_eq!(session.target(), destination);
+        assert_eq!(session.target(), Some(destination.as_path()));
         assert_eq!(fs::read_to_string(&original)?, "original bytes");
         assert_eq!(
             fs::read_to_string(&destination)?,
@@ -1253,7 +1333,7 @@ mod tests {
         let (normal_completion, follow_up) = accepted(session.accept(active.run()))?;
         buffer.acknowledge_saved(normal_completion.save_point())?;
         assert!(buffer.is_dirty());
-        assert_eq!(session.target(), original);
+        assert_eq!(session.target(), Some(original.as_path()));
         assert_eq!(fs::read_to_string(&original)?, "normal save candidate");
         assert!(!destination.exists());
 
@@ -1269,7 +1349,7 @@ mod tests {
         buffer.acknowledge_saved(save_as_completion.save_point())?;
         session.set_document_dirty(buffer.is_dirty());
         assert!(!buffer.is_dirty());
-        assert_eq!(session.target(), destination);
+        assert_eq!(session.target(), Some(destination.as_path()));
         assert_eq!(fs::read_to_string(&original)?, "normal save candidate");
         assert_eq!(
             fs::read_to_string(&destination)?,
@@ -1405,7 +1485,7 @@ mod tests {
             session.state(),
             DocumentPersistenceState::SaveFailed { .. }
         ));
-        assert_eq!(session.target(), target);
+        assert_eq!(session.target(), Some(target.as_path()));
         assert_eq!(buffer.materialize_text(), "still local");
         assert!(buffer.is_dirty());
         Ok(())
@@ -1432,9 +1512,9 @@ mod tests {
             destination.clone(),
             SavePrecondition::Missing,
         )?)?;
-        assert_eq!(session.target(), original);
+        assert_eq!(session.target(), Some(original.as_path()));
         let (completion, _) = accepted(session.accept(job.run()))?;
-        assert_eq!(session.target(), destination);
+        assert_eq!(session.target(), Some(destination.as_path()));
         let outcome = completion.result().map_err(ToString::to_string)?;
         assert_eq!(
             outcome.file_revision(),
@@ -1534,7 +1614,7 @@ mod tests {
         assert!(follow_up.is_none());
         assert_eq!(completion.committed_revision(), Some(committed_revision));
         assert_eq!(session.file_revision(), Some(committed_revision));
-        assert_eq!(session.target(), destination);
+        assert_eq!(session.target(), Some(destination.as_path()));
         assert!(session.document_dirty());
         assert!(matches!(
             session.state(),

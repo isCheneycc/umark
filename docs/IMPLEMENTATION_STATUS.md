@@ -2,31 +2,40 @@
 
 ## Current milestone
 
-M0 — Step 10A-R / Step 10A: cancellable macOS termination, real-file editing,
-manual save, and dirty close/quit guards — **implementation present; final
-automated/FFI and native dirty-termination gates passed; ready for independent
-commit, with literal Dock-menu accessibility remaining user-manual**
+M0 — Step 10B: Autosave, Untitled documents, and Crash Recovery — **accepted;
+complete automated/Rustdoc/FFI gates passed and ready for its independent
+commit, with current-build native visual interaction pending an unlocked Mac**
 
 ## Outcome
 
-> **Step 10A retains each real session's sole `Entity<DocumentBuffer>` and
-> enables it only after persistence plus the strict safe-termination gate are
-> ready. Cmd-S captures an exact save candidate and performs a checked atomic
-> write off the UI thread. Step 10A-R resolves the locked-GPUI lifecycle gap by
-> adding `applicationShouldTerminate:` to the actual
-> `GPUIApplicationDelegate` with `class_addMethod`, preserving the same
-> delegate identity and its existing behavior. Menu, Cmd-Q, Dock, Apple Event,
-> and normal native termination converge on `NSTerminateLater`, a native
-> Save/Save All / Don't Save / Cancel alert, ordered exact saves, generation-
-> checked final application-state flush, and one AppKit YES/NO reply. Save
-> failures and conflicts fail closed. Runtime/native interaction passed for
-> menu, Cmd-Q, developer and external native termination, last-window close,
-> dirty choices, conflicts/failures, multiple dirty tabs, and repeated Quit.
-> A literal Dock-menu click remains user-manual because Dock accessibility was
-> unavailable. The fresh automated/FFI gate passed; Step 10A is accepted and
-> ready for its independent commit. Autosave, Recovery UI, watcher, Split,
-> and file operations remain out of scope. See `docs/BLOCKED_10A.md` for the
-> retained blocker history and resolution.**
+> **Step 10B adds versioned enabled/800 ms Autosave preferences, checked
+> per-session timer generations, immediate tab-switch/window-blur saves,
+> pathless Cmd-N Untitled sessions, Save As promotion without rebuilding the
+> document, and an independent committed-snapshot Crash Recovery lane.
+> Recovery records use isolated per-session slot identities and exact physical
+> revision guards; startup isolates corrupt siblings and offers Restore,
+> Discard, or Later without putting document text in application state. A
+> background atomic-write/sync/remove probe must prove the real non-symlink
+> Recovery directory before the Step 10A native-termination authority can open
+> the editing gate. Normal quit orders exact file saves, Untitled Recovery,
+> and the final structural-state flush under request-qualified 30-second
+> noninteractive deadlines; failure, conflict, timeout, or stale lifecycle
+> state replies NO and resumes the app. The final gate passed 677 unit tests
+> plus one doctest, warning-denied Clippy/Rustdoc, locked dependency checks, and
+> FFI F1. The latest app launched and logged probe-before-unlock ordering; its
+> visible normal-close smoke remains user-manual because the Mac was locked.
+> Watcher/conflict reload, Split, and file operations remain subsequent steps.**
+
+The prior milestone result remains accepted:
+
+- Step 10A and Step 10A-R provide the sole-document manual-save lifecycle,
+  exact save points and physical preconditions, dirty tab/window/application
+  guards, and the runtime-injected cancellable macOS
+  `applicationShouldTerminate:` bridge. Menu, Cmd-Q, Dock, Apple Event, and
+  native termination converge on `NSTerminateLater`, public native choices,
+  and one checked AppKit reply. Its blocker history remains in
+  `docs/BLOCKED_10A.md` and its accepted handoff is
+  `docs/STEP_10A_HANDOFF.md`.
 
 The prior milestone result remains accepted:
 
@@ -36,7 +45,8 @@ The prior milestone result remains accepted:
   Render Model and a virtualized H1-H6 Outline. Its official-rustup gate passed
   531 unit tests plus one doctest, warning-denied Clippy/Rustdoc, exact
   dependency checks, and FFI F1. Real files remained intentionally read-only
-  until the Step 10A work now in progress.
+  at that milestone; the accepted Step 10A/10B lifecycle now enables them only
+  after native termination and writable Recovery validation succeed.
 
 The prior milestone result remains accepted:
 
@@ -158,6 +168,8 @@ The prior milestone results remain accepted:
 
 ## Baseline and locked environment
 
+- Step 10B baseline: `a7f2c9ab0b61003c190b98a4ea35c81e9497affe`.
+- Baseline subject: `feat(workspace): enable safe editing and manual save`.
 - Step 10A baseline: `4d1f76f5d5b297573b71e1247b557d76d4a06e25`.
 - Baseline subject:
   `feat(ui): integrate native preview and outline sidebar`.
@@ -214,6 +226,36 @@ The prior milestone results remain accepted:
 Release-sensitive builds continue to use the official rustup toolchain. The
 Homebrew Rust installation remains present but is not used to produce Umark
 release artifacts.
+
+## Step 10B Autosave, Untitled, and Crash Recovery
+
+Autosave defaults to enabled/800 ms, persists through application-state V2,
+and is controlled by generation-checked per-session timers. Old timers cannot
+save newer or closed state. Immediate tab-switch, window-blur, Cmd-S, and
+termination triggers reuse the exact Step 10A save coordinator; composition,
+clean, failed, conflicted, Loading, closed, and pathless sessions are explicit
+gates.
+
+Cmd-N creates a pathless Untitled tab over one new `Entity<DocumentBuffer>`.
+The Source Editor and Preview share that entity, and Save As promotes the
+existing session only after accepted atomic persistence. No default Markdown
+path is invented and no document text enters `state.json`.
+
+Crash Recovery stores committed snapshots independently from normal save and
+never acknowledges a document clean. Every Ready session has an isolated
+Recovery slot; guarded replacement and cleanup use the exact accepted physical
+record revision. Startup Recovery runs after the first window appears,
+isolates corrupt siblings, and offers Restore, Discard, or Later. Before the
+editing gate opens, the background job proves the Recovery root through an
+atomic write, sync, rename, removal, and directory sync. Root failure keeps
+real sessions read-only and is explicitly retryable after repair.
+
+Native termination now orders path saves, Untitled Recovery, and the latest
+application-state flush. Request-epoch/generation deadlines bound only
+automatic background segments; user time in the native alert is not charged.
+Timeout and every durability error deny termination exactly once. See
+`docs/AUTOSAVE_AND_RECOVERY.md`, ADR 025, and
+`docs/STEP_10B_HANDOFF.md` for contracts and evidence.
 
 ## Step 10A real-file editing and manual save
 

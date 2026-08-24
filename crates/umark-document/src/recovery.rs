@@ -6,6 +6,7 @@ use std::fmt;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use sha2::{Digest, Sha256};
@@ -33,6 +34,9 @@ const MAX_SOURCE_PATH_BYTES: usize = 1_048_576;
 /// while retaining substantial headroom over Umark's 10 MiB v0.1 fixture.
 pub const MAX_RECOVERY_PAYLOAD_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_RECORD_BYTES: u64 = MAX_RECOVERY_PAYLOAD_BYTES + MAX_SOURCE_PATH_BYTES as u64 + 256;
+const RECOVERY_PROBE_ATTEMPTS: u64 = 64;
+const RECOVERY_PROBE_PAYLOAD: &[u8] = b"umark-recovery-storage-probe-v1\n";
+static RECOVERY_PROBE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 #[cfg(test)]
 const VERSION_OFFSET: usize = RECOVERY_MAGIC.len();
 #[cfg(test)]
@@ -168,6 +172,29 @@ impl RecoveryRevision {
     }
 }
 
+/// Expected state of one Recovery slot before an atomic replacement.
+///
+/// UI/session coordinators use this stricter contract so a newly launched
+/// session cannot overwrite an unreviewed crash record that happens to occupy
+/// the same identifier. The unconditional [`RecoveryStore::write_blocking`]
+/// primitive remains available to format tooling and deliberate migrations.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RecoveryWritePrecondition {
+    /// Require the Recovery slot not to exist.
+    Missing,
+    /// Require the slot to contain the exact previously accepted record.
+    Unmodified(RecoveryRevision),
+}
+
+impl RecoveryWritePrecondition {
+    const fn as_save_precondition(self) -> SavePrecondition {
+        match self {
+            Self::Missing => SavePrecondition::Missing,
+            Self::Unmodified(revision) => SavePrecondition::Unmodified(revision.file_revision()),
+        }
+    }
+}
+
 /// Result of a revision-guarded Recovery cleanup request.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RecoveryRemovalOutcome {
@@ -180,6 +207,38 @@ pub enum RecoveryRemovalOutcome {
         /// The current record identity that prevented removal.
         current: RecoveryRevision,
     },
+}
+
+/// Canonical Recovery identifiers plus per-entry diagnostics from a tolerant
+/// directory scan.
+///
+/// A failure to open or validate the store root remains a top-level error. A
+/// malformed recovery-like child is retained as a diagnostic so one damaged
+/// item cannot hide valid siblings during launch recovery.
+#[derive(Debug)]
+pub struct RecoveryListing {
+    ids: Vec<RecoveryId>,
+    diagnostics: Vec<RecoveryError>,
+}
+
+impl RecoveryListing {
+    /// Returns canonical identifiers in deterministic order.
+    #[must_use]
+    pub fn ids(&self) -> &[RecoveryId] {
+        &self.ids
+    }
+
+    /// Returns entry-local validation and I/O failures.
+    #[must_use]
+    pub fn diagnostics(&self) -> &[RecoveryError] {
+        &self.diagnostics
+    }
+
+    /// Splits the listing into owned identifiers and diagnostics.
+    #[must_use]
+    pub fn into_parts(self) -> (Vec<RecoveryId>, Vec<RecoveryError>) {
+        (self.ids, self.diagnostics)
+    }
 }
 
 /// A decoded recovery record that has not been applied to a live document.
@@ -347,6 +406,58 @@ impl RecoveryStore {
         self.root.join(id.filename())
     }
 
+    /// Verifies that the store can provide the durability guarantees required
+    /// before real-file editing is enabled.
+    ///
+    /// The probe creates or validates the real (non-symlink) directory, then
+    /// performs a same-directory atomic write, file flush and sync, rename,
+    /// removal, and directory sync. Its reserved filename is not a Recovery
+    /// record and is removed before success is reported. Callers must execute
+    /// this blocking operation on a background worker.
+    ///
+    /// # Errors
+    ///
+    /// Returns an explicit validation, write, durability, or cleanup error. A
+    /// failed probe must never be treated as evidence that Recovery is usable.
+    pub fn probe_writable_blocking(&self) -> Result<(), RecoveryError> {
+        let _operation = self.lock_operations()?;
+        self.ensure_root_for_write()?;
+
+        for _ in 0..RECOVERY_PROBE_ATTEMPTS {
+            let sequence = next_recovery_probe_sequence()?;
+            let target = self.root.join(format!(
+                ".umark-recovery-probe-{}-{sequence}",
+                std::process::id()
+            ));
+            let write_result =
+                write_file_atomic_blocking(&target, SavePrecondition::Missing, |writer| {
+                    writer.write_all(RECOVERY_PROBE_PAYLOAD)
+                });
+
+            match write_result {
+                Ok(_) => return finish_recovery_probe(&target, None),
+                Err(error @ FileIoError::CommittedButDirectorySyncFailed { .. }) => {
+                    return finish_recovery_probe(&target, Some(error));
+                }
+                Err(FileIoError::PreconditionFailed {
+                    expected: SavePrecondition::Missing,
+                    actual: Some(_),
+                    ..
+                }) => {
+                    // A stale probe from an abruptly terminated older process
+                    // is not ours to delete. Use another collision-resistant
+                    // name and leave the foreign entry observable on disk.
+                }
+                Err(error) => return Err(RecoveryError::FileIo(error)),
+            }
+        }
+
+        Err(RecoveryError::ProbeNameExhausted {
+            root: self.root.clone(),
+            attempts: RECOVERY_PROBE_ATTEMPTS,
+        })
+    }
+
     /// Atomically writes a version-1 recovery record from an immutable
     /// committed document snapshot.
     ///
@@ -376,6 +487,57 @@ impl RecoveryStore {
         source_path: Option<&Path>,
         source_revision: Option<FileRevision>,
     ) -> Result<RecoveryRevision, RecoveryError> {
+        self.write_with_precondition_blocking(
+            id,
+            snapshot,
+            source_path,
+            source_revision,
+            SavePrecondition::Any,
+        )
+    }
+
+    /// Atomically writes only when the Recovery slot is missing or unchanged.
+    ///
+    /// This is the normal coordinator-facing write boundary. A session with no
+    /// accepted record must use [`RecoveryWritePrecondition::Missing`]; a
+    /// session replacing its own accepted record must supply that exact
+    /// [`RecoveryRevision`]. An unreviewed crash record or a write from another
+    /// process observed by the final precondition check therefore fails before
+    /// rename instead of being overwritten. Cross-process compare-and-rename
+    /// is not atomic; callers must not treat this as a multi-process lock.
+    ///
+    /// This method blocks and must run off the UI thread.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same validation and durability errors as
+    /// [`Self::write_blocking`], including an explicit file-I/O precondition
+    /// failure when the slot is occupied by different bytes.
+    pub fn write_if_current_blocking(
+        &self,
+        id: RecoveryId,
+        snapshot: &DocumentSnapshot,
+        source_path: Option<&Path>,
+        source_revision: Option<FileRevision>,
+        precondition: RecoveryWritePrecondition,
+    ) -> Result<RecoveryRevision, RecoveryError> {
+        self.write_with_precondition_blocking(
+            id,
+            snapshot,
+            source_path,
+            source_revision,
+            precondition.as_save_precondition(),
+        )
+    }
+
+    fn write_with_precondition_blocking(
+        &self,
+        id: RecoveryId,
+        snapshot: &DocumentSnapshot,
+        source_path: Option<&Path>,
+        source_revision: Option<FileRevision>,
+        precondition: SavePrecondition,
+    ) -> Result<RecoveryRevision, RecoveryError> {
         if !snapshot.contains_only_committed_text() {
             return Err(RecoveryError::TransientSnapshot {
                 revision: snapshot.revision(),
@@ -388,7 +550,7 @@ impl RecoveryStore {
         self.ensure_root_for_write()?;
         let target = self.path_for(id);
 
-        let outcome = write_file_atomic_blocking(&target, SavePrecondition::Any, |writer| {
+        match write_file_atomic_blocking(&target, precondition, |writer| {
             write_record(
                 writer,
                 id,
@@ -396,8 +558,19 @@ impl RecoveryStore {
                 source_path_bytes.as_deref(),
                 source_revision,
             )
-        })?;
-        Ok(RecoveryRevision::new(outcome.file_revision()))
+        }) {
+            Ok(outcome) => Ok(RecoveryRevision::new(outcome.file_revision())),
+            Err(FileIoError::CommittedButDirectorySyncFailed {
+                path,
+                file_revision,
+                source,
+            }) => Err(RecoveryError::CommittedButDirectorySyncFailed {
+                path,
+                revision: RecoveryRevision::new(file_revision),
+                source,
+            }),
+            Err(error) => Err(RecoveryError::FileIo(error)),
+        }
     }
 
     /// Reads and fully validates one recovery record without applying it.
@@ -495,9 +668,35 @@ impl RecoveryStore {
     /// Returns an error for an invalid store root, malformed recovery
     /// filename, non-regular recovery entry, or directory I/O failure.
     pub fn list_blocking(&self) -> Result<Vec<RecoveryId>, RecoveryError> {
+        let listing = self.list_tolerant_blocking()?;
+        let (ids, diagnostics) = listing.into_parts();
+        match diagnostics.into_iter().next() {
+            Some(error) => Err(error),
+            None => Ok(ids),
+        }
+    }
+
+    /// Lists valid Recovery identifiers while retaining damaged siblings as
+    /// diagnostics.
+    ///
+    /// Unrelated files are ignored. Malformed recovery-like names, non-regular
+    /// entries, and child inspection failures are returned in the listing and
+    /// do not prevent other canonical identifiers from being discovered. A
+    /// missing store yields an empty listing without creating it.
+    ///
+    /// This method blocks and must run off the UI thread.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error only when the store root itself cannot be validated or
+    /// opened.
+    pub fn list_tolerant_blocking(&self) -> Result<RecoveryListing, RecoveryError> {
         let _operation = self.lock_operations()?;
         if !self.root_exists()? {
-            return Ok(Vec::new());
+            return Ok(RecoveryListing {
+                ids: Vec::new(),
+                diagnostics: Vec::new(),
+            });
         }
 
         let entries = fs::read_dir(&self.root).map_err(|source| RecoveryError::Io {
@@ -506,38 +705,63 @@ impl RecoveryStore {
             source,
         })?;
         let mut ids = Vec::new();
+        let mut diagnostics = Vec::new();
         for entry in entries {
-            let entry = entry.map_err(|source| RecoveryError::Io {
-                operation: "read recovery directory entry",
-                path: self.root.clone(),
-                source,
-            })?;
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(source) => {
+                    diagnostics.push(RecoveryError::Io {
+                        operation: "read recovery directory entry",
+                        path: self.root.clone(),
+                        source,
+                    });
+                    continue;
+                }
+            };
             let name = entry.file_name();
             let raw_name = os_str_bytes(&name);
             if !raw_name.as_ref().ends_with(RECOVERY_SUFFIX.as_bytes()) {
                 continue;
             }
-            let prefix_length = raw_name.len().checked_sub(RECOVERY_SUFFIX.len()).ok_or(
-                RecoveryError::LengthOverflow {
+            let Some(prefix_length) = raw_name.len().checked_sub(RECOVERY_SUFFIX.len()) else {
+                diagnostics.push(RecoveryError::LengthOverflow {
                     field: "recovery filename",
-                },
-            )?;
-            let prefix = std::str::from_utf8(&raw_name[..prefix_length])
-                .map_err(|_| RecoveryError::InvalidRecoveryFilename { name: name.clone() })?;
-            let id = RecoveryId::from_hex(prefix)
-                .map_err(|_| RecoveryError::InvalidRecoveryFilename { name: name.clone() })?;
-            let file_type = entry.file_type().map_err(|source| RecoveryError::Io {
-                operation: "inspect recovery directory entry",
-                path: entry.path(),
-                source,
-            })?;
+                });
+                continue;
+            };
+            let prefix = match std::str::from_utf8(&raw_name[..prefix_length]) {
+                Ok(prefix) => prefix,
+                Err(_) => {
+                    diagnostics.push(RecoveryError::InvalidRecoveryFilename { name });
+                    continue;
+                }
+            };
+            let id = match RecoveryId::from_hex(prefix) {
+                Ok(id) => id,
+                Err(_) => {
+                    diagnostics.push(RecoveryError::InvalidRecoveryFilename { name });
+                    continue;
+                }
+            };
+            let file_type = match entry.file_type() {
+                Ok(file_type) => file_type,
+                Err(source) => {
+                    diagnostics.push(RecoveryError::Io {
+                        operation: "inspect recovery directory entry",
+                        path: entry.path(),
+                        source,
+                    });
+                    continue;
+                }
+            };
             if !file_type.is_file() || file_type.is_symlink() {
-                return Err(RecoveryError::NonRegularEntry { path: entry.path() });
+                diagnostics.push(RecoveryError::NonRegularEntry { path: entry.path() });
+                continue;
             }
             ids.push(id);
         }
         ids.sort_unstable();
-        Ok(ids)
+        Ok(RecoveryListing { ids, diagnostics })
     }
 
     fn ensure_root_for_write(&self) -> Result<(), RecoveryError> {
@@ -601,6 +825,39 @@ impl RecoveryStore {
     }
 }
 
+fn next_recovery_probe_sequence() -> Result<u64, RecoveryError> {
+    RECOVERY_PROBE_SEQUENCE
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+            current.checked_add(1)
+        })
+        .map_err(|_| RecoveryError::ProbeSequenceExhausted)
+}
+
+fn finish_recovery_probe(
+    target: &Path,
+    operation_error: Option<FileIoError>,
+) -> Result<(), RecoveryError> {
+    let cleanup_result = remove_regular_file_and_sync_parent_blocking(target);
+    match (operation_error, cleanup_result) {
+        (None, Ok(true)) => Ok(()),
+        (None, Ok(false)) => Err(RecoveryError::Io {
+            operation: "remove recovery storage probe",
+            path: target.to_path_buf(),
+            source: io::Error::new(
+                io::ErrorKind::NotFound,
+                "atomic recovery storage probe disappeared before guarded cleanup",
+            ),
+        }),
+        (None, Err(cleanup)) => Err(RecoveryError::FileIo(cleanup)),
+        (Some(operation), Ok(_)) => Err(RecoveryError::FileIo(operation)),
+        (Some(operation), Err(cleanup)) => Err(RecoveryError::ProbeOperationAndCleanupFailed {
+            path: target.to_path_buf(),
+            operation: Box::new(operation),
+            cleanup: Box::new(cleanup),
+        }),
+    }
+}
+
 /// A validation, corruption, I/O, or durability failure in recovery storage.
 #[derive(Debug, thiserror::Error)]
 pub enum RecoveryError {
@@ -618,6 +875,35 @@ pub enum RecoveryError {
     OperationLockPoisoned {
         /// The affected store root.
         root: PathBuf,
+    },
+
+    /// The checked sequence used for unique probe names was exhausted.
+    #[error("recovery storage probe sequence is exhausted")]
+    ProbeSequenceExhausted,
+
+    /// Every reserved probe filename collided with an existing entry.
+    #[error(
+        "could not reserve a recovery storage probe beneath {root:?} after {attempts} attempts"
+    )]
+    ProbeNameExhausted {
+        /// Configured Recovery store root.
+        root: PathBuf,
+        /// Number of unique names attempted.
+        attempts: u64,
+    },
+
+    /// The durability probe failed and its committed probe file could not be
+    /// cleaned up safely.
+    #[error(
+        "recovery storage probe at {path:?} failed ({operation}); cleanup also failed ({cleanup})"
+    )]
+    ProbeOperationAndCleanupFailed {
+        /// Probe path that may still be present.
+        path: PathBuf,
+        /// Original atomic-write or durability failure.
+        operation: Box<FileIoError>,
+        /// Guarded cleanup failure.
+        cleanup: Box<FileIoError>,
     },
 
     /// The configured store root is empty, a symlink, or not a directory.
@@ -769,6 +1055,22 @@ pub enum RecoveryError {
         /// The document-state failure.
         #[source]
         source: TransactionError,
+    },
+
+    /// The Recovery record was atomically renamed into place, but syncing its
+    /// parent directory failed. The exact committed identity is retained so a
+    /// later guarded cleanup cannot target an obsolete record.
+    #[error(
+        "recovery record committed at {path:?} as {revision:?}, but syncing its parent directory failed; durability is uncertain: {source}"
+    )]
+    CommittedButDirectorySyncFailed {
+        /// Recovery path whose new bytes are already visible.
+        path: PathBuf,
+        /// Exact physical identity of the visible record.
+        revision: RecoveryRevision,
+        /// Parent-directory sync failure.
+        #[source]
+        source: io::Error,
     },
 
     /// A direct store-directory operation failed.
@@ -1541,7 +1843,62 @@ mod tests {
             store.list_blocking(),
             Err(RecoveryError::InvalidRecoveryFilename { .. })
         ));
+        let tolerant = must_ok(store.list_tolerant_blocking());
+        assert_eq!(tolerant.ids(), expected);
+        assert_eq!(tolerant.diagnostics().len(), 1);
+        assert!(matches!(
+            tolerant.diagnostics().first(),
+            Some(RecoveryError::InvalidRecoveryFilename { .. })
+        ));
         cleanup(&store);
+    }
+
+    #[test]
+    fn writable_probe_creates_a_real_store_and_leaves_no_probe_file() {
+        let store = test_store("writable-probe");
+        assert!(!store.root().exists());
+
+        must_ok(store.probe_writable_blocking());
+
+        let metadata = must_ok(fs::symlink_metadata(store.root()));
+        assert!(metadata.is_dir());
+        assert!(!metadata.file_type().is_symlink());
+        let entries = must_ok(fs::read_dir(store.root()));
+        let entries = must_ok(entries.collect::<Result<Vec<_>, _>>());
+        assert!(entries.is_empty());
+        cleanup(&store);
+    }
+
+    #[test]
+    fn writable_probe_rejects_a_regular_file_as_the_store_root() {
+        let store = test_store("probe-file-root");
+        must_ok(fs::write(store.root(), b"not a directory"));
+
+        assert!(matches!(
+            store.probe_writable_blocking(),
+            Err(RecoveryError::Io { .. }) | Err(RecoveryError::InvalidStoreRoot { .. })
+        ));
+
+        must_ok(fs::remove_file(store.root()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn writable_probe_rejects_a_symlink_store_root() {
+        use std::os::unix::fs::symlink;
+
+        let store = test_store("probe-symlink-root");
+        let actual = store.root().with_extension("actual");
+        must_ok(fs::create_dir_all(&actual));
+        must_ok(symlink(&actual, store.root()));
+
+        assert!(matches!(
+            store.probe_writable_blocking(),
+            Err(RecoveryError::InvalidStoreRoot { .. })
+        ));
+
+        must_ok(fs::remove_file(store.root()));
+        must_ok(fs::remove_dir_all(actual));
     }
 
     #[test]
@@ -1578,6 +1935,48 @@ mod tests {
             RecoveryRemovalOutcome::Missing
         );
         assert!(must_ok(store.list_blocking()).is_empty());
+        cleanup(&store);
+    }
+
+    #[test]
+    fn conditional_write_never_overwrites_an_unowned_recovery_record() {
+        let store = test_store("conditional-write");
+        let id = RecoveryId::from_stable_key(b"conditional-write");
+        let crash_snapshot = DocumentBuffer::from_text("older crash bytes").snapshot();
+        let live_snapshot = DocumentBuffer::from_text("new live bytes").snapshot();
+        let crash_revision = must_ok(store.write_if_current_blocking(
+            id,
+            &crash_snapshot,
+            None,
+            None,
+            RecoveryWritePrecondition::Missing,
+        ));
+
+        assert!(matches!(
+            store.write_if_current_blocking(
+                id,
+                &live_snapshot,
+                None,
+                None,
+                RecoveryWritePrecondition::Missing,
+            ),
+            Err(RecoveryError::FileIo(FileIoError::PreconditionFailed {
+                expected: SavePrecondition::Missing,
+                actual: Some(actual),
+                ..
+            })) if actual == crash_revision.file_revision()
+        ));
+        assert_eq!(must_ok(store.read_blocking(id)).text(), "older crash bytes");
+
+        let live_revision = must_ok(store.write_if_current_blocking(
+            id,
+            &live_snapshot,
+            None,
+            None,
+            RecoveryWritePrecondition::Unmodified(crash_revision),
+        ));
+        assert_ne!(live_revision, crash_revision);
+        assert_eq!(must_ok(store.read_blocking(id)).text(), "new live bytes");
         cleanup(&store);
     }
 

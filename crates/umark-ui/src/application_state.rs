@@ -8,13 +8,16 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 use umark_workspace::{
-    MAX_RESTORE_JSON_BYTES, WORKSPACE_RESTORE_VERSION, WorkspaceError, WorkspaceRestoreStateV1,
+    AutosavePreferences, MAX_RESTORE_JSON_BYTES, WORKSPACE_RESTORE_VERSION, WorkspaceError,
+    WorkspaceRestoreStateV1,
 };
 
 use crate::shell_state::{SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, ShellUiPreferences};
 
-/// Supported schema version for [`PersistedApplicationStateV1`].
-pub const APPLICATION_STATE_VERSION: u32 = 1;
+/// Current schema version for [`PersistedApplicationStateV2`].
+pub const APPLICATION_STATE_VERSION: u32 = 2;
+/// Historical schema version accepted for deliberate migration.
+pub const APPLICATION_STATE_V1_VERSION: u32 = 1;
 /// Maximum accepted combined application-state JSON size.
 ///
 /// The application storage boundary enforces the same four-MiB ceiling. The
@@ -31,7 +34,7 @@ pub const MAX_APPLICATION_RESTORE_TABS: usize = 100;
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PersistedApplicationStateV1 {
-    /// Must equal [`APPLICATION_STATE_VERSION`].
+    /// Must equal [`APPLICATION_STATE_V1_VERSION`].
     pub version: u32,
     /// Renderer-neutral appearance and sidebar preferences.
     pub shell: ShellUiPreferences,
@@ -42,7 +45,7 @@ pub struct PersistedApplicationStateV1 {
 impl Default for PersistedApplicationStateV1 {
     fn default() -> Self {
         Self {
-            version: APPLICATION_STATE_VERSION,
+            version: APPLICATION_STATE_V1_VERSION,
             shell: ShellUiPreferences::default(),
             workspace: WorkspaceRestoreStateV1::default(),
         }
@@ -84,39 +87,137 @@ impl PersistedApplicationStateV1 {
 
     /// Validates schema versions, bounded workspace state, and sidebar widths.
     pub fn validate(&self) -> Result<(), ApplicationStateError> {
+        if self.version != APPLICATION_STATE_V1_VERSION {
+            return Err(ApplicationStateError::UnsupportedVersion {
+                actual: self.version,
+                expected: APPLICATION_STATE_V1_VERSION,
+            });
+        }
+        validate_common(&self.shell, &self.workspace)
+    }
+}
+
+/// Current application-state payload with explicit autosave preferences.
+///
+/// The schema remains path-only: untitled document contents and Recovery
+/// payloads are deliberately stored by the separate Recovery subsystem.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PersistedApplicationStateV2 {
+    /// Must equal [`APPLICATION_STATE_VERSION`].
+    pub version: u32,
+    /// Renderer-neutral appearance and sidebar preferences.
+    pub shell: ShellUiPreferences,
+    /// Validated application autosave policy.
+    pub autosave: AutosavePreferences,
+    /// Path-only workspace and file-backed tab restore state.
+    pub workspace: WorkspaceRestoreStateV1,
+}
+
+impl Default for PersistedApplicationStateV2 {
+    fn default() -> Self {
+        Self {
+            version: APPLICATION_STATE_VERSION,
+            shell: ShellUiPreferences::default(),
+            autosave: AutosavePreferences::default(),
+            workspace: WorkspaceRestoreStateV1::default(),
+        }
+    }
+}
+
+impl PersistedApplicationStateV2 {
+    /// Encodes a validated version-2 state payload as readable JSON.
+    pub fn to_json_pretty(&self) -> Result<Vec<u8>, ApplicationStateError> {
+        self.validate()?;
+        let output = serde_json::to_vec_pretty(self)
+            .map_err(|error| ApplicationStateError::InvalidJson(error.to_string()))?;
+        enforce_json_size(output.len())?;
+        Ok(output)
+    }
+
+    /// Decodes version 2 or deliberately migrates a valid version-1 payload.
+    ///
+    /// Version 1 receives [`AutosavePreferences::default`]. Unknown versions
+    /// fail closed; malformed fields are never silently replaced.
+    pub fn from_json(input: &[u8]) -> Result<Self, ApplicationStateError> {
+        enforce_json_size(input.len())?;
+        let envelope: ApplicationStateVersionEnvelope = serde_json::from_slice(input)
+            .map_err(|error| ApplicationStateError::InvalidJson(error.to_string()))?;
+        match envelope.version {
+            APPLICATION_STATE_V1_VERSION => {
+                let previous: PersistedApplicationStateV1 = serde_json::from_slice(input)
+                    .map_err(|error| ApplicationStateError::InvalidJson(error.to_string()))?;
+                previous.validate()?;
+                Ok(Self {
+                    version: APPLICATION_STATE_VERSION,
+                    shell: previous.shell,
+                    autosave: AutosavePreferences::default(),
+                    workspace: previous.workspace,
+                })
+            }
+            APPLICATION_STATE_VERSION => {
+                let state: Self = serde_json::from_slice(input)
+                    .map_err(|error| ApplicationStateError::InvalidJson(error.to_string()))?;
+                state.validate()?;
+                Ok(state)
+            }
+            actual => Err(ApplicationStateError::UnsupportedVersion {
+                actual,
+                expected: APPLICATION_STATE_VERSION,
+            }),
+        }
+    }
+
+    /// Validates all bounded fields without probing the filesystem.
+    pub fn validate(&self) -> Result<(), ApplicationStateError> {
         if self.version != APPLICATION_STATE_VERSION {
             return Err(ApplicationStateError::UnsupportedVersion {
                 actual: self.version,
                 expected: APPLICATION_STATE_VERSION,
             });
         }
-        if self.workspace.version != WORKSPACE_RESTORE_VERSION {
-            return Err(ApplicationStateError::Workspace(
-                WorkspaceError::UnsupportedStateVersion {
-                    version: self.workspace.version,
-                    expected: WORKSPACE_RESTORE_VERSION,
-                },
-            ));
-        }
-        validate_sidebar_width("left_sidebar_width", self.shell.left_sidebar_width)?;
-        validate_sidebar_width("right_sidebar_width", self.shell.right_sidebar_width)?;
-        if self.workspace.open_tabs.len() > MAX_APPLICATION_RESTORE_TABS {
-            return Err(ApplicationStateError::FieldLimitExceeded {
-                field: "workspace.open_tabs",
-                actual: self.workspace.open_tabs.len(),
-                limit: MAX_APPLICATION_RESTORE_TABS,
-            });
-        }
-
-        // `to_json_pretty` performs Workspace Core's structural validation
-        // without filesystem probing. Discarding these temporary schema bytes
-        // does not materialize or serialize document contents because the DTO
-        // only contains bounded paths.
-        self.workspace
-            .to_json_pretty()
-            .map(|_| ())
-            .map_err(ApplicationStateError::Workspace)
+        self.autosave.validate().map_err(|error| {
+            ApplicationStateError::InvalidAutosavePreferences(error.to_string())
+        })?;
+        validate_common(&self.shell, &self.workspace)
     }
+}
+
+#[derive(Deserialize)]
+struct ApplicationStateVersionEnvelope {
+    version: u32,
+}
+
+fn validate_common(
+    shell: &ShellUiPreferences,
+    workspace: &WorkspaceRestoreStateV1,
+) -> Result<(), ApplicationStateError> {
+    if workspace.version != WORKSPACE_RESTORE_VERSION {
+        return Err(ApplicationStateError::Workspace(
+            WorkspaceError::UnsupportedStateVersion {
+                version: workspace.version,
+                expected: WORKSPACE_RESTORE_VERSION,
+            },
+        ));
+    }
+    validate_sidebar_width("left_sidebar_width", shell.left_sidebar_width)?;
+    validate_sidebar_width("right_sidebar_width", shell.right_sidebar_width)?;
+    if workspace.open_tabs.len() > MAX_APPLICATION_RESTORE_TABS {
+        return Err(ApplicationStateError::FieldLimitExceeded {
+            field: "workspace.open_tabs",
+            actual: workspace.open_tabs.len(),
+            limit: MAX_APPLICATION_RESTORE_TABS,
+        });
+    }
+
+    // `to_json_pretty` performs Workspace Core's structural validation
+    // without filesystem probing. Discarding these temporary schema bytes
+    // does not materialize or serialize document contents because the DTO
+    // only contains bounded paths.
+    workspace
+        .to_json_pretty()
+        .map(|_| ())
+        .map_err(ApplicationStateError::Workspace)
 }
 
 fn enforce_json_size(actual: usize) -> Result<(), ApplicationStateError> {
@@ -163,6 +264,8 @@ pub enum ApplicationStateError {
         /// Rejected logical-pixel value.
         requested: f32,
     },
+    /// Autosave preferences violated their bounded delay contract.
+    InvalidAutosavePreferences(String),
     /// A bounded restore collection exceeded the renderer-session limit.
     FieldLimitExceeded {
         /// Name of the rejected DTO field.
@@ -193,6 +296,12 @@ impl fmt::Display for ApplicationStateError {
                 formatter,
                 "application state field {field} has invalid sidebar width {requested}"
             ),
+            Self::InvalidAutosavePreferences(message) => {
+                write!(
+                    formatter,
+                    "application autosave preferences are invalid: {message}"
+                )
+            }
             Self::FieldLimitExceeded {
                 field,
                 actual,
@@ -244,6 +353,82 @@ mod tests {
         let encoded = state.to_json_pretty()?;
         let decoded = PersistedApplicationStateV1::from_json(&encoded)?;
         assert_eq!(decoded, state);
+        Ok(())
+    }
+
+    #[test]
+    fn version_two_roundtrip_preserves_explicit_autosave_preferences()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let state = PersistedApplicationStateV2 {
+            autosave: AutosavePreferences::try_new(false, 1_250)?,
+            shell: ShellUiPreferences {
+                theme_preference: ThemePreference::CatppuccinMacchiato,
+                left_sidebar_visible: false,
+                ..ShellUiPreferences::default()
+            },
+            workspace: WorkspaceRestoreStateV1 {
+                open_tabs: vec![PathBuf::from("/workspace/note.md")],
+                active_tab: Some(PathBuf::from("/workspace/note.md")),
+                ..WorkspaceRestoreStateV1::default()
+            },
+            ..PersistedApplicationStateV2::default()
+        };
+
+        let encoded = state.to_json_pretty()?;
+        let decoded = PersistedApplicationStateV2::from_json(&encoded)?;
+        assert_eq!(decoded, state);
+        assert!(!decoded.autosave.enabled);
+        assert_eq!(decoded.autosave.delay_ms, 1_250);
+        Ok(())
+    }
+
+    #[test]
+    fn version_one_migrates_to_version_two_with_safe_autosave_defaults()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let previous = PersistedApplicationStateV1 {
+            shell: ShellUiPreferences {
+                right_sidebar_visible: false,
+                ..ShellUiPreferences::default()
+            },
+            workspace: WorkspaceRestoreStateV1 {
+                root: Some(PathBuf::from("/workspace")),
+                ..WorkspaceRestoreStateV1::default()
+            },
+            ..PersistedApplicationStateV1::default()
+        };
+
+        let migrated = PersistedApplicationStateV2::from_json(&previous.to_json_pretty()?)?;
+        assert_eq!(migrated.version, APPLICATION_STATE_VERSION);
+        assert_eq!(migrated.shell, previous.shell);
+        assert_eq!(migrated.workspace, previous.workspace);
+        assert_eq!(migrated.autosave, AutosavePreferences::default());
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_or_unknown_version_two_autosave_fields_fail_closed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut invalid_delay = serde_json::to_value(PersistedApplicationStateV2::default())?;
+        invalid_delay["autosave"]["delay_ms"] = serde_json::json!(1);
+        assert!(matches!(
+            PersistedApplicationStateV2::from_json(&serde_json::to_vec(&invalid_delay)?),
+            Err(ApplicationStateError::InvalidJson(_))
+                | Err(ApplicationStateError::InvalidAutosavePreferences(_))
+        ));
+
+        let mut unknown_field = serde_json::to_value(PersistedApplicationStateV2::default())?;
+        unknown_field["autosave"]["future_policy"] = serde_json::json!(true);
+        assert!(matches!(
+            PersistedApplicationStateV2::from_json(&serde_json::to_vec(&unknown_field)?),
+            Err(ApplicationStateError::InvalidJson(_))
+        ));
+
+        let mut unknown_version = serde_json::to_value(PersistedApplicationStateV2::default())?;
+        unknown_version["version"] = serde_json::json!(99);
+        assert!(matches!(
+            PersistedApplicationStateV2::from_json(&serde_json::to_vec(&unknown_version)?),
+            Err(ApplicationStateError::UnsupportedVersion { actual: 99, .. })
+        ));
         Ok(())
     }
 
@@ -339,7 +524,7 @@ mod tests {
 
     #[test]
     fn schema_has_no_document_undo_or_clipboard_payload_fields() -> Result<(), serde_json::Error> {
-        let value = serde_json::to_value(PersistedApplicationStateV1::default())?;
+        let value = serde_json::to_value(PersistedApplicationStateV2::default())?;
         let text = value.to_string();
         for forbidden in [
             "document_text",

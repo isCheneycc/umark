@@ -11,6 +11,8 @@ pub mod termination;
 pub mod trash;
 pub mod workspace;
 
+pub use application::application_recovery_directory;
+
 #[cfg(target_os = "macos")]
 pub use termination::{
     NativeTerminationAlertRequest, NativeTerminationChoice, NativeTerminationReply,

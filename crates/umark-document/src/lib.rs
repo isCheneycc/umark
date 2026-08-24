@@ -35,8 +35,8 @@ pub use file_io::{
 pub use line_ending::LineEnding;
 pub use offset::{CharOffset, DocumentError, LineIndex, OffsetEncoding, Utf8Offset, Utf16Offset};
 pub use recovery::{
-    MAX_RECOVERY_PAYLOAD_BYTES, RecoveredDocument, RecoveryError, RecoveryId,
-    RecoveryRemovalOutcome, RecoveryRevision, RecoveryStore,
+    MAX_RECOVERY_PAYLOAD_BYTES, RecoveredDocument, RecoveryError, RecoveryId, RecoveryListing,
+    RecoveryRemovalOutcome, RecoveryRevision, RecoveryStore, RecoveryWritePrecondition,
 };
 pub use selection::Selection;
 pub use span::SourceSpan;

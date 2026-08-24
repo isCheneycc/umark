@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use gpui::{AppContext, Entity};
-use umark_document::{DocumentBuffer, DocumentRevision, FileIoError, Utf8Offset};
+use umark_document::{DocumentBuffer, DocumentRevision, FileIoError, RecoveryId, Utf8Offset};
 use umark_preview::NativePreview;
 use umark_source_editor::SourceEditor;
 use umark_workspace::{
@@ -447,7 +447,29 @@ pub struct ReadyDocumentSession {
     source_editor: Entity<SourceEditor>,
     preview: Entity<NativePreview>,
     persistence: DocumentPersistenceSession,
+    recovery_id: RecoveryId,
     editing_mode: RealFileEditingMode,
+}
+
+/// Renderer-independent backing state bound atomically to a Ready file view.
+pub(crate) struct ReadyFileBinding {
+    pub(crate) persistence: DocumentPersistenceSession,
+    pub(crate) recovery_id: RecoveryId,
+    pub(crate) editing_mode: RealFileEditingMode,
+}
+
+impl ReadyFileBinding {
+    pub(crate) const fn new(
+        persistence: DocumentPersistenceSession,
+        recovery_id: RecoveryId,
+        editing_mode: RealFileEditingMode,
+    ) -> Self {
+        Self {
+            persistence,
+            recovery_id,
+            editing_mode,
+        }
+    }
 }
 
 /// Why a real-file editor is currently editable or read-only.
@@ -494,8 +516,13 @@ impl ReadyDocumentSession {
             document,
             source_editor,
             preview,
-            persistence,
-            RealFileEditingMode::Editable,
+            ReadyFileBinding::new(
+                persistence,
+                RecoveryId::from_stable_key(
+                    format!("umark-ui-test-session:{}", descriptor.id.get()).as_bytes(),
+                ),
+                RealFileEditingMode::Editable,
+            ),
             cx,
         )
     }
@@ -511,10 +538,14 @@ impl ReadyDocumentSession {
         document: Entity<DocumentBuffer>,
         source_editor: Entity<SourceEditor>,
         preview: Entity<NativePreview>,
-        mut persistence: DocumentPersistenceSession,
-        editing_mode: RealFileEditingMode,
+        binding: ReadyFileBinding,
         cx: &C,
     ) -> Result<Self, DocumentSessionError> {
+        let ReadyFileBinding {
+            mut persistence,
+            recovery_id,
+            editing_mode,
+        } = binding;
         let (editor_document_id, read_only) = source_editor.read_with(cx, |editor, _| {
             (editor.document().entity_id(), editor.is_read_only())
         });
@@ -533,10 +564,17 @@ impl ReadyDocumentSession {
                 actual: persistence.session_id(),
             });
         }
-        if persistence.target() != descriptor.canonical_path.as_path() {
+        let canonical_path =
+            descriptor
+                .canonical_path()
+                .ok_or(DocumentSessionError::BackingMismatch {
+                    session_id: descriptor.id,
+                    detail: "file persistence requires a file-backed tab",
+                })?;
+        if persistence.target() != Some(canonical_path) {
             return Err(DocumentSessionError::PersistencePathMismatch {
-                expected: descriptor.canonical_path.clone(),
-                actual: persistence.target().to_path_buf(),
+                expected: canonical_path.to_path_buf(),
+                actual: persistence.target().map(Path::to_path_buf),
             });
         }
         persistence.set_document_dirty(document.read_with(cx, |document, _| document.is_dirty()));
@@ -545,6 +583,63 @@ impl ReadyDocumentSession {
             source_editor,
             preview,
             persistence,
+            recovery_id,
+            editing_mode,
+        })
+    }
+
+    /// Binds a first-class pathless document to one editor and Preview entity.
+    ///
+    /// A pathless persistence coordinator tracks dirty/save state without a
+    /// placeholder target. Cmd+S must first choose a real target through Save
+    /// As, which promotes this same coordinator after the write succeeds.
+    pub(crate) fn try_new_untitled<C: AppContext>(
+        descriptor: &TabDescriptor,
+        document: Entity<DocumentBuffer>,
+        source_editor: Entity<SourceEditor>,
+        preview: Entity<NativePreview>,
+        mut persistence: DocumentPersistenceSession,
+        editing_mode: RealFileEditingMode,
+        cx: &C,
+    ) -> Result<Self, DocumentSessionError> {
+        let recovery_id =
+            descriptor
+                .recovery_id()
+                .ok_or(DocumentSessionError::BackingMismatch {
+                    session_id: descriptor.id,
+                    detail: "pathless Ready session requires an Untitled tab",
+                })?;
+        let (editor_document_id, read_only) = source_editor.read_with(cx, |editor, _| {
+            (editor.document().entity_id(), editor.is_read_only())
+        });
+        if editor_document_id != document.entity_id() {
+            return Err(DocumentSessionError::MismatchedDocumentEntity);
+        }
+        if read_only != editing_mode.is_read_only() {
+            return Err(DocumentSessionError::SourceEditorEditingModeMismatch {
+                expected: editing_mode,
+                actual_read_only: read_only,
+            });
+        }
+        if persistence.session_id() != descriptor.id {
+            return Err(DocumentSessionError::PersistenceSessionMismatch {
+                expected: descriptor.id,
+                actual: persistence.session_id(),
+            });
+        }
+        if persistence.target().is_some() {
+            return Err(DocumentSessionError::BackingMismatch {
+                session_id: descriptor.id,
+                detail: "Untitled persistence unexpectedly has a file target",
+            });
+        }
+        persistence.set_document_dirty(document.read_with(cx, |document, _| document.is_dirty()));
+        Ok(Self {
+            document,
+            source_editor,
+            preview,
+            persistence,
+            recovery_id,
             editing_mode,
         })
     }
@@ -576,6 +671,18 @@ impl ReadyDocumentSession {
     /// Returns mutable persistence access for shell orchestration.
     pub const fn persistence_mut(&mut self) -> &mut DocumentPersistenceSession {
         &mut self.persistence
+    }
+
+    /// Returns the stable Recovery slot for either backing kind.
+    #[must_use]
+    pub const fn recovery_id(&self) -> RecoveryId {
+        self.recovery_id
+    }
+
+    /// Reports whether the session has no file target yet.
+    #[must_use]
+    pub const fn is_untitled(&self) -> bool {
+        self.persistence.is_untitled()
     }
 
     /// Returns the current explicit real-file editing mode.
@@ -660,6 +767,73 @@ impl UiDocumentSession {
             analysis: DocumentAnalysisSession::new(descriptor.id),
             descriptor,
             load_state: DocumentLoadState::Loading(ticket),
+            view_mode: DocumentViewMode::Source,
+            projected_revision: None,
+            preview_generation: PreviewDocumentGeneration::INITIAL,
+            outline_rows: Vec::new(),
+            source_heading: None,
+            preview_heading: None,
+        })
+    }
+
+    /// Creates a Ready pathless session without passing through file loading.
+    ///
+    /// The supplied Ready session must already be bound to the same Untitled
+    /// descriptor and sole document entity.
+    pub fn ready_untitled(
+        descriptor: TabDescriptor,
+        session: ReadyDocumentSession,
+    ) -> Result<Self, DocumentSessionError> {
+        if descriptor.recovery_id() != Some(session.recovery_id()) || !session.is_untitled() {
+            return Err(DocumentSessionError::BackingMismatch {
+                session_id: descriptor.id,
+                detail: "Untitled descriptor and Ready Recovery identity differ",
+            });
+        }
+        Ok(Self {
+            analysis: DocumentAnalysisSession::new(descriptor.id),
+            descriptor,
+            load_state: DocumentLoadState::Ready {
+                generation: DocumentLoadGeneration(0),
+                session: Box::new(session),
+            },
+            view_mode: DocumentViewMode::Source,
+            projected_revision: None,
+            preview_generation: PreviewDocumentGeneration::INITIAL,
+            outline_rows: Vec::new(),
+            source_heading: None,
+            preview_heading: None,
+        })
+    }
+
+    /// Creates a Ready file-associated session from validated Recovery bytes.
+    ///
+    /// This bypasses a new disk load but retains the Recovery record's exact
+    /// source revision as the future conflict-checking save precondition.
+    pub fn ready_recovered_file(
+        descriptor: TabDescriptor,
+        session: ReadyDocumentSession,
+    ) -> Result<Self, DocumentSessionError> {
+        let canonical_path =
+            descriptor
+                .canonical_path()
+                .ok_or(DocumentSessionError::BackingMismatch {
+                    session_id: descriptor.id,
+                    detail: "recovered file session requires a file-backed tab",
+                })?;
+        if session.persistence().target() != Some(canonical_path) || session.is_untitled() {
+            return Err(DocumentSessionError::BackingMismatch {
+                session_id: descriptor.id,
+                detail: "recovered file descriptor and persistence target differ",
+            });
+        }
+        Ok(Self {
+            analysis: DocumentAnalysisSession::new(descriptor.id),
+            descriptor,
+            load_state: DocumentLoadState::Ready {
+                generation: DocumentLoadGeneration(0),
+                session: Box::new(session),
+            },
             view_mode: DocumentViewMode::Source,
             projected_revision: None,
             preview_generation: PreviewDocumentGeneration::INITIAL,
@@ -857,10 +1031,17 @@ fn validate_ticket(
             actual: ticket.session_id,
         });
     }
-    if descriptor.canonical_path != ticket.canonical_path {
+    let canonical_path =
+        descriptor
+            .canonical_path()
+            .ok_or(DocumentSessionError::BackingMismatch {
+                session_id: descriptor.id,
+                detail: "document load ticket cannot target an Untitled tab",
+            })?;
+    if canonical_path != ticket.canonical_path {
         return Err(DocumentSessionError::SessionPathChanged {
             session_id: descriptor.id,
-            expected: descriptor.canonical_path.clone(),
+            expected: canonical_path.to_path_buf(),
             actual: ticket.canonical_path.clone(),
         });
     }
@@ -919,7 +1100,14 @@ pub enum DocumentSessionError {
         /// Descriptor target expected by the renderer session.
         expected: PathBuf,
         /// Persistence target supplied by the caller.
-        actual: PathBuf,
+        actual: Option<PathBuf>,
+    },
+    /// Tab backing and renderer persistence kind disagree.
+    BackingMismatch {
+        /// Affected renderer session.
+        session_id: DocumentSessionId,
+        /// Stable invariant description without document content.
+        detail: &'static str,
     },
     /// A real-file Source Editor's actual read-only state disagreed with its
     /// explicit fail-closed editing mode.
@@ -970,6 +1158,11 @@ impl fmt::Display for DocumentSessionError {
                 formatter,
                 "document persistence target {actual:?} does not match {expected:?}"
             ),
+            Self::BackingMismatch { session_id, detail } => write!(
+                formatter,
+                "document session {} backing invariant failed: {detail}",
+                session_id.get()
+            ),
             Self::SourceEditorEditingModeMismatch {
                 expected,
                 actual_read_only,
@@ -994,7 +1187,7 @@ mod tests {
     use gpui::{AppContext, Context, IntoElement, Render, TestAppContext, Window, div};
     use umark_document::{FileContentHash, FileRevision, Selection};
     use umark_theme::umark_light;
-    use umark_workspace::{DocumentPersistenceState, SaveAcceptance};
+    use umark_workspace::{DocumentPersistenceState, SaveAcceptance, TabLocation};
 
     use super::*;
 
@@ -1043,10 +1236,19 @@ mod tests {
     fn descriptor(id: DocumentSessionId, name: &str) -> TabDescriptor {
         TabDescriptor {
             id,
-            path: PathBuf::from(format!("/display/{name}")),
-            canonical_path: PathBuf::from(format!("/canonical/{name}")),
+            location: TabLocation::File {
+                path: PathBuf::from(format!("/display/{name}")),
+                canonical_path: PathBuf::from(format!("/canonical/{name}")),
+            },
             title: OsString::from(name),
         }
+    }
+
+    fn canonical(descriptor: &TabDescriptor) -> PathBuf {
+        descriptor
+            .canonical_path()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| panic!("test descriptor must be file-backed"))
     }
 
     fn observe_ready<C: AppContext>(
@@ -1139,7 +1341,7 @@ mod tests {
         let mut coordinator = DocumentLoadCoordinator::new()?;
         let id = session(1)?;
         let descriptor = descriptor(id, "note.md");
-        let ticket = spawned(coordinator.prepare(id, descriptor.canonical_path.clone())?)?;
+        let ticket = spawned(coordinator.prepare(id, canonical(&descriptor))?)?;
         let mut ui_session = UiDocumentSession::loading(descriptor, ticket.clone())?;
         let stale = DocumentLoadGeneration(ticket.generation().get() + 1);
         let error = DocumentOpenErrorView::new(DocumentOpenErrorKind::NotFound, None);
@@ -1170,10 +1372,9 @@ mod tests {
         let second_id = session(2)?;
         let first_descriptor = descriptor(first_id, "first.md");
         let second_descriptor = descriptor(second_id, "second.md");
-        let first_ticket =
-            spawned(coordinator.prepare(first_id, first_descriptor.canonical_path.clone())?)?;
+        let first_ticket = spawned(coordinator.prepare(first_id, canonical(&first_descriptor))?)?;
         let second_ticket =
-            spawned(coordinator.prepare(second_id, second_descriptor.canonical_path.clone())?)?;
+            spawned(coordinator.prepare(second_id, canonical(&second_descriptor))?)?;
         let mut first = UiDocumentSession::loading(first_descriptor, first_ticket.clone())?;
         let second = UiDocumentSession::loading(second_descriptor, second_ticket.clone())?;
 
@@ -1215,7 +1416,7 @@ mod tests {
         let mut coordinator = DocumentLoadCoordinator::new()?;
         let id = session(1)?;
         let descriptor = descriptor(id, "heading.md");
-        let ticket = spawned(coordinator.prepare(id, descriptor.canonical_path.clone())?)?;
+        let ticket = spawned(coordinator.prepare(id, canonical(&descriptor))?)?;
         let mut ui_session = UiDocumentSession::loading(descriptor, ticket)?;
         let future = PreviewDocumentGeneration::INITIAL.checked_next()?;
 
@@ -1240,7 +1441,7 @@ mod tests {
         let mut coordinator = DocumentLoadCoordinator::new()?;
         let id = session(1)?;
         let descriptor = descriptor(id, "analysis.md");
-        let ticket = spawned(coordinator.prepare(id, descriptor.canonical_path.clone())?)?;
+        let ticket = spawned(coordinator.prepare(id, canonical(&descriptor))?)?;
         let mut ui_session = UiDocumentSession::loading(descriptor, ticket)?;
 
         let preparation = ui_session
@@ -1305,12 +1506,9 @@ mod tests {
             let read_only_preview = cx.new(|preview_cx| {
                 NativePreview::new(Arc::new(Default::default()), umark_light(), preview_cx)
             });
-            let read_only_persistence = DocumentPersistenceSession::for_loaded_file(
-                id,
-                descriptor.canonical_path.clone(),
-                revision,
-            )
-            .unwrap_or_else(|error| panic!("failed to initialize persistence: {error}"));
+            let read_only_persistence =
+                DocumentPersistenceSession::for_loaded_file(id, canonical(&descriptor), revision)
+                    .unwrap_or_else(|error| panic!("failed to initialize persistence: {error}"));
             assert!(matches!(
                 ReadyDocumentSession::try_new(
                     &descriptor,
@@ -1337,19 +1535,19 @@ mod tests {
             let gated_preview = cx.new(|preview_cx| {
                 NativePreview::new(Arc::new(Default::default()), umark_light(), preview_cx)
             });
-            let gated_persistence = DocumentPersistenceSession::for_loaded_file(
-                id,
-                descriptor.canonical_path.clone(),
-                revision,
-            )
-            .unwrap_or_else(|error| panic!("failed to initialize persistence: {error}"));
+            let gated_persistence =
+                DocumentPersistenceSession::for_loaded_file(id, canonical(&descriptor), revision)
+                    .unwrap_or_else(|error| panic!("failed to initialize persistence: {error}"));
             let mut gated = ReadyDocumentSession::try_new_with_editing_mode(
                 &descriptor,
                 gated_document,
                 gated_editor,
                 gated_preview,
-                gated_persistence,
-                RealFileEditingMode::ReadOnlySafeTerminationUnavailable,
+                ReadyFileBinding::new(
+                    gated_persistence,
+                    RecoveryId::from_stable_key(b"gated-test-session"),
+                    RealFileEditingMode::ReadOnlySafeTerminationUnavailable,
+                ),
                 cx,
             )
             .unwrap_or_else(|error| panic!("failed to bind gated Ready session: {error}"));
@@ -1371,12 +1569,9 @@ mod tests {
             let preview = cx.new(|preview_cx| {
                 NativePreview::new(Arc::new(Default::default()), umark_light(), preview_cx)
             });
-            let persistence = DocumentPersistenceSession::for_loaded_file(
-                id,
-                descriptor.canonical_path.clone(),
-                revision,
-            )
-            .unwrap_or_else(|error| panic!("failed to initialize persistence: {error}"));
+            let persistence =
+                DocumentPersistenceSession::for_loaded_file(id, canonical(&descriptor), revision)
+                    .unwrap_or_else(|error| panic!("failed to initialize persistence: {error}"));
             assert!(matches!(
                 ReadyDocumentSession::try_new(
                     &descriptor,
@@ -1401,7 +1596,7 @@ mod tests {
                 .unwrap_or_else(|error| panic!("invalid alternate test session: {error}"));
             let persistence = DocumentPersistenceSession::for_loaded_file(
                 wrong_id,
-                descriptor.canonical_path.clone(),
+                canonical(&descriptor),
                 revision,
             )
             .unwrap_or_else(|error| panic!("failed to initialize persistence: {error}"));
@@ -1431,15 +1626,17 @@ mod tests {
                 .join(format!("umark-confirmed-reload-{}.md", std::process::id()));
             let descriptor = TabDescriptor {
                 id,
-                path: target.clone(),
-                canonical_path: target,
+                location: TabLocation::File {
+                    path: target.clone(),
+                    canonical_path: target,
+                },
                 title: OsString::from("reload.md"),
             };
             let mut load_coordinator = DocumentLoadCoordinator::new()
                 .unwrap_or_else(|error| panic!("failed to create load coordinator: {error}"));
             let ticket = spawned(
                 load_coordinator
-                    .prepare(id, descriptor.canonical_path.clone())
+                    .prepare(id, canonical(&descriptor))
                     .unwrap_or_else(|error| panic!("failed to prepare load: {error}")),
             )
             .unwrap_or_else(|error| panic!("load did not spawn: {error}"));
@@ -1456,7 +1653,7 @@ mod tests {
             let old_file_revision = FileRevision::new(FileContentHash::from_bytes([1; 32]), 13);
             let old_persistence = DocumentPersistenceSession::for_loaded_file(
                 id,
-                descriptor.canonical_path.clone(),
+                canonical(&descriptor),
                 old_file_revision,
             )
             .unwrap_or_else(|error| panic!("failed to initialize old persistence: {error}"));
@@ -1491,7 +1688,7 @@ mod tests {
             });
             let rejected_persistence = DocumentPersistenceSession::for_loaded_file(
                 id,
-                descriptor.canonical_path.clone(),
+                canonical(&descriptor),
                 FileRevision::new(FileContentHash::from_bytes([2; 32]), 18),
             )
             .unwrap_or_else(|error| panic!("failed to initialize rejected persistence: {error}"));
@@ -1541,7 +1738,7 @@ mod tests {
             let new_file_revision = FileRevision::new(FileContentHash::from_bytes([3; 32]), 13);
             let new_persistence = DocumentPersistenceSession::for_loaded_file(
                 id,
-                descriptor.canonical_path.clone(),
+                canonical(&descriptor),
                 new_file_revision,
             )
             .unwrap_or_else(|error| panic!("failed to initialize new persistence: {error}"));
@@ -1589,15 +1786,17 @@ mod tests {
                 session(52).unwrap_or_else(|error| panic!("invalid non-Ready session: {error}"));
             let non_ready_descriptor = TabDescriptor {
                 id: non_ready_id,
-                path: PathBuf::from("/display/non-ready.md"),
-                canonical_path: PathBuf::from("/canonical/non-ready.md"),
+                location: TabLocation::File {
+                    path: PathBuf::from("/display/non-ready.md"),
+                    canonical_path: PathBuf::from("/canonical/non-ready.md"),
+                },
                 title: OsString::from("non-ready.md"),
             };
             let mut non_ready_coordinator = DocumentLoadCoordinator::new()
                 .unwrap_or_else(|error| panic!("failed to create non-Ready coordinator: {error}"));
             let non_ready_ticket = spawned(
                 non_ready_coordinator
-                    .prepare(non_ready_id, non_ready_descriptor.canonical_path.clone())
+                    .prepare(non_ready_id, canonical(&non_ready_descriptor))
                     .unwrap_or_else(|error| panic!("failed to prepare non-Ready load: {error}")),
             )
             .unwrap_or_else(|error| panic!("non-Ready load did not spawn: {error}"));
@@ -1616,7 +1815,7 @@ mod tests {
             });
             let candidate_persistence = DocumentPersistenceSession::for_loaded_file(
                 non_ready_id,
-                non_ready_descriptor.canonical_path.clone(),
+                canonical(&non_ready_descriptor),
                 FileRevision::new(FileContentHash::from_bytes([4; 32]), 9),
             )
             .unwrap_or_else(|error| panic!("failed to initialize non-Ready persistence: {error}"));
@@ -1644,7 +1843,7 @@ mod tests {
         let mut coordinator = DocumentLoadCoordinator::new()?;
         let id = session(1)?;
         let descriptor = descriptor(id, "ready.md");
-        let ticket = spawned(coordinator.prepare(id, descriptor.canonical_path.clone())?)?;
+        let ticket = spawned(coordinator.prepare(id, canonical(&descriptor))?)?;
         let generation = ticket.generation();
         let (harness, cx) = cx.add_window_view(move |window, cx| {
             let document = cx.new(|_| DocumentBuffer::from_text("# Ready\n\n中文 😀\n"));
@@ -1658,7 +1857,7 @@ mod tests {
             let file_revision = FileRevision::new(FileContentHash::from_bytes([7; 32]), 21);
             let persistence = DocumentPersistenceSession::for_loaded_file(
                 descriptor.id,
-                descriptor.canonical_path.clone(),
+                canonical(&descriptor),
                 file_revision,
             )
             .unwrap_or_else(|error| panic!("failed to initialize persistence: {error}"));
