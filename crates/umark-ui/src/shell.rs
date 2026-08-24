@@ -5,7 +5,7 @@
 //! work is always moved to a background executor; the shell persists only
 //! path-based DTOs through the application boundary.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -15,18 +15,21 @@ use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AppContext as _, ClickEvent, Context, DragMoveEvent, Entity, EventEmitter, ExternalPaths,
     InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, PathPromptOptions,
-    Render, ScrollHandle, ScrollStrategy, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Subscription, UniformListScrollHandle, Window, WindowAppearance, deferred, div,
-    px, uniform_list,
+    PromptLevel, Render, ScrollHandle, ScrollStrategy, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, UniformListScrollHandle, Window,
+    WindowAppearance, deferred, div, px, uniform_list,
 };
 use gpui_component::{WindowExt as _, h_flex, tooltip::Tooltip, v_flex};
 use umark_document::{
-    AnchorBias, DocumentBuffer, LoadedDocument, Selection, load_utf8_file_blocking,
+    AnchorBias, DocumentBuffer, FileIoError, LoadedDocument, SavePrecondition, Selection,
+    load_utf8_file_blocking, read_file_revision_blocking,
 };
 use umark_preview::{NativePreview, PreviewEvent, PreviewLink, PreviewLinkKind};
 use umark_workspace::{
-    AnalysisCompletionAcceptance, DocumentAnalysisState, DocumentOutlineEntry, DocumentSessionId,
-    PreviewRevealRequest, ScanAcceptance, ScanOptions, ScanPreparation, TabModel, TabOpenStatus,
+    AnalysisCompletionAcceptance, DocumentAnalysisState, DocumentOutlineEntry,
+    DocumentPersistenceSession, DocumentPersistenceState, DocumentSaveError, DocumentSessionId,
+    PendingSaveDiscard, PreviewRevealRequest, SaveAcceptance, SaveCompletion, SaveJob,
+    SavePreparation, ScanAcceptance, ScanOptions, ScanPreparation, TabModel, TabOpenStatus,
     TreeNodeId, WorkspaceEntryKind, WorkspaceRestoreStateV1, WorkspaceRoot,
     WorkspaceScanCoordinator,
 };
@@ -35,15 +38,16 @@ use crate::{
     actions::{
         CloseCurrentTab, CloseOtherTabs, CloseSettings, CloseTabsToRight, CycleTheme, NextTab,
         OpenAbout, OpenFile, OpenFolder, OpenSelectedWorkspaceEntry, OpenSettings, PreviousTab,
-        RefreshWorkspace, RevealInFinder, SHELL_KEY_CONTEXT, ShowSourceEditorDevelopment,
-        ShowWelcome, ToggleFileSidebar, ToggleOutlineSidebar, WORKSPACE_TREE_KEY_CONTEXT,
+        QuitUmark, RefreshWorkspace, RevealInFinder, SHELL_KEY_CONTEXT, SaveDocument,
+        SaveDocumentAs, ShowSourceEditorDevelopment, ShowWelcome, ToggleFileSidebar,
+        ToggleOutlineSidebar, WORKSPACE_TREE_KEY_CONTEXT,
     },
     application_state::{MAX_APPLICATION_RESTORE_TABS, PersistedApplicationStateV1},
     document_session::{
         DocumentLoadAcceptance, DocumentLoadCoordinator, DocumentLoadPreparation,
         DocumentLoadState, DocumentLoadTicket, DocumentOpenErrorKind, DocumentOpenErrorView,
-        DocumentViewMode, PreviewDocumentGeneration, ReadyDocumentSession, SessionTransition,
-        UiDocumentSession,
+        DocumentViewMode, PreviewDocumentGeneration, ReadyDocumentSession, RealFileEditingMode,
+        SessionTransition, UiDocumentSession,
     },
     document_surface::{
         SOURCE_EDITOR_DEMO_TEXT, render_document_error_surface, render_document_loading_surface,
@@ -56,7 +60,7 @@ use crate::{
         LocalImageLoadAcceptance, LocalImageLoadCoordinator, LocalImageLoadPreparation,
         load_local_image_blocking,
     },
-    read_only_document_surface::ReadOnlyDocumentSurface,
+    read_only_document_surface::DocumentSourceSurface,
     settings::{ThemeSelectionHandler, render_settings_content},
     shell_layout::ShellLayout,
     shell_state::{AppShellState, ShellSurface, SystemAppearance, ThemePreference},
@@ -72,7 +76,7 @@ use crate::{
 
 #[cfg(debug_assertions)]
 use crate::{
-    actions::{ShowImeSpike, ShowLowLevelInputSpike},
+    actions::{RequestNativeTermination, ShowImeSpike, ShowLowLevelInputSpike},
     ime_spike_page::ImeSpikePage,
     spike_page::SpikePage,
 };
@@ -87,11 +91,220 @@ pub use umark_source_editor::actions::{
 /// Whether development-only shell actions are present in this build.
 pub const DEVELOPER_ACTIONS_ENABLED: bool = cfg!(debug_assertions);
 
+/// Exact diagnostic shown when the native cancellable-termination safety gate
+/// prevents real-file mutation.
+pub const SAFE_TERMINATION_UNAVAILABLE_DIAGNOSTIC: &str =
+    "Editing is disabled because macOS safe-termination handling is unavailable.";
+
+/// Application-supplied availability of safe native termination handling.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SafeTerminationAvailability {
+    /// The native bridge and its application handler are both installed.
+    Available,
+    /// One or both prerequisites are absent; real-file editing must fail closed.
+    Unavailable,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SafeTerminationGateState {
+    StartupPending,
+    Enabled,
+    PermanentlyFailed,
+}
+
+impl SafeTerminationGateState {
+    const fn availability(self) -> SafeTerminationAvailability {
+        match self {
+            Self::Enabled => SafeTerminationAvailability::Available,
+            Self::StartupPending | Self::PermanentlyFailed => {
+                SafeTerminationAvailability::Unavailable
+            }
+        }
+    }
+}
+
+impl SafeTerminationAvailability {
+    const fn normal_editing_mode(self) -> RealFileEditingMode {
+        match self {
+            Self::Available => RealFileEditingMode::Editable,
+            Self::Unavailable => RealFileEditingMode::ReadOnlySafeTerminationUnavailable,
+        }
+    }
+}
+
+/// Authoritative persistence state exposed to the application termination
+/// coordinator for one Ready real-file session.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TerminationDocumentState {
+    /// The shared [`DocumentBuffer`] reports no edits after its save point.
+    Clean,
+    /// The shared [`DocumentBuffer`] authoritatively reports unsaved edits.
+    Dirty,
+    /// A save job is currently in flight.
+    Saving,
+    /// The most recent save failed before committing bytes.
+    SaveFailed,
+    /// The disk revision no longer matches the session precondition.
+    Conflict,
+    /// Bytes were renamed into place, but directory durability is uncertain.
+    DurabilityUncertain,
+}
+
+/// Bounded renderer-neutral identity and state for one termination decision.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TerminationDocumentSummary {
+    /// Process-local document session identity.
+    pub id: DocumentSessionId,
+    /// Lossy display title only; path identity remains lossless.
+    pub title: String,
+    /// Canonical path used by the persistence session.
+    pub path: PathBuf,
+    /// Authoritative state classified from the document and save coordinator.
+    pub state: TerminationDocumentState,
+}
+
+/// Stable tab-order snapshot used by the application termination coordinator.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TerminationSnapshot {
+    /// Ready real-file sessions in current tab order. Loading/failed tabs have
+    /// no mutable in-memory document and therefore do not participate.
+    pub documents: Vec<TerminationDocumentSummary>,
+    /// Loading sessions validated against the tab model but omitted from
+    /// `documents` because no mutable document entity exists yet.
+    pub loading_session_count: usize,
+    /// Failed sessions validated against the tab model but omitted from
+    /// `documents` because loading never produced a mutable document entity.
+    pub failed_session_count: usize,
+    /// Whether a tab-close, conflict, or Save As interaction is active locally.
+    pub local_close_interaction_active: bool,
+}
+
+/// Typed failure from fail-closed application termination orchestration.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum TerminationControlError {
+    /// A renderer-neutral tab had no matching UI session.
+    MissingSession { session_id: DocumentSessionId },
+    /// A UI session had no matching renderer-neutral tab descriptor.
+    OrphanSession {
+        /// Process-local identity stored as the session-map key.
+        session_id: DocumentSessionId,
+        /// Honest load-state classification for diagnostics.
+        load_state: TerminationSessionLoadState,
+    },
+    /// A Ready UI session did not match the tab/persistence identities.
+    InvalidReadySession {
+        session_id: DocumentSessionId,
+        detail: &'static str,
+    },
+    /// A real-file document contains transient IME marked text that has not
+    /// been explicitly committed or cancelled by the platform input method.
+    CompositionInProgress { session_id: DocumentSessionId },
+    /// The requested session is not a Ready real-file document.
+    SessionNotReady { session_id: DocumentSessionId },
+    /// The save coordinator rejected or could not start a termination save.
+    SaveDidNotStart { session_id: DocumentSessionId },
+    /// No deferred conflict exists for this session.
+    NoDeferredConflict { session_id: DocumentSessionId },
+    /// A deferred conflict no longer belongs to any tab descriptor.
+    DeferredConflictWithoutTab { session_id: DocumentSessionId },
+    /// Safe editing was already enabled for this shell.
+    SafeTerminationAlreadyAvailable,
+    /// A permanent bridge/coordinator failure closed the gate for this shell.
+    SafeTerminationPermanentlyUnavailable,
+    /// The native termination review must finish before editing can be enabled.
+    NativeTerminationReviewActive,
+    /// Native termination authority was used outside an active review.
+    NativeTerminationReviewNotActive,
+}
+
+/// Load-state classification used by fail-closed termination diagnostics.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TerminationSessionLoadState {
+    /// The selected file has not finished loading.
+    Loading,
+    /// The real document entity and persistence session exist.
+    Ready,
+    /// The selected file failed to load and has no mutable document entity.
+    Failed,
+}
+
+impl std::fmt::Display for TerminationControlError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::MissingSession { session_id } => {
+                write!(
+                    formatter,
+                    "tab {} has no UI document session",
+                    session_id.get()
+                )
+            }
+            Self::OrphanSession {
+                session_id,
+                load_state,
+            } => write!(
+                formatter,
+                "UI document session {} ({load_state:?}) has no tab descriptor",
+                session_id.get()
+            ),
+            Self::InvalidReadySession { session_id, detail } => write!(
+                formatter,
+                "ready document session {} failed termination invariant: {detail}",
+                session_id.get()
+            ),
+            Self::CompositionInProgress { session_id } => write!(
+                formatter,
+                "document session {} has active input-method composition; finish or cancel marked text before quitting",
+                session_id.get()
+            ),
+            Self::SessionNotReady { session_id } => {
+                write!(
+                    formatter,
+                    "document session {} is not ready",
+                    session_id.get()
+                )
+            }
+            Self::SaveDidNotStart { session_id } => write!(
+                formatter,
+                "termination save did not start for session {}",
+                session_id.get()
+            ),
+            Self::NoDeferredConflict { session_id } => write!(
+                formatter,
+                "document session {} has no deferred conflict",
+                session_id.get()
+            ),
+            Self::DeferredConflictWithoutTab { session_id } => write!(
+                formatter,
+                "deferred conflict session {} has no tab descriptor",
+                session_id.get()
+            ),
+            Self::SafeTerminationAlreadyAvailable => {
+                formatter.write_str("safe-termination editing is already enabled")
+            }
+            Self::SafeTerminationPermanentlyUnavailable => formatter.write_str(
+                "safe-termination editing was permanently disabled for this shell instance",
+            ),
+            Self::NativeTerminationReviewActive => formatter.write_str(
+                "safe-termination editing cannot be enabled during native termination review",
+            ),
+            Self::NativeTerminationReviewNotActive => formatter
+                .write_str("native termination authority requires an active termination review"),
+        }
+    }
+}
+
+impl std::error::Error for TerminationControlError {}
+
 /// Structural shell change that should schedule a debounced application-state write.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum UmarkShellEvent {
     /// Theme, sidebar, workspace, expansion, tab order, or active tab changed.
     PersistenceChanged,
+    /// One real document's authoritative dirty/save lifecycle changed.
+    DocumentPersistenceChanged {
+        /// Process-local document session whose state should be re-read.
+        session_id: DocumentSessionId,
+    },
     /// The path-only saved state was synchronously merged with current user
     /// intent and is safe to use as an in-flight shutdown fallback.
     RestorePrepared,
@@ -128,6 +341,59 @@ struct DocumentSessionSubscriptions {
     preview: Option<Subscription>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SaveAsConflictQueuePolicy {
+    Independent,
+    AdvanceAfterPanel,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SaveAsInteractionPhase {
+    Panel,
+    InspectingTarget,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct SaveAsInteractionTicket {
+    session_id: DocumentSessionId,
+    generation: u64,
+    conflict_queue_policy: SaveAsConflictQueuePolicy,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct SaveAsInteraction {
+    ticket: SaveAsInteractionTicket,
+    phase: SaveAsInteractionPhase,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DocumentSaveOrigin {
+    User,
+    CloseGuard,
+    SaveAsInteraction(SaveAsInteractionTicket),
+    NativeTerminationCoordinator,
+}
+
+impl DocumentSaveOrigin {
+    const fn is_native_termination_coordinator(self) -> bool {
+        matches!(self, Self::NativeTerminationCoordinator)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ConflictQueueContinuation {
+    Immediate,
+    AfterSaveAsPanel,
+}
+
+fn conflict_queue_continuation<E>(answer: &Result<usize, E>) -> ConflictQueueContinuation {
+    if matches!(answer, Ok(2)) {
+        ConflictQueueContinuation::AfterSaveAsPanel
+    } else {
+        ConflictQueueContinuation::Immediate
+    }
+}
+
 impl Render for SidebarResizeDrag {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         gpui::Empty
@@ -139,6 +405,67 @@ impl Render for SidebarResizeDrag {
 enum DeveloperSurface {
     ImeSpike,
     LowLevelInputSpike,
+}
+
+#[derive(Debug)]
+struct PendingCloseBatch {
+    sessions: VecDeque<DocumentSessionId>,
+}
+
+fn save_failure_blocks_pending_close(
+    waiting: Option<DocumentSessionId>,
+    next: Option<DocumentSessionId>,
+    failed: DocumentSessionId,
+) -> bool {
+    waiting == Some(failed) || next == Some(failed)
+}
+
+#[derive(Clone, Debug)]
+struct PreparedSaveAsTarget {
+    display_path: PathBuf,
+    canonical_path: PathBuf,
+    precondition: SavePrecondition,
+}
+
+#[derive(Debug, Default)]
+struct SaveTargetRegistry {
+    staged_by_session: HashMap<DocumentSessionId, PreparedSaveAsTarget>,
+    reserved_by_path: HashMap<PathBuf, DocumentSessionId>,
+}
+
+impl SaveTargetRegistry {
+    fn owner(&self, canonical_path: &Path) -> Option<DocumentSessionId> {
+        self.reserved_by_path.get(canonical_path).copied()
+    }
+
+    fn reserve(
+        &mut self,
+        session_id: DocumentSessionId,
+        target: PreparedSaveAsTarget,
+    ) -> Result<(), DocumentSessionId> {
+        if let Some(existing) = self.owner(&target.canonical_path)
+            && existing != session_id
+        {
+            return Err(existing);
+        }
+        self.reserved_by_path
+            .insert(target.canonical_path.clone(), session_id);
+        self.staged_by_session.insert(session_id, target);
+        Ok(())
+    }
+
+    fn staged(&self, session_id: DocumentSessionId) -> Option<PreparedSaveAsTarget> {
+        self.staged_by_session.get(&session_id).cloned()
+    }
+
+    fn release(&mut self, session_id: DocumentSessionId) {
+        let Some(staged) = self.staged_by_session.remove(&session_id) else {
+            return;
+        };
+        if self.owner(&staged.canonical_path) == Some(session_id) {
+            self.reserved_by_path.remove(&staged.canonical_path);
+        }
+    }
 }
 
 /// Root view for the formal Umark window.
@@ -154,7 +481,7 @@ pub struct UmarkRoot {
     workspace_ui: WorkspaceUiModel,
     tabs: TabModel,
     sessions: HashMap<DocumentSessionId, UiDocumentSession>,
-    read_only_surfaces: HashMap<DocumentSessionId, Entity<ReadOnlyDocumentSurface>>,
+    source_surfaces: HashMap<DocumentSessionId, Entity<DocumentSourceSurface>>,
     session_subscriptions: HashMap<DocumentSessionId, DocumentSessionSubscriptions>,
     scan_coordinator: Option<WorkspaceScanCoordinator>,
     load_coordinator: Option<DocumentLoadCoordinator>,
@@ -185,6 +512,18 @@ pub struct UmarkRoot {
     external_drop_epoch: u64,
     external_drop_completions:
         std::collections::BTreeMap<u64, (u64, u64, DroppedPathClassification)>,
+    pending_close_batch: Option<PendingCloseBatch>,
+    close_prompt_active: bool,
+    close_save_waiting: Option<DocumentSessionId>,
+    conflict_prompt_sessions: HashSet<DocumentSessionId>,
+    save_targets: SaveTargetRegistry,
+    save_as_interaction_generation: u64,
+    save_as_interaction: Option<SaveAsInteraction>,
+    safe_termination_gate_state: SafeTerminationGateState,
+    native_termination_review_active: bool,
+    deferred_conflict_sessions: HashSet<DocumentSessionId>,
+    conflict_reload_generation: u64,
+    conflict_reload_requests: HashMap<DocumentSessionId, u64>,
     #[cfg(debug_assertions)]
     developer_surface: Option<DeveloperSurface>,
     #[cfg(debug_assertions)]
@@ -196,6 +535,12 @@ pub struct UmarkRoot {
 
 impl UmarkRoot {
     /// Creates an honest Welcome shell and exactly one demo document entity.
+    ///
+    /// Construction deliberately fails closed. The application must first
+    /// attach its application-level coordinator and only then call
+    /// [`Self::enable_safe_termination_editing`]. This ordering prevents a
+    /// real-file editor from becoming mutable during partially initialized
+    /// startup.
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let system_appearance = map_window_appearance(window.appearance());
         let state = AppShellState::new(system_appearance);
@@ -249,7 +594,7 @@ impl UmarkRoot {
             workspace_ui: WorkspaceUiModel::new(),
             tabs: TabModel::new(),
             sessions: HashMap::new(),
-            read_only_surfaces: HashMap::new(),
+            source_surfaces: HashMap::new(),
             session_subscriptions: HashMap::new(),
             scan_coordinator,
             load_coordinator,
@@ -259,7 +604,8 @@ impl UmarkRoot {
             workspace_scan_loading: false,
             workspace_scan_error: None,
             workspace_scan_diagnostic: None,
-            last_shell_error,
+            last_shell_error: last_shell_error
+                .or_else(|| Some(String::from(SAFE_TERMINATION_UNAVAILABLE_DIAGNOSTIC))),
             last_shell_notice: None,
             showing_welcome: true,
             restore_interaction_generation: 0,
@@ -279,6 +625,18 @@ impl UmarkRoot {
             next_external_drop_to_accept: 1,
             external_drop_epoch: 0,
             external_drop_completions: std::collections::BTreeMap::new(),
+            pending_close_batch: None,
+            close_prompt_active: false,
+            close_save_waiting: None,
+            conflict_prompt_sessions: HashSet::new(),
+            save_targets: SaveTargetRegistry::default(),
+            save_as_interaction_generation: 0,
+            save_as_interaction: None,
+            safe_termination_gate_state: SafeTerminationGateState::StartupPending,
+            native_termination_review_active: false,
+            deferred_conflict_sessions: HashSet::new(),
+            conflict_reload_generation: 0,
+            conflict_reload_requests: HashMap::new(),
             #[cfg(debug_assertions)]
             developer_surface: None,
             #[cfg(debug_assertions)]
@@ -299,6 +657,443 @@ impl UmarkRoot {
     #[must_use]
     pub const fn demo_document(&self) -> &Entity<DocumentBuffer> {
         &self.demo_document
+    }
+
+    /// Returns the application-verified native termination safety gate.
+    #[must_use]
+    pub const fn safe_termination_availability(&self) -> SafeTerminationAvailability {
+        self.safe_termination_gate_state.availability()
+    }
+
+    /// Enables real-file editing after the application coordinator is attached.
+    ///
+    /// This is the sole upgrade operation for the fail-closed gate. It changes
+    /// every already Ready real-file Source Editor to editable mode, while
+    /// subsequently loaded sessions inherit the same availability. The caller
+    /// must invoke it only after both the native bridge and application-level
+    /// termination coordinator have been installed successfully.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed error if the gate is already enabled, was permanently
+    /// disabled, or a native termination review is active. No error path
+    /// partially changes editors.
+    pub fn enable_safe_termination_editing(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Result<(), TerminationControlError> {
+        if self.native_termination_review_active {
+            return Err(TerminationControlError::NativeTerminationReviewActive);
+        }
+        match self.safe_termination_gate_state {
+            SafeTerminationGateState::StartupPending => {}
+            SafeTerminationGateState::Enabled => {
+                return Err(TerminationControlError::SafeTerminationAlreadyAvailable);
+            }
+            SafeTerminationGateState::PermanentlyFailed => {
+                return Err(TerminationControlError::SafeTerminationPermanentlyUnavailable);
+            }
+        }
+
+        self.safe_termination_gate_state = SafeTerminationGateState::Enabled;
+        for session in self.sessions.values_mut() {
+            if let DocumentLoadState::Ready { session, .. } = &mut session.load_state {
+                session.set_editing_mode(RealFileEditingMode::Editable, cx);
+            }
+        }
+        if self.last_shell_error.as_deref() == Some(SAFE_TERMINATION_UNAVAILABLE_DIAGNOSTIC) {
+            self.last_shell_error = None;
+        }
+        cx.notify();
+        Ok(())
+    }
+
+    /// Captures all Ready real-file sessions in stable tab order.
+    ///
+    /// Dirty state is always read from the shared [`DocumentBuffer`]. Loading
+    /// and failed tabs carry no mutable in-memory document and are intentionally
+    /// omitted. Any Ready identity mismatch fails closed instead of silently
+    /// skipping a potentially dirty document.
+    pub fn termination_snapshot<C: gpui::AppContext>(
+        &self,
+        cx: &C,
+    ) -> Result<TerminationSnapshot, TerminationControlError> {
+        let mut documents = Vec::new();
+        let mut tab_session_ids = HashSet::with_capacity(self.tabs.len());
+        let mut loading_session_count = 0;
+        let mut failed_session_count = 0;
+        for descriptor in self.tabs.tabs() {
+            tab_session_ids.insert(descriptor.id);
+            let session = self.sessions.get(&descriptor.id).ok_or(
+                TerminationControlError::MissingSession {
+                    session_id: descriptor.id,
+                },
+            )?;
+            if session.descriptor.id != descriptor.id {
+                return Err(TerminationControlError::InvalidReadySession {
+                    session_id: descriptor.id,
+                    detail: "tab and UI session identities differ",
+                });
+            }
+            if session.descriptor.canonical_path != descriptor.canonical_path {
+                return Err(TerminationControlError::InvalidReadySession {
+                    session_id: descriptor.id,
+                    detail: "tab and UI session canonical paths differ",
+                });
+            }
+            let session = match &session.load_state {
+                DocumentLoadState::Ready { session, .. } => session,
+                DocumentLoadState::Loading(_) => {
+                    loading_session_count += 1;
+                    continue;
+                }
+                DocumentLoadState::Failed { .. } => {
+                    failed_session_count += 1;
+                    continue;
+                }
+            };
+            if session.persistence().session_id() != descriptor.id {
+                return Err(TerminationControlError::InvalidReadySession {
+                    session_id: descriptor.id,
+                    detail: "persistence belongs to another session",
+                });
+            }
+            if session.persistence().target() != descriptor.canonical_path.as_path() {
+                return Err(TerminationControlError::InvalidReadySession {
+                    session_id: descriptor.id,
+                    detail: "persistence target differs from canonical tab path",
+                });
+            }
+            let (editor_document_id, editor_read_only) =
+                session.source_editor().read_with(cx, |editor, _| {
+                    (editor.document().entity_id(), editor.is_read_only())
+                });
+            if editor_document_id != session.document().entity_id() {
+                return Err(TerminationControlError::InvalidReadySession {
+                    session_id: descriptor.id,
+                    detail: "Source Editor references another DocumentBuffer",
+                });
+            }
+            if editor_read_only != session.editing_mode().is_read_only() {
+                return Err(TerminationControlError::InvalidReadySession {
+                    session_id: descriptor.id,
+                    detail: "Source Editor read-only state differs from its editing mode",
+                });
+            }
+            let (authoritative_dirty, composition_active) =
+                session.document().read_with(cx, |document, _| {
+                    (document.is_dirty(), document.composition().is_some())
+                });
+            if composition_active {
+                return Err(TerminationControlError::CompositionInProgress {
+                    session_id: descriptor.id,
+                });
+            }
+            let state = match session.persistence().state() {
+                DocumentPersistenceState::Saving { .. } => TerminationDocumentState::Saving,
+                DocumentPersistenceState::SaveFailed { .. } => TerminationDocumentState::SaveFailed,
+                DocumentPersistenceState::Conflict { .. } => TerminationDocumentState::Conflict,
+                DocumentPersistenceState::DurabilityUncertain { .. } => {
+                    TerminationDocumentState::DurabilityUncertain
+                }
+                DocumentPersistenceState::Clean | DocumentPersistenceState::Dirty => {
+                    if authoritative_dirty {
+                        TerminationDocumentState::Dirty
+                    } else {
+                        TerminationDocumentState::Clean
+                    }
+                }
+                DocumentPersistenceState::Closed => {
+                    return Err(TerminationControlError::InvalidReadySession {
+                        session_id: descriptor.id,
+                        detail: "visible Ready session has closed persistence",
+                    });
+                }
+            };
+            documents.push(TerminationDocumentSummary {
+                id: descriptor.id,
+                title: descriptor.title.to_string_lossy().into_owned(),
+                path: descriptor.canonical_path.clone(),
+                state,
+            });
+        }
+        if let Some((session_id, session)) = self
+            .sessions
+            .iter()
+            .find(|(session_id, _)| !tab_session_ids.contains(session_id))
+        {
+            let load_state = match &session.load_state {
+                DocumentLoadState::Loading(_) => TerminationSessionLoadState::Loading,
+                DocumentLoadState::Ready { .. } => TerminationSessionLoadState::Ready,
+                DocumentLoadState::Failed { .. } => TerminationSessionLoadState::Failed,
+            };
+            return Err(TerminationControlError::OrphanSession {
+                session_id: *session_id,
+                load_state,
+            });
+        }
+        Ok(TerminationSnapshot {
+            documents,
+            loading_session_count,
+            failed_session_count,
+            local_close_interaction_active: self.pending_close_batch.is_some()
+                || self.close_prompt_active
+                || self.close_save_waiting.is_some()
+                || !self.conflict_prompt_sessions.is_empty()
+                || self.save_as_interaction.is_some(),
+        })
+    }
+
+    /// Freezes every Ready real-file editor before native termination review.
+    ///
+    /// The returned snapshot is captured before mutation so an invariant error
+    /// cannot leave only part of the session set frozen.
+    pub fn begin_native_termination_review(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Result<TerminationSnapshot, TerminationControlError> {
+        let snapshot = self.termination_snapshot(cx)?;
+        self.native_termination_review_active = true;
+        for session in self.sessions.values_mut() {
+            if let DocumentLoadState::Ready { session, .. } = &mut session.load_state {
+                session.set_editing_mode(RealFileEditingMode::SuspendedForTerminationReview, cx);
+            }
+        }
+        cx.notify();
+        Ok(snapshot)
+    }
+
+    /// Invalidates unstarted writes for native Don't Save.
+    ///
+    /// The complete tab/session bijection is validated before any coordinator
+    /// changes. Already-running atomic saves remain active and must still reach
+    /// normal completion; only immutable candidates that have not started are
+    /// removed, preventing their later promotion after the user's explicit
+    /// discard choice. A Save As panel or target-inspection interaction is also
+    /// invalidated so its delayed completion cannot start a post-choice write,
+    /// even if termination is subsequently cancelled because final state flush
+    /// fails. Reservations owned by an already-running Save As intentionally
+    /// remain attached to that active save lifecycle.
+    ///
+    /// Returns the number of pending candidates discarded. Each discarded
+    /// candidate emits a document-persistence event for application-level
+    /// traceability.
+    ///
+    /// # Errors
+    ///
+    /// Fails closed without discarding anything outside an active native
+    /// review, when the tab/session model is not a bijection, or when a Ready
+    /// identity invariant is invalid.
+    pub fn prepare_native_termination_dont_save(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Result<usize, TerminationControlError> {
+        if !self.native_termination_review_active {
+            return Err(TerminationControlError::NativeTerminationReviewNotActive);
+        }
+        let snapshot = self.termination_snapshot(cx)?;
+        if let Some(interaction) = self.save_as_interaction {
+            self.finish_save_as_interaction(interaction.ticket);
+            self.requeue_conflict_save_as(interaction.ticket);
+            eprintln!(
+                "Umark termination: invalidated Save As interaction generation {} before Don't Save",
+                interaction.ticket.generation
+            );
+        }
+        let session_ids = snapshot
+            .documents
+            .iter()
+            .map(|document| document.id)
+            .collect::<Vec<_>>();
+        let discarded = self.discard_pending_termination_saves(&session_ids, cx)?;
+        cx.notify();
+        Ok(discarded)
+    }
+
+    fn discard_pending_termination_saves(
+        &mut self,
+        session_ids: &[DocumentSessionId],
+        cx: &mut Context<Self>,
+    ) -> Result<usize, TerminationControlError> {
+        let mut discarded_sessions = Vec::new();
+        for session_id in session_ids {
+            let Some(DocumentLoadState::Ready { session, .. }) = self
+                .sessions
+                .get_mut(session_id)
+                .map(|session| &mut session.load_state)
+            else {
+                return Err(TerminationControlError::SessionNotReady {
+                    session_id: *session_id,
+                });
+            };
+            if let PendingSaveDiscard::Discarded { ticket } =
+                session.persistence_mut().discard_pending_latest()
+            {
+                eprintln!(
+                    "Umark termination: discarded unstarted save generation {} for session {}",
+                    ticket.generation().get(),
+                    session_id.get()
+                );
+                discarded_sessions.push(*session_id);
+            }
+        }
+        for session_id in &discarded_sessions {
+            Self::emit_document_persistence_changed(*session_id, cx);
+        }
+        Ok(discarded_sessions.len())
+    }
+
+    /// Cancels native termination review and restores the gate-defined mode.
+    pub fn cancel_native_termination_review(&mut self, cx: &mut Context<Self>) {
+        self.native_termination_review_active = false;
+        let mode = self.safe_termination_availability().normal_editing_mode();
+        for session in self.sessions.values_mut() {
+            if let DocumentLoadState::Ready { session, .. } = &mut session.load_state {
+                session.set_editing_mode(mode, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Permanently closes the real-file editing gate for this shell instance.
+    ///
+    /// The application calls this when native bridge installation appeared to
+    /// succeed but its application-level coordinator could not be attached.
+    /// This is intentionally a one-way downgrade: only constructing a new
+    /// shell with independently verified bridge evidence may enable editing.
+    pub fn disable_safe_termination_editing(&mut self, diagnostic: String, cx: &mut Context<Self>) {
+        self.safe_termination_gate_state = SafeTerminationGateState::PermanentlyFailed;
+        if !self.native_termination_review_active {
+            for session in self.sessions.values_mut() {
+                if let DocumentLoadState::Ready { session, .. } = &mut session.load_state {
+                    session.set_editing_mode(
+                        RealFileEditingMode::ReadOnlySafeTerminationUnavailable,
+                        cx,
+                    );
+                }
+            }
+        }
+        self.record_shell_error(diagnostic, cx);
+    }
+
+    /// Starts or queues an exact save candidate for native termination review.
+    ///
+    /// # Errors
+    ///
+    /// Fails closed outside an active native review, if the session is not
+    /// Ready, or if its save cannot be prepared.
+    pub fn start_native_termination_save(
+        &mut self,
+        session_id: DocumentSessionId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), TerminationControlError> {
+        if !self.native_termination_review_active {
+            return Err(TerminationControlError::NativeTerminationReviewNotActive);
+        }
+        if !self
+            .sessions
+            .get(&session_id)
+            .is_some_and(|session| matches!(session.load_state, DocumentLoadState::Ready { .. }))
+        {
+            return Err(TerminationControlError::SessionNotReady { session_id });
+        }
+        if self.start_document_save(
+            session_id,
+            None,
+            DocumentSaveOrigin::NativeTerminationCoordinator,
+            window,
+            cx,
+        ) {
+            Ok(())
+        } else {
+            Err(TerminationControlError::SaveDidNotStart { session_id })
+        }
+    }
+
+    /// Presents a conflict deferred until AppKit has cancelled termination.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed error if this session has neither a deferred nor current
+    /// conflict, preventing an unrelated prompt from being fabricated.
+    pub fn present_deferred_conflict(
+        &mut self,
+        session_id: DocumentSessionId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), TerminationControlError> {
+        let currently_conflicted = self.sessions.get(&session_id).is_some_and(|session| {
+            matches!(
+                &session.load_state,
+                DocumentLoadState::Ready { session, .. }
+                    if matches!(session.persistence().state(), DocumentPersistenceState::Conflict { .. })
+            )
+        });
+        if !self.deferred_conflict_sessions.remove(&session_id) && !currently_conflicted {
+            return Err(TerminationControlError::NoDeferredConflict { session_id });
+        }
+        self.show_save_conflict_prompt(session_id, window, cx);
+        Ok(())
+    }
+
+    /// Presents at most one deferred conflict in stable tab order.
+    ///
+    /// This entry point is intended for the application coordinator after it
+    /// has successfully replied `false` to AppKit and cancelled the native
+    /// review. An already visible conflict dialog leaves the complete deferred
+    /// queue untouched, preventing overlap. Remaining conflicts stay queued
+    /// for a subsequent call rather than being lost in `HashSet` iteration
+    /// order.
+    ///
+    /// # Errors
+    ///
+    /// Fails closed while native review is active, when the tab/session model
+    /// is invalid, or when a queued conflict no longer belongs to any tab.
+    pub fn present_next_deferred_conflict(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<Option<DocumentSessionId>, TerminationControlError> {
+        if self.native_termination_review_active {
+            return Err(TerminationControlError::NativeTerminationReviewActive);
+        }
+        self.termination_snapshot(cx)?;
+        if !self.conflict_prompt_sessions.is_empty() || self.save_as_panel_active() {
+            return Ok(None);
+        }
+        let next = self.next_deferred_conflict_in_tab_order();
+        let Some(session_id) = next else {
+            if let Some(session_id) = self.deferred_conflict_sessions.iter().next().copied() {
+                return Err(TerminationControlError::DeferredConflictWithoutTab { session_id });
+            }
+            return Ok(None);
+        };
+        self.deferred_conflict_sessions.remove(&session_id);
+        self.show_save_conflict_prompt(session_id, window, cx);
+        Ok(Some(session_id))
+    }
+
+    fn next_deferred_conflict_in_tab_order(&self) -> Option<DocumentSessionId> {
+        self.tabs
+            .tabs()
+            .iter()
+            .map(|descriptor| descriptor.id)
+            .find(|session_id| self.deferred_conflict_sessions.contains(session_id))
+    }
+
+    fn advance_deferred_conflict_queue(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.present_next_deferred_conflict(window, cx) {
+            Ok(Some(session_id)) => eprintln!(
+                "Umark conflict: presented deferred session {} in tab order",
+                session_id.get()
+            ),
+            Ok(None) => {}
+            Err(error) => self.record_shell_error(
+                format!("Deferred conflict queue could not advance: {error}"),
+                cx,
+            ),
+        }
     }
 
     /// Captures the bounded path-only state owned by the current shell.
@@ -534,6 +1329,31 @@ impl UmarkRoot {
         eprintln!("Umark shell notice: {message}");
         self.last_shell_notice = Some(message);
         cx.notify();
+    }
+
+    fn emit_document_persistence_changed(session_id: DocumentSessionId, cx: &mut Context<Self>) {
+        cx.emit(UmarkShellEvent::DocumentPersistenceChanged { session_id });
+    }
+
+    fn session_is_dirty(&self, id: DocumentSessionId, cx: &Context<Self>) -> bool {
+        self.sessions.get(&id).is_some_and(|session| {
+            if let DocumentLoadState::Ready { session, .. } = &session.load_state {
+                session.document().read(cx).is_dirty()
+            } else {
+                false
+            }
+        })
+    }
+
+    fn synchronize_window_document_state(&self, window: &mut Window, cx: &Context<Self>) {
+        let active = self.tabs.active();
+        let edited = active.is_some_and(|id| self.session_is_dirty(id, cx));
+        window.set_window_edited(edited);
+        let title = active
+            .and_then(|id| self.tabs.descriptor(id))
+            .map(|descriptor| format!("{} — Umark", descriptor.title.to_string_lossy()))
+            .unwrap_or_else(|| String::from("Umark"));
+        window.set_window_title(&title);
     }
 
     fn report_workspace_status(message: &str, cx: &mut Context<Self>) {
@@ -1211,6 +2031,17 @@ impl UmarkRoot {
             self.activate_tab(existing, window, cx);
             return;
         }
+        if let Some(reserved_by) = self.save_targets.owner(&document.canonical_path) {
+            self.record_shell_notice(
+                format!(
+                    "That path is currently reserved by a Save As operation in document session {}.",
+                    reserved_by.get()
+                ),
+                cx,
+            );
+            self.activate_tab(reserved_by, window, cx);
+            return;
+        }
         if self.tabs.len() >= MAX_APPLICATION_RESTORE_TABS {
             self.record_shell_error(
                 format!(
@@ -1362,33 +2193,59 @@ impl UmarkRoot {
                 let theme = self.state.resolved_theme.clone();
                 let editor_theme = theme.clone();
                 let editor_document = document.clone();
+                let editing_mode = if self.native_termination_review_active {
+                    RealFileEditingMode::SuspendedForTerminationReview
+                } else {
+                    self.safe_termination_availability().normal_editing_mode()
+                };
                 let editor = cx.new(|cx| {
-                    umark_source_editor::SourceEditor::new(
+                    let mut editor = umark_source_editor::SourceEditor::new(
                         editor_document.clone(),
                         editor_theme.clone(),
                         window,
                         cx,
-                    )
+                    );
+                    editor.set_read_only(editing_mode.is_read_only(), cx);
+                    editor
                 });
                 let preview =
                     cx.new(move |cx| NativePreview::new(Arc::new(Default::default()), theme, cx));
-                editor.update(cx, |editor, cx| {
-                    editor.set_read_only(true, cx);
-                });
-                if !editor.read(cx).is_read_only() {
+                let Some(descriptor) = self
+                    .sessions
+                    .get(&session_id)
+                    .map(|session| session.descriptor.clone())
+                else {
                     self.fail_accepted_document_load(
                         session_id,
                         generation,
-                        String::from("A new real-file Source Editor did not enter read-only mode."),
+                        String::from("A loaded document had no tab descriptor."),
                         cx,
                     );
                     return;
-                }
-                let ready = match ReadyDocumentSession::try_new(
+                };
+                let persistence = match DocumentPersistenceSession::for_loaded_file(
+                    session_id,
+                    descriptor.canonical_path.clone(),
+                    file_revision,
+                ) {
+                    Ok(persistence) => persistence,
+                    Err(error) => {
+                        self.fail_accepted_document_load(
+                            session_id,
+                            generation,
+                            format!("Document persistence initialization failed: {error}"),
+                            cx,
+                        );
+                        return;
+                    }
+                };
+                let ready = match ReadyDocumentSession::try_new_with_editing_mode(
+                    &descriptor,
                     document,
                     editor.clone(),
                     preview,
-                    file_revision,
+                    persistence,
+                    editing_mode,
                     cx,
                 ) {
                     Ok(ready) => ready,
@@ -1409,8 +2266,8 @@ impl UmarkRoot {
                 match transition {
                     Some(SessionTransition::Applied) => {
                         let editor_for_subscription = editor.clone();
-                        let surface = cx.new(|cx| ReadOnlyDocumentSurface::new(editor, window, cx));
-                        self.read_only_surfaces.insert(session_id, surface);
+                        let surface = cx.new(|cx| DocumentSourceSurface::new(editor, window, cx));
+                        self.source_surfaces.insert(session_id, surface);
                         let source_subscription = cx.subscribe_in(
                             &editor_for_subscription,
                             window,
@@ -1426,9 +2283,11 @@ impl UmarkRoot {
                             },
                         );
                         self.schedule_initial_document_analysis(session_id, cx);
+                        Self::emit_document_persistence_changed(session_id, cx);
                         if self.tabs.active() == Some(session_id) {
                             self.focus_active_document(window, cx);
                         }
+                        self.synchronize_window_document_state(window, cx);
                         cx.notify();
                     }
                     Some(SessionTransition::StaleGeneration) => self.record_shell_error(
@@ -1463,6 +2322,188 @@ impl UmarkRoot {
                 }
             }
         }
+    }
+
+    fn reload_conflicted_document(
+        &mut self,
+        session_id: DocumentSessionId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.conflict_reload_requests.contains_key(&session_id) {
+            self.record_shell_notice(String::from("A disk reload is already in progress."), cx);
+            return;
+        }
+        let Some(path) = self
+            .tabs
+            .descriptor(session_id)
+            .map(|descriptor| descriptor.canonical_path.clone())
+        else {
+            self.record_shell_error(String::from("Reload target tab no longer exists."), cx);
+            return;
+        };
+        let Some(generation) = self.conflict_reload_generation.checked_add(1) else {
+            self.record_shell_error(String::from("Conflict reload generation is exhausted."), cx);
+            return;
+        };
+        self.conflict_reload_generation = generation;
+        self.conflict_reload_requests.insert(session_id, generation);
+        let task = cx
+            .background_executor()
+            .spawn(async move { load_utf8_file_blocking(&path) });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            if let Err(error) = this.update_in(cx, |this, window, cx| {
+                this.accept_conflict_reload(session_id, generation, result, window, cx);
+            }) {
+                eprintln!("Umark conflict reload could not reach its window: {error}");
+            }
+        })
+        .detach();
+    }
+
+    fn accept_conflict_reload(
+        &mut self,
+        session_id: DocumentSessionId,
+        generation: u64,
+        result: Result<LoadedDocument, FileIoError>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.conflict_reload_requests.get(&session_id) != Some(&generation) {
+            eprintln!(
+                "Umark conflict reload rejected stale completion: session={} generation={generation}",
+                session_id.get()
+            );
+            return;
+        }
+        self.conflict_reload_requests.remove(&session_id);
+        let loaded = match result {
+            Ok(loaded) => loaded,
+            Err(error) => {
+                self.record_shell_error(
+                    format!(
+                        "Reload failed; local unsaved text remains intact and the disk file was not changed: {error}"
+                    ),
+                    cx,
+                );
+                return;
+            }
+        };
+        let (ready, editor) = match self
+            .build_ready_document_session(session_id, loaded, window, cx)
+        {
+            Ok(ready) => ready,
+            Err(message) => {
+                self.record_shell_error(
+                    format!("Reloaded bytes were rejected; local text remains intact: {message}"),
+                    cx,
+                );
+                return;
+            }
+        };
+        let replacement = self
+            .sessions
+            .get_mut(&session_id)
+            .ok_or_else(|| String::from("Reloaded document session no longer exists."))
+            .and_then(|session| {
+                session
+                    .replace_ready_after_confirmed_reload(ready)
+                    .map_err(|error| error.to_string())
+            });
+        if let Err(message) = replacement {
+            self.record_shell_error(
+                format!("Reloaded bytes could not replace the live session: {message}"),
+                cx,
+            );
+            return;
+        }
+        let editor_for_subscription = editor.clone();
+        let surface = cx.new(|cx| DocumentSourceSurface::new(editor, window, cx));
+        self.source_surfaces.insert(session_id, surface);
+        let source_subscription = cx.subscribe_in(
+            &editor_for_subscription,
+            window,
+            move |this, _, event: &umark_source_editor::SourceEditorEvent, window, cx| {
+                this.handle_document_source_event(session_id, *event, window, cx);
+            },
+        );
+        self.session_subscriptions.insert(
+            session_id,
+            DocumentSessionSubscriptions {
+                _source: source_subscription,
+                preview: None,
+            },
+        );
+        self.schedule_initial_document_analysis(session_id, cx);
+        Self::emit_document_persistence_changed(session_id, cx);
+        if self.tabs.active() == Some(session_id) {
+            self.focus_active_document(window, cx);
+        }
+        self.synchronize_window_document_state(window, cx);
+        self.record_shell_notice(
+            String::from("Reloaded the current disk file after explicit confirmation."),
+            cx,
+        );
+        cx.notify();
+    }
+
+    fn build_ready_document_session(
+        &self,
+        session_id: DocumentSessionId,
+        loaded: LoadedDocument,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<
+        (
+            ReadyDocumentSession,
+            Entity<umark_source_editor::SourceEditor>,
+        ),
+        String,
+    > {
+        let descriptor = self
+            .sessions
+            .get(&session_id)
+            .map(|session| session.descriptor.clone())
+            .ok_or_else(|| String::from("Loaded document has no tab descriptor."))?;
+        let (buffer, file_revision) = loaded.into_parts();
+        let document = cx.new(|_| buffer);
+        let theme = self.state.resolved_theme.clone();
+        let editor_theme = theme.clone();
+        let editor_document = document.clone();
+        let editing_mode = if self.native_termination_review_active {
+            RealFileEditingMode::SuspendedForTerminationReview
+        } else {
+            self.safe_termination_availability().normal_editing_mode()
+        };
+        let editor = cx.new(|cx| {
+            let mut editor = umark_source_editor::SourceEditor::new(
+                editor_document.clone(),
+                editor_theme,
+                window,
+                cx,
+            );
+            editor.set_read_only(editing_mode.is_read_only(), cx);
+            editor
+        });
+        let preview = cx.new(move |cx| NativePreview::new(Arc::new(Default::default()), theme, cx));
+        let persistence = DocumentPersistenceSession::for_loaded_file(
+            session_id,
+            descriptor.canonical_path.clone(),
+            file_revision,
+        )
+        .map_err(|error| format!("Document persistence initialization failed: {error}"))?;
+        let ready = ReadyDocumentSession::try_new_with_editing_mode(
+            &descriptor,
+            document,
+            editor.clone(),
+            preview,
+            persistence,
+            editing_mode,
+            cx,
+        )
+        .map_err(|error| format!("Loaded document session invariant failed: {error}"))?;
+        Ok((ready, editor))
     }
 
     fn schedule_initial_document_analysis(
@@ -1655,14 +2696,22 @@ impl UmarkRoot {
         &mut self,
         session_id: DocumentSessionId,
         event: umark_source_editor::SourceEditorEvent,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         match event {
             umark_source_editor::SourceEditorEvent::DocumentChanged { .. } => {
-                // Real files remain read-only, but an explicitly shared
-                // external mutation still receives a fresh background parse.
+                if let Some(DocumentLoadState::Ready { session, .. }) = self
+                    .sessions
+                    .get_mut(&session_id)
+                    .map(|session| &mut session.load_state)
+                {
+                    session.synchronize_document_dirty(cx);
+                }
+                Self::emit_document_persistence_changed(session_id, cx);
                 self.schedule_initial_document_analysis(session_id, cx);
+                self.synchronize_window_document_state(window, cx);
+                cx.notify();
             }
             umark_source_editor::SourceEditorEvent::SelectionChanged { selection } => {
                 if let Some(session) = self.sessions.get_mut(&session_id) {
@@ -1964,7 +3013,7 @@ impl UmarkRoot {
         });
         match transition {
             Some(SessionTransition::Applied) => {
-                self.read_only_surfaces.remove(&session_id);
+                self.source_surfaces.remove(&session_id);
                 self.record_shell_error(message, cx);
             }
             Some(SessionTransition::StaleGeneration) => self.record_shell_error(
@@ -1984,6 +3033,7 @@ impl UmarkRoot {
                 self.reveal_active_document(cx);
                 self.focus_active_document(window, cx);
                 self.mark_tab_state_changed(cx);
+                self.synchronize_window_document_state(window, cx);
                 cx.notify();
             }
             Err(error) => self.record_shell_error(format!("Tab activation failed: {error}"), cx),
@@ -2007,7 +3057,7 @@ impl UmarkRoot {
             }
             match this.sessions.get(&id).map(UiDocumentSession::view_mode) {
                 Some(DocumentViewMode::Source) => {
-                    if let Some(surface) = this.read_only_surfaces.get(&id).cloned() {
+                    if let Some(surface) = this.source_surfaces.get(&id).cloned() {
                         surface.update(cx, |surface, cx| surface.focus_editor(window, cx));
                     }
                 }
@@ -2066,6 +3116,775 @@ impl UmarkRoot {
         }
     }
 
+    fn save_as_panel_active(&self) -> bool {
+        self.save_as_interaction
+            .is_some_and(|interaction| interaction.phase == SaveAsInteractionPhase::Panel)
+    }
+
+    fn save_as_interaction_is(
+        &self,
+        ticket: SaveAsInteractionTicket,
+        phase: SaveAsInteractionPhase,
+    ) -> bool {
+        self.save_as_interaction
+            .is_some_and(|interaction| interaction.ticket == ticket && interaction.phase == phase)
+    }
+
+    fn begin_save_as_interaction(
+        &mut self,
+        session_id: DocumentSessionId,
+        conflict_queue_policy: SaveAsConflictQueuePolicy,
+        cx: &mut Context<Self>,
+    ) -> Option<SaveAsInteractionTicket> {
+        if self.native_termination_review_active {
+            self.record_shell_notice(
+                String::from(
+                    "Save As was blocked while macOS application termination is being reviewed.",
+                ),
+                cx,
+            );
+            return None;
+        }
+        if self.save_as_interaction.is_some() {
+            self.record_shell_notice(
+                String::from("Another Save As interaction is already in progress."),
+                cx,
+            );
+            return None;
+        }
+        let Some(generation) = self.save_as_interaction_generation.checked_add(1) else {
+            self.record_shell_error(
+                String::from("Save As interaction generation is exhausted."),
+                cx,
+            );
+            return None;
+        };
+        self.save_as_interaction_generation = generation;
+        let ticket = SaveAsInteractionTicket {
+            session_id,
+            generation,
+            conflict_queue_policy,
+        };
+        self.save_as_interaction = Some(SaveAsInteraction {
+            ticket,
+            phase: SaveAsInteractionPhase::Panel,
+        });
+        eprintln!(
+            "Umark Save As: opened panel interaction generation {generation} for session {}",
+            session_id.get()
+        );
+        cx.notify();
+        Some(ticket)
+    }
+
+    fn transition_save_as_to_inspection(&mut self, ticket: SaveAsInteractionTicket) -> bool {
+        let Some(interaction) = self.save_as_interaction.as_mut() else {
+            return false;
+        };
+        if interaction.ticket != ticket || interaction.phase != SaveAsInteractionPhase::Panel {
+            return false;
+        }
+        interaction.phase = SaveAsInteractionPhase::InspectingTarget;
+        true
+    }
+
+    fn finish_save_as_interaction(&mut self, ticket: SaveAsInteractionTicket) -> bool {
+        if !self
+            .save_as_interaction
+            .is_some_and(|interaction| interaction.ticket == ticket)
+        {
+            return false;
+        }
+        self.save_as_interaction = None;
+        eprintln!(
+            "Umark Save As: finished interaction generation {} for session {}",
+            ticket.generation,
+            ticket.session_id.get()
+        );
+        true
+    }
+
+    fn requeue_conflict_save_as(&mut self, ticket: SaveAsInteractionTicket) {
+        if ticket.conflict_queue_policy == SaveAsConflictQueuePolicy::AdvanceAfterPanel {
+            self.deferred_conflict_sessions.insert(ticket.session_id);
+        }
+    }
+
+    fn advance_deferred_conflicts_after_save_as_panel(
+        &mut self,
+        ticket: SaveAsInteractionTicket,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.native_termination_review_active {
+            return;
+        }
+        if ticket.conflict_queue_policy == SaveAsConflictQueuePolicy::AdvanceAfterPanel
+            || !self.deferred_conflict_sessions.is_empty()
+        {
+            self.advance_deferred_conflict_queue(window, cx);
+        }
+    }
+
+    fn save_document_action(
+        &mut self,
+        _: &SaveDocument,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(id) = self.tabs.active() else {
+            return;
+        };
+        let _ = self.start_document_save(id, None, DocumentSaveOrigin::User, window, cx);
+    }
+
+    fn save_document_as_action(
+        &mut self,
+        _: &SaveDocumentAs,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(id) = self.tabs.active() else {
+            return;
+        };
+        self.prompt_for_save_as(id, SaveAsConflictQueuePolicy::Independent, window, cx);
+    }
+
+    fn prompt_for_save_as(
+        &mut self,
+        id: DocumentSessionId,
+        conflict_queue_policy: SaveAsConflictQueuePolicy,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(descriptor) = self.tabs.descriptor(id) else {
+            self.record_shell_error(String::from("Save As target tab no longer exists."), cx);
+            if conflict_queue_policy == SaveAsConflictQueuePolicy::AdvanceAfterPanel {
+                self.advance_deferred_conflict_queue(window, cx);
+            }
+            return;
+        };
+        if !matches!(
+            self.sessions.get(&id).map(|session| &session.load_state),
+            Some(DocumentLoadState::Ready { .. })
+        ) {
+            self.record_shell_error(String::from("Only a ready document can be saved."), cx);
+            if conflict_queue_policy == SaveAsConflictQueuePolicy::AdvanceAfterPanel {
+                self.advance_deferred_conflict_queue(window, cx);
+            }
+            return;
+        }
+        if self.sessions.get(&id).is_some_and(|session| {
+            matches!(
+                &session.load_state,
+                DocumentLoadState::Ready { session, .. }
+                    if matches!(
+                        session.persistence().state(),
+                        DocumentPersistenceState::Saving { .. }
+                    )
+            )
+        }) {
+            self.record_shell_notice(
+                String::from("Wait for the active save before choosing another Save As target."),
+                cx,
+            );
+            if conflict_queue_policy == SaveAsConflictQueuePolicy::AdvanceAfterPanel {
+                self.advance_deferred_conflict_queue(window, cx);
+            }
+            return;
+        }
+        let default_directory = descriptor
+            .path
+            .parent()
+            .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+        let suggested_name = descriptor
+            .path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("document.md")
+            .to_owned();
+        let Some(ticket) = self.begin_save_as_interaction(id, conflict_queue_policy, cx) else {
+            if conflict_queue_policy == SaveAsConflictQueuePolicy::AdvanceAfterPanel {
+                self.deferred_conflict_sessions.insert(id);
+            }
+            return;
+        };
+        let receiver = cx.prompt_for_new_path(&default_directory, Some(&suggested_name));
+        cx.spawn_in(window, async move |this, cx| {
+            let result = receiver.await;
+            if let Err(update_error) = this.update_in(cx, |this, window, cx| {
+                if !this.save_as_interaction_is(ticket, SaveAsInteractionPhase::Panel) {
+                    eprintln!(
+                        "Umark Save As: ignored stale panel completion generation {} for session {}",
+                        ticket.generation,
+                        ticket.session_id.get()
+                    );
+                    return;
+                }
+                match result {
+                    Ok(Ok(Some(path))) => {
+                        if this.native_termination_review_active {
+                            this.finish_save_as_interaction(ticket);
+                            this.requeue_conflict_save_as(ticket);
+                            this.record_shell_notice(
+                                String::from(
+                                    "Save As selection was not written because application termination review had begun.",
+                                ),
+                                cx,
+                            );
+                        } else if this.transition_save_as_to_inspection(ticket) {
+                            this.inspect_save_as_target(ticket, path, window, cx);
+                        }
+                    }
+                    Ok(Ok(None)) => {
+                        this.finish_save_as_interaction(ticket);
+                        this.requeue_conflict_save_as(ticket);
+                    }
+                    Ok(Err(error)) => {
+                        this.finish_save_as_interaction(ticket);
+                        this.requeue_conflict_save_as(ticket);
+                        this.record_shell_error(format!("Save As panel failed: {error}"), cx);
+                    }
+                    Err(error) => {
+                        this.finish_save_as_interaction(ticket);
+                        this.requeue_conflict_save_as(ticket);
+                        this.record_shell_error(
+                            format!("Save As panel was canceled internally: {error}"),
+                            cx,
+                        );
+                    }
+                }
+                this.advance_deferred_conflicts_after_save_as_panel(ticket, window, cx);
+                cx.notify();
+            }) {
+                eprintln!(
+                    "Umark Save As panel completion could not reach its window: {update_error}"
+                );
+            }
+        })
+        .detach();
+    }
+
+    fn inspect_save_as_target(
+        &mut self,
+        ticket: SaveAsInteractionTicket,
+        selected_path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let task = cx
+            .background_executor()
+            .spawn(async move { prepare_save_as_target(selected_path) });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            if let Err(error) = this.update_in(cx, |this, window, cx| {
+                this.accept_save_as_target_inspection(ticket, result, window, cx);
+            }) {
+                eprintln!("Umark Save As inspection could not reach its window: {error}");
+            }
+        })
+        .detach();
+    }
+
+    fn accept_save_as_target_inspection(
+        &mut self,
+        ticket: SaveAsInteractionTicket,
+        result: Result<PreparedSaveAsTarget, String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.save_as_interaction_is(ticket, SaveAsInteractionPhase::InspectingTarget) {
+            eprintln!(
+                "Umark Save As: ignored stale target inspection generation {} for session {}",
+                ticket.generation,
+                ticket.session_id.get()
+            );
+            return;
+        }
+        if self.native_termination_review_active {
+            self.finish_save_as_interaction(ticket);
+            self.requeue_conflict_save_as(ticket);
+            self.record_shell_notice(
+                String::from(
+                    "Save As target inspection completed after termination review began; no write was started.",
+                ),
+                cx,
+            );
+            return;
+        }
+
+        let started = match result {
+            Ok(target) => {
+                if let Some(existing) = self
+                    .tabs
+                    .descriptor_for_canonical_path(&target.canonical_path)
+                    && existing.id != ticket.session_id
+                {
+                    self.record_shell_error(
+                        format!(
+                            "Save As target is already open in tab {}: {}",
+                            existing.id.get(),
+                            target.canonical_path.display()
+                        ),
+                        cx,
+                    );
+                    false
+                } else if let Some(existing) = self.save_targets.owner(&target.canonical_path)
+                    && existing != ticket.session_id
+                {
+                    self.record_shell_error(
+                        format!(
+                            "Save As target is reserved by document session {}: {}",
+                            existing.get(),
+                            target.canonical_path.display()
+                        ),
+                        cx,
+                    );
+                    false
+                } else {
+                    self.start_document_save(
+                        ticket.session_id,
+                        Some(target),
+                        DocumentSaveOrigin::SaveAsInteraction(ticket),
+                        window,
+                        cx,
+                    )
+                }
+            }
+            Err(message) => {
+                self.record_shell_error(message, cx);
+                false
+            }
+        };
+        self.finish_save_as_interaction(ticket);
+        if !started {
+            self.requeue_conflict_save_as(ticket);
+        }
+        if !self.native_termination_review_active && !self.deferred_conflict_sessions.is_empty() {
+            self.advance_deferred_conflict_queue(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn start_document_save(
+        &mut self,
+        id: DocumentSessionId,
+        save_as: Option<PreparedSaveAsTarget>,
+        origin: DocumentSaveOrigin,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.native_termination_review_active && !origin.is_native_termination_coordinator() {
+            self.record_shell_notice(
+                String::from(
+                    "Save was blocked while macOS application termination is being reviewed.",
+                ),
+                cx,
+            );
+            return false;
+        }
+        if let DocumentSaveOrigin::SaveAsInteraction(ticket) = origin
+            && !self.save_as_interaction_is(ticket, SaveAsInteractionPhase::InspectingTarget)
+        {
+            self.record_shell_error(
+                String::from("A stale Save As interaction attempted to start a write."),
+                cx,
+            );
+            return false;
+        }
+        if save_as.is_some()
+            && self.sessions.get(&id).is_some_and(|session| {
+                matches!(
+                    &session.load_state,
+                    DocumentLoadState::Ready { session, .. }
+                        if matches!(
+                            session.persistence().state(),
+                            DocumentPersistenceState::Saving { .. }
+                        )
+                )
+            })
+        {
+            self.record_shell_notice(
+                String::from("A Save As target cannot change while another save is active."),
+                cx,
+            );
+            return false;
+        }
+        let Some(document) = self.sessions.get(&id).and_then(|session| {
+            if let DocumentLoadState::Ready { session, .. } = &session.load_state {
+                Some(session.document().clone())
+            } else {
+                None
+            }
+        }) else {
+            self.record_shell_error(String::from("Only a ready document can be saved."), cx);
+            return false;
+        };
+        let save_pair = document.update(cx, |document, _| document.snapshot_for_save());
+        let (snapshot, save_point) = match save_pair {
+            Ok(pair) => pair,
+            Err(error) => {
+                self.record_shell_error(
+                    format!("Save is blocked until the active text composition finishes: {error}"),
+                    cx,
+                );
+                return false;
+            }
+        };
+
+        let introduced_stage = save_as.is_some();
+        if let Some(target) = save_as {
+            if let Some(existing) = self.save_targets.owner(&target.canonical_path)
+                && existing != id
+            {
+                self.record_shell_error(
+                    format!(
+                        "Save target is already reserved by document session {}: {}",
+                        existing.get(),
+                        target.canonical_path.display()
+                    ),
+                    cx,
+                );
+                return false;
+            }
+            if let Err(existing) = self.save_targets.reserve(id, target) {
+                self.record_shell_error(
+                    format!(
+                        "Save target reservation raced with document session {}.",
+                        existing.get()
+                    ),
+                    cx,
+                );
+                return false;
+            }
+        }
+        let staged_target = self.save_targets.staged(id);
+
+        let Some(DocumentLoadState::Ready { session, .. }) = self
+            .sessions
+            .get_mut(&id)
+            .map(|session| &mut session.load_state)
+        else {
+            self.record_shell_error(String::from("Document became unavailable before save."), cx);
+            return false;
+        };
+        let preparation = match staged_target {
+            Some(target) => session.persistence_mut().prepare_save_to(
+                snapshot,
+                save_point,
+                target.canonical_path,
+                target.precondition,
+            ),
+            None => session.persistence_mut().prepare_save(snapshot, save_point),
+        };
+        match preparation {
+            Ok(SavePreparation::Spawn(job)) => {
+                Self::emit_document_persistence_changed(id, cx);
+                self.spawn_save_job(job, window, cx);
+            }
+            Ok(SavePreparation::PendingLatest { .. }) => {
+                Self::emit_document_persistence_changed(id, cx);
+                self.last_shell_notice = Some(String::from(
+                    "The latest edit is queued behind the active save.",
+                ));
+            }
+            Err(error) => {
+                if introduced_stage {
+                    self.release_save_target_reservation(id);
+                }
+                self.record_shell_error(format!("Save could not be prepared: {error}"), cx);
+                return false;
+            }
+        }
+        self.synchronize_window_document_state(window, cx);
+        cx.notify();
+        true
+    }
+
+    fn spawn_save_job(&mut self, job: SaveJob, window: &mut Window, cx: &mut Context<Self>) {
+        let task = cx.background_executor().spawn(async move { job.run() });
+        cx.spawn_in(window, async move |this, cx| {
+            let completion = task.await;
+            if let Err(error) = this.update_in(cx, |this, window, cx| {
+                this.accept_save_completion(completion, window, cx);
+            }) {
+                eprintln!("Umark save completion could not reach its window: {error}");
+            }
+        })
+        .detach();
+    }
+
+    fn accept_save_completion(
+        &mut self,
+        completion: SaveCompletion,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let id = completion.ticket().session_id();
+        let acceptance = {
+            let Some(DocumentLoadState::Ready { session, .. }) = self
+                .sessions
+                .get_mut(&id)
+                .map(|session| &mut session.load_state)
+            else {
+                eprintln!(
+                    "Umark save completion rejected because session {} is no longer ready",
+                    id.get()
+                );
+                return;
+            };
+            session.persistence_mut().accept(completion)
+        };
+
+        let (completion, follow_up) = match acceptance {
+            SaveAcceptance::Accepted {
+                completion,
+                follow_up,
+            } => (completion, follow_up),
+            other => {
+                match other {
+                    SaveAcceptance::StaleGeneration => eprintln!(
+                        "Umark save completion rejected as stale for session {}",
+                        id.get()
+                    ),
+                    SaveAcceptance::ForeignCoordinator => self.record_shell_error(
+                        format!("A foreign save completion reached session {}.", id.get()),
+                        cx,
+                    ),
+                    SaveAcceptance::Duplicate => self.record_shell_error(
+                        format!("A duplicate save completion reached session {}.", id.get()),
+                        cx,
+                    ),
+                    SaveAcceptance::Closed => eprintln!(
+                        "Umark save completion rejected for closed session {}",
+                        id.get()
+                    ),
+                    SaveAcceptance::Accepted { .. } => {
+                        self.record_shell_error(
+                            format!(
+                                "Save acceptance classification failed for session {}.",
+                                id.get()
+                            ),
+                            cx,
+                        );
+                    }
+                }
+                return;
+            }
+        };
+        Self::emit_document_persistence_changed(id, cx);
+
+        let target = completion.target().to_path_buf();
+        let succeeded = completion.result().is_ok();
+        let committed = completion.committed_revision().is_some();
+        let completion_error = completion.error();
+
+        if succeeded {
+            let document = self.sessions.get(&id).and_then(|session| {
+                if let DocumentLoadState::Ready { session, .. } = &session.load_state {
+                    Some(session.document().clone())
+                } else {
+                    None
+                }
+            });
+            let Some(document) = document else {
+                self.abort_pending_close_for(id);
+                self.record_shell_error(
+                    format!("Saved session {} lost its document entity.", id.get()),
+                    cx,
+                );
+                return;
+            };
+            if let Err(error) = document.update(cx, |document, _| {
+                document.acknowledge_saved(completion.save_point())
+            }) {
+                self.abort_pending_close_for(id);
+                self.record_shell_error(
+                    format!("Saved bytes could not be acknowledged exactly: {error}"),
+                    cx,
+                );
+                return;
+            }
+        }
+
+        let staged_save_as = self
+            .save_targets
+            .staged(id)
+            .as_ref()
+            .filter(|staged| staged.canonical_path == target)
+            .cloned();
+        if committed && let Some(staged) = staged_save_as {
+            match self
+                .tabs
+                .retarget_file(id, staged.display_path, target.clone())
+            {
+                Ok(()) => {
+                    if let (Some(descriptor), Some(session)) = (
+                        self.tabs.descriptor(id).cloned(),
+                        self.sessions.get_mut(&id),
+                    ) {
+                        session.descriptor = descriptor;
+                    }
+                    self.mark_tab_state_changed(cx);
+                    if self
+                        .workspace_ui
+                        .root()
+                        .is_some_and(|root| root.contains(&target))
+                    {
+                        self.refresh_workspace(window, cx);
+                    }
+                    self.release_save_target_reservation(id);
+                }
+                Err(error) => self.record_shell_error(
+                    format!(
+                        "Saved bytes committed, but the tab path could not be retargeted: {error}"
+                    ),
+                    cx,
+                ),
+            }
+        }
+
+        let (dirty, composition_active) =
+            if let Some(DocumentLoadState::Ready { session, .. }) = self
+                .sessions
+                .get_mut(&id)
+                .map(|session| &mut session.load_state)
+            {
+                let dirty = session.synchronize_document_dirty(cx);
+                let composition_active = session
+                    .document()
+                    .read_with(cx, |document, _| document.composition().is_some());
+                (dirty, composition_active)
+            } else {
+                (false, false)
+            };
+
+        if let Some(error) = completion_error {
+            if !committed {
+                self.release_save_target_reservation(id);
+            }
+            self.abort_pending_close_for(id);
+            match error.as_ref() {
+                DocumentSaveError::Conflict { .. } => {
+                    self.record_shell_error(
+                        String::from(
+                            "The file changed on disk. Local text was preserved and not overwritten.",
+                        ),
+                        cx,
+                    );
+                    if self.native_termination_review_active {
+                        self.deferred_conflict_sessions.insert(id);
+                    } else if self.pending_close_batch.is_none() && !self.close_prompt_active {
+                        self.show_save_conflict_prompt(id, window, cx);
+                    }
+                }
+                DocumentSaveError::CommittedButDirectorySyncFailed { .. } => {
+                    self.record_shell_error(
+                        format!(
+                            "The new bytes are visible, but directory durability is uncertain: {error}"
+                        ),
+                        cx,
+                    );
+                }
+                _ => self.record_shell_error(
+                    format!("Save failed; in-memory text was preserved: {error}"),
+                    cx,
+                ),
+            }
+        } else {
+            self.last_shell_error = None;
+            self.last_shell_notice = None;
+        }
+
+        let has_follow_up = follow_up.is_some();
+        if let Some(job) = follow_up {
+            self.spawn_save_job(*job, window, cx);
+        }
+        if succeeded && !has_follow_up && self.close_save_waiting == Some(id) {
+            self.close_save_waiting = None;
+            if !dirty && !composition_active {
+                self.approve_current_close_session(id, window, cx);
+            }
+            self.continue_pending_close(window, cx);
+        }
+        Self::emit_document_persistence_changed(id, cx);
+        self.synchronize_window_document_state(window, cx);
+        cx.notify();
+    }
+
+    fn show_save_conflict_prompt(
+        &mut self,
+        id: DocumentSessionId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.conflict_prompt_sessions.contains(&id) {
+            return;
+        }
+        if self.native_termination_review_active
+            || self.save_as_panel_active()
+            || !self.conflict_prompt_sessions.is_empty()
+        {
+            self.deferred_conflict_sessions.insert(id);
+            return;
+        }
+        self.deferred_conflict_sessions.remove(&id);
+        if !self.conflict_prompt_sessions.insert(id) {
+            return;
+        }
+        let title = self
+            .tabs
+            .descriptor(id)
+            .map(|descriptor| descriptor.title.to_string_lossy().into_owned())
+            .unwrap_or_else(|| String::from("this document"));
+        let prompt = window.prompt(
+            PromptLevel::Warning,
+            &format!("{title} changed on disk"),
+            Some(
+                "Umark did not overwrite the disk file. Reload discards local changes; Keep Local preserves them without overwriting.",
+            ),
+            &["Reload from Disk", "Keep Local", "Save As", "Cancel"],
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            let answer = prompt.await;
+            if let Err(error) = this.update_in(cx, |this, window, cx| {
+                this.conflict_prompt_sessions.remove(&id);
+                let continuation = conflict_queue_continuation(&answer);
+                match answer {
+                    Ok(0) => this.reload_conflicted_document(id, window, cx),
+                    Ok(1) => this.record_shell_notice(
+                        String::from(
+                            "Local changes remain in memory. Saving again will recheck the same disk conflict.",
+                        ),
+                        cx,
+                    ),
+                    Ok(2) => this.prompt_for_save_as(
+                        id,
+                        SaveAsConflictQueuePolicy::AdvanceAfterPanel,
+                        window,
+                        cx,
+                    ),
+                    Ok(3) => {}
+                    Ok(other) => this.record_shell_error(
+                        format!("Conflict prompt returned unexpected choice {other}."),
+                        cx,
+                    ),
+                    Err(error) => this.record_shell_error(
+                        format!("Conflict prompt failed: {error}"),
+                        cx,
+                    ),
+                }
+                if continuation == ConflictQueueContinuation::Immediate {
+                    this.advance_deferred_conflict_queue(window, cx);
+                }
+            }) {
+                eprintln!("Umark conflict prompt could not reach its window: {error}");
+            }
+        })
+        .detach();
+    }
+
     fn close_current_tab_action(
         &mut self,
         _: &CloseCurrentTab,
@@ -2078,6 +3897,15 @@ impl UmarkRoot {
     }
 
     fn close_tab(&mut self, id: DocumentSessionId, window: &mut Window, cx: &mut Context<Self>) {
+        self.begin_close_batch(std::iter::once(id).collect(), window, cx);
+    }
+
+    fn force_close_tab(
+        &mut self,
+        id: DocumentSessionId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         match self.tabs.close(id) {
             Ok(closed) => {
                 self.record_document_close_intents(std::iter::once(closed.canonical_path), cx);
@@ -2087,14 +3915,30 @@ impl UmarkRoot {
                 if let Some(mut session) = self.sessions.remove(&id) {
                     session.close();
                 }
-                self.read_only_surfaces.remove(&id);
+                self.source_surfaces.remove(&id);
                 self.session_subscriptions.remove(&id);
+                self.conflict_prompt_sessions.remove(&id);
+                self.deferred_conflict_sessions.remove(&id);
+                self.conflict_reload_requests.remove(&id);
+                if self
+                    .save_as_interaction
+                    .is_some_and(|interaction| interaction.ticket.session_id == id)
+                {
+                    self.save_as_interaction = None;
+                    eprintln!(
+                        "Umark Save As: cancelled interaction because session {} closed",
+                        id.get()
+                    );
+                }
+                self.release_save_target_reservation(id);
                 if let Some(coordinator) = self.image_load_coordinator.as_mut() {
                     coordinator.close(id);
                 }
                 self.reveal_active_document(cx);
                 self.focus_active_document(window, cx);
                 self.mark_tab_state_changed(cx);
+                Self::emit_document_persistence_changed(id, cx);
+                self.synchronize_window_document_state(window, cx);
                 cx.notify();
             }
             Err(error) => self.record_shell_error(format!("Tab close failed: {error}"), cx),
@@ -2118,20 +3962,17 @@ impl UmarkRoot {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match self.tabs.close_others(id) {
-            Ok(closed) => {
-                self.record_document_close_intents(
-                    closed.iter().map(|tab| tab.canonical_path.clone()),
-                    cx,
-                );
-                self.drop_closed_sessions(closed.into_iter().map(|tab| tab.id));
-                self.reveal_active_document(cx);
-                self.focus_active_document(window, cx);
-                self.mark_tab_state_changed(cx);
-                cx.notify();
-            }
-            Err(error) => self.record_shell_error(format!("Close Others failed: {error}"), cx),
+        if self.tabs.descriptor(id).is_none() {
+            self.record_shell_error(String::from("Close Others target no longer exists."), cx);
+            return;
         }
+        let ids = self
+            .tabs
+            .tabs()
+            .iter()
+            .filter_map(|tab| (tab.id != id).then_some(tab.id))
+            .collect();
+        self.begin_close_batch(ids, window, cx);
     }
 
     fn close_tabs_to_right_action(
@@ -2151,36 +3992,259 @@ impl UmarkRoot {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match self.tabs.close_right(id) {
-            Ok(closed) => {
-                self.record_document_close_intents(
-                    closed.iter().map(|tab| tab.canonical_path.clone()),
-                    cx,
-                );
-                self.drop_closed_sessions(closed.into_iter().map(|tab| tab.id));
-                self.reveal_active_document(cx);
-                self.focus_active_document(window, cx);
-                self.mark_tab_state_changed(cx);
-                cx.notify();
+        let Some(index) = self.tabs.tabs().iter().position(|tab| tab.id == id) else {
+            self.record_shell_error(String::from("Close Right target no longer exists."), cx);
+            return;
+        };
+        let ids = self
+            .tabs
+            .tabs()
+            .iter()
+            .skip(index.saturating_add(1))
+            .map(|tab| tab.id)
+            .collect();
+        self.begin_close_batch(ids, window, cx);
+    }
+
+    fn begin_close_batch(
+        &mut self,
+        sessions: VecDeque<DocumentSessionId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.native_termination_review_active {
+            self.record_shell_notice(
+                String::from(
+                    "Tab closing is blocked while macOS application termination is being reviewed.",
+                ),
+                cx,
+            );
+            return;
+        }
+        if self.save_as_interaction.is_some() {
+            self.record_shell_notice(
+                String::from("Finish the active Save As interaction before closing tabs."),
+                cx,
+            );
+            return;
+        }
+        if self.pending_close_batch.is_some() || self.close_prompt_active {
+            self.record_shell_notice(
+                String::from("A document close decision is already in progress."),
+                cx,
+            );
+            return;
+        }
+        self.pending_close_batch = Some(PendingCloseBatch { sessions });
+        self.continue_pending_close(window, cx);
+    }
+
+    fn continue_pending_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.close_prompt_active || self.close_save_waiting.is_some() {
+            return;
+        }
+        loop {
+            let Some(id) = self
+                .pending_close_batch
+                .as_ref()
+                .and_then(|batch| batch.sessions.front().copied())
+            else {
+                self.finish_pending_close();
+                return;
+            };
+            if self.tabs.descriptor(id).is_none() {
+                if let Some(batch) = self.pending_close_batch.as_mut() {
+                    batch.sessions.pop_front();
+                }
+                continue;
             }
-            Err(error) => self.record_shell_error(format!("Close Right failed: {error}"), cx),
+            let (dirty, saving, composition_active) =
+                self.sessions
+                    .get(&id)
+                    .map_or((false, false, false), |session| {
+                        if let DocumentLoadState::Ready { session, .. } = &session.load_state {
+                            (
+                                session.document().read(cx).is_dirty(),
+                                matches!(
+                                    session.persistence().state(),
+                                    DocumentPersistenceState::Saving { .. }
+                                ),
+                                session
+                                    .document()
+                                    .read_with(cx, |document, _| document.composition().is_some()),
+                            )
+                        } else {
+                            (false, false, false)
+                        }
+                    });
+            if saving {
+                self.close_save_waiting = Some(id);
+                return;
+            }
+            if !dirty && !composition_active {
+                self.approve_current_close_session(id, window, cx);
+                continue;
+            }
+            self.prompt_to_close_dirty_document(id, window, cx);
+            return;
         }
     }
 
-    fn drop_closed_sessions(&mut self, ids: impl IntoIterator<Item = DocumentSessionId>) {
-        for id in ids {
-            if let Some(coordinator) = self.load_coordinator.as_mut() {
-                coordinator.close(id);
-            }
-            if let Some(mut session) = self.sessions.remove(&id) {
-                session.close();
-            }
-            self.read_only_surfaces.remove(&id);
-            self.session_subscriptions.remove(&id);
-            if let Some(coordinator) = self.image_load_coordinator.as_mut() {
-                coordinator.close(id);
-            }
+    fn prompt_to_close_dirty_document(
+        &mut self,
+        id: DocumentSessionId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.close_prompt_active {
+            return;
         }
+        self.close_prompt_active = true;
+        let title = self
+            .tabs
+            .descriptor(id)
+            .map(|descriptor| descriptor.title.to_string_lossy().into_owned())
+            .unwrap_or_else(|| String::from("this document"));
+        let composition_active = self.sessions.get(&id).is_some_and(|session| {
+            if let DocumentLoadState::Ready { session, .. } = &session.load_state {
+                session
+                    .document()
+                    .read_with(cx, |document, _| document.composition().is_some())
+            } else {
+                false
+            }
+        });
+        let detail = if composition_active {
+            "This document contains uncommitted input-method marked text. Save cannot proceed until composition finishes; Don't Save explicitly discards it."
+        } else {
+            "Your unsaved changes will be lost if you don't save them."
+        };
+        let prompt = window.prompt(
+            PromptLevel::Warning,
+            &format!("Save changes to {title}?"),
+            Some(detail),
+            &["Save", "Don't Save", "Cancel"],
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            let answer = prompt.await;
+            if let Err(error) = this.update_in(cx, |this, window, cx| {
+                this.close_prompt_active = false;
+                match answer {
+                    Ok(0) => {
+                        this.close_save_waiting = Some(id);
+                        if !this.start_document_save(
+                            id,
+                            None,
+                            DocumentSaveOrigin::CloseGuard,
+                            window,
+                            cx,
+                        ) {
+                            this.close_save_waiting = None;
+                            this.abort_pending_close();
+                        }
+                    }
+                    Ok(1) => {
+                        this.approve_current_close_session(id, window, cx);
+                        this.continue_pending_close(window, cx);
+                    }
+                    Ok(2) => this.abort_pending_close(),
+                    Ok(other) => {
+                        this.abort_pending_close();
+                        this.record_shell_error(
+                            format!("Close prompt returned unexpected choice {other}."),
+                            cx,
+                        );
+                    }
+                    Err(error) => {
+                        this.abort_pending_close();
+                        this.record_shell_error(format!("Close prompt failed: {error}"), cx);
+                    }
+                }
+            }) {
+                eprintln!("Umark close prompt could not reach its window: {error}");
+            }
+        })
+        .detach();
+    }
+
+    fn approve_current_close_session(
+        &mut self,
+        id: DocumentSessionId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(batch) = self.pending_close_batch.as_mut()
+            && batch.sessions.front().copied() == Some(id)
+        {
+            batch.sessions.pop_front();
+        }
+        self.force_close_tab(id, window, cx);
+    }
+
+    fn finish_pending_close(&mut self) {
+        if self.pending_close_batch.take().is_none() {
+            return;
+        }
+        self.close_prompt_active = false;
+        self.close_save_waiting = None;
+    }
+
+    fn abort_pending_close(&mut self) {
+        self.pending_close_batch = None;
+        self.close_prompt_active = false;
+        self.close_save_waiting = None;
+    }
+
+    fn abort_pending_close_for(&mut self, id: DocumentSessionId) {
+        let related = save_failure_blocks_pending_close(
+            self.close_save_waiting,
+            self.pending_close_batch
+                .as_ref()
+                .and_then(|batch| batch.sessions.front().copied()),
+            id,
+        );
+        if related {
+            self.abort_pending_close();
+        }
+    }
+
+    fn release_save_target_reservation(&mut self, id: DocumentSessionId) {
+        self.save_targets.release(id);
+    }
+
+    fn request_native_termination(&mut self, cx: &mut Context<Self>) {
+        eprintln!(
+            "Umark termination: scheduling NSApplication terminate: for the next AppKit run-loop turn"
+        );
+        if let Err(error) = umark_macos::termination::request_native_application_termination() {
+            self.record_shell_error(
+                format!("Native application termination request failed: {error}"),
+                cx,
+            );
+        }
+    }
+
+    fn quit_action(&mut self, _: &QuitUmark, _: &mut Window, cx: &mut Context<Self>) {
+        self.request_native_termination(cx);
+    }
+
+    #[cfg(debug_assertions)]
+    fn request_native_termination_action(
+        &mut self,
+        _: &RequestNativeTermination,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.request_native_termination(cx);
+    }
+
+    /// Routes main-window close through the same cancellable native termination
+    /// pipeline used by menu, keyboard, Dock, and Apple Event requests.
+    #[must_use]
+    pub fn window_should_close(&mut self, _: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.request_native_termination(cx);
+        false
     }
 
     fn next_tab_action(&mut self, _: &NextTab, window: &mut Window, cx: &mut Context<Self>) {
@@ -2189,6 +4253,7 @@ impl UmarkRoot {
             self.reveal_active_document(cx);
             self.focus_active_document(window, cx);
             self.mark_tab_state_changed(cx);
+            self.synchronize_window_document_state(window, cx);
             cx.notify();
         }
     }
@@ -2204,6 +4269,7 @@ impl UmarkRoot {
             self.reveal_active_document(cx);
             self.focus_active_document(window, cx);
             self.mark_tab_state_changed(cx);
+            self.synchronize_window_document_state(window, cx);
             cx.notify();
         }
     }
@@ -2558,7 +4624,7 @@ impl UmarkRoot {
             self.record_shell_error(format!("Document retry was rejected: {error}"), cx);
             return;
         }
-        self.read_only_surfaces.remove(&id);
+        self.source_surfaces.remove(&id);
         self.spawn_document_load(ticket, descriptor.path, window, cx);
         cx.notify();
     }
@@ -3056,7 +5122,7 @@ impl UmarkRoot {
         match &session.load_state {
             DocumentLoadState::Loading(_) => render_document_loading_surface(title, palette),
             DocumentLoadState::Ready { .. } => match session.view_mode() {
-                DocumentViewMode::Source => self.read_only_surfaces.get(&active).map_or_else(
+                DocumentViewMode::Source => self.source_surfaces.get(&active).map_or_else(
                     || {
                         div()
                             .size_full()
@@ -3065,7 +5131,7 @@ impl UmarkRoot {
                             .justify_center()
                             .bg(palette.content_background)
                             .text_color(palette.destructive)
-                            .child("Read-only editor surface unavailable")
+                            .child("Source editor surface unavailable")
                             .into_any_element()
                     },
                     |surface| surface.clone().into_any_element(),
@@ -3125,8 +5191,11 @@ impl UmarkRoot {
                 let full_path: SharedString = descriptor.path.to_string_lossy().into_owned().into();
                 let visual_state = match self.sessions.get(&id).map(|session| &session.load_state) {
                     Some(DocumentLoadState::Loading(_)) | None => DocumentTabVisualState::Loading,
-                    Some(DocumentLoadState::Ready { .. }) => DocumentTabVisualState::ReadOnly,
-                    Some(DocumentLoadState::Failed { .. }) => DocumentTabVisualState::Failed,
+                    Some(DocumentLoadState::Ready { session, .. }) => {
+                        DocumentTabVisualState::from_persistence(session.persistence().state())
+                            .unwrap_or(DocumentTabVisualState::SaveFailed)
+                    }
+                    Some(DocumentLoadState::Failed { .. }) => DocumentTabVisualState::LoadFailed,
                 };
                 let activate_weak = weak.clone();
                 let close_weak = weak.clone();
@@ -3455,6 +5524,10 @@ impl Render for UmarkRoot {
                     .map(|error| format!("Workspace scan failed: {error}"))
             })
             .or_else(|| self.workspace_scan_diagnostic.clone())
+            .or_else(|| {
+                (self.safe_termination_availability() == SafeTerminationAvailability::Unavailable)
+                    .then(|| String::from(SAFE_TERMINATION_UNAVAILABLE_DIAGNOSTIC))
+            })
             .or_else(|| self.last_shell_error.clone());
         let visible_notice = visible_error
             .is_none()
@@ -3485,6 +5558,8 @@ impl Render for UmarkRoot {
             .on_action(cx.listener(Self::cycle_theme_action))
             .on_action(cx.listener(Self::open_file_action))
             .on_action(cx.listener(Self::open_folder_action))
+            .on_action(cx.listener(Self::save_document_action))
+            .on_action(cx.listener(Self::save_document_as_action))
             .on_action(cx.listener(Self::close_current_tab_action))
             .on_action(cx.listener(Self::close_other_tabs_action))
             .on_action(cx.listener(Self::close_tabs_to_right_action))
@@ -3493,6 +5568,17 @@ impl Render for UmarkRoot {
             .on_action(cx.listener(Self::refresh_workspace_action))
             .on_action(cx.listener(Self::reveal_in_finder_action))
             .on_action(cx.listener(Self::open_selected_workspace_entry_action))
+            .on_action(cx.listener(Self::quit_action))
+            .when(cfg!(debug_assertions), |root| {
+                #[cfg(debug_assertions)]
+                {
+                    root.on_action(cx.listener(Self::request_native_termination_action))
+                }
+                #[cfg(not(debug_assertions))]
+                {
+                    root
+                }
+            })
             .on_drag_move::<SidebarResizeDrag>(cx.listener(Self::resize_sidebar_drag))
             .drag_over::<ExternalPaths>(|style, _, _, _| style.opacity(0.98))
             .on_drop(cx.listener(Self::external_paths_dropped))
@@ -3746,6 +5832,69 @@ fn prepare_document_path_blocking(
     Ok(PreparedDocumentPath {
         display_path,
         canonical_path,
+    })
+}
+
+fn prepare_save_as_target(mut display_path: PathBuf) -> Result<PreparedSaveAsTarget, String> {
+    if display_path.extension().is_none() {
+        display_path.set_extension("md");
+    }
+    if !is_markdown_path(&display_path) {
+        return Err(format!(
+            "Save As requires a Markdown extension (.md, .markdown, .mdown, .mkd, or .mkdn): {}",
+            display_path.display()
+        ));
+    }
+    let file_name = display_path.file_name().ok_or_else(|| {
+        format!(
+            "Save As target has no usable file name: {}",
+            display_path.display()
+        )
+    })?;
+    let parent = display_path.parent().ok_or_else(|| {
+        format!(
+            "Save As target has no usable parent directory: {}",
+            display_path.display()
+        )
+    })?;
+    let parent = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
+    let canonical_parent = std::fs::canonicalize(parent).map_err(|error| {
+        format!(
+            "Save As parent directory could not be resolved at {}: {error}",
+            parent.display()
+        )
+    })?;
+    let proposed_canonical_path = canonical_parent.join(file_name);
+    let (canonical_path, precondition) = match read_file_revision_blocking(&proposed_canonical_path)
+    {
+        Ok(revision) => {
+            let canonical_path =
+                std::fs::canonicalize(&proposed_canonical_path).map_err(|error| {
+                    format!(
+                        "Existing Save As target could not be canonicalized at {}: {error}",
+                        proposed_canonical_path.display()
+                    )
+                })?;
+            (canonical_path, SavePrecondition::Unmodified(revision))
+        }
+        Err(FileIoError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
+            (proposed_canonical_path, SavePrecondition::Missing)
+        }
+        Err(error) => {
+            return Err(format!(
+                "Save As target could not be inspected safely at {}: {error}",
+                proposed_canonical_path.display()
+            ));
+        }
+    };
+    Ok(PreparedSaveAsTarget {
+        display_path,
+        canonical_path,
+        precondition,
     })
 }
 
@@ -4060,7 +6209,14 @@ const fn surface_label(surface: ShellSurface) -> &'static str {
 #[cfg(test)]
 mod tests {
     use std::any::TypeId;
+    use std::cell::RefCell;
+    use std::rc::Rc;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    use gpui::TestAppContext;
+    use umark_document::{
+        EditKind, EditTransaction, SourceSpan, TextEdit, TransientEdit, Utf8Offset,
+    };
 
     use super::*;
     use crate::shell_state::ShellUiPreferences;
@@ -4068,6 +6224,1165 @@ mod tests {
         SourceEditorCopy, SourceEditorCut, SourceEditorFindOpen, SourceEditorPaste,
         SourceEditorRedo, SourceEditorSelectAll, SourceEditorUndo,
     };
+
+    fn install_ready_test_document(
+        root: &mut UmarkRoot,
+        display_path: PathBuf,
+        canonical_path: PathBuf,
+        loaded: LoadedDocument,
+        dirty: bool,
+        window: &mut Window,
+        cx: &mut Context<UmarkRoot>,
+    ) -> DocumentSessionId {
+        let outcome = root
+            .tabs
+            .open_or_focus(display_path, canonical_path.clone())
+            .unwrap_or_else(|error| panic!("failed to create test tab: {error}"));
+        let preparation = root
+            .load_coordinator
+            .as_mut()
+            .unwrap_or_else(|| panic!("test shell has no load coordinator"))
+            .prepare(outcome.id, canonical_path)
+            .unwrap_or_else(|error| panic!("failed to prepare test load: {error}"));
+        let ticket = match preparation {
+            DocumentLoadPreparation::Spawn(ticket) => ticket,
+            DocumentLoadPreparation::Coalesced(_) => panic!("test load unexpectedly coalesced"),
+        };
+        let generation = ticket.generation();
+        let descriptor = root
+            .tabs
+            .descriptor(outcome.id)
+            .cloned()
+            .unwrap_or_else(|| panic!("test tab descriptor missing"));
+        root.sessions.insert(
+            outcome.id,
+            UiDocumentSession::loading(descriptor, ticket)
+                .unwrap_or_else(|error| panic!("failed to create test UI session: {error}")),
+        );
+        let (ready, _) = root
+            .build_ready_document_session(outcome.id, loaded, window, cx)
+            .unwrap_or_else(|error| panic!("failed to build test Ready session: {error}"));
+        assert_eq!(
+            root.sessions
+                .get_mut(&outcome.id)
+                .map(|session| session.apply_ready(generation, ready)),
+            Some(SessionTransition::Applied)
+        );
+        if dirty {
+            let document = root
+                .sessions
+                .get(&outcome.id)
+                .and_then(|session| match &session.load_state {
+                    DocumentLoadState::Ready { session, .. } => Some(session.document().clone()),
+                    DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+                })
+                .unwrap_or_else(|| panic!("test Ready document missing"));
+            document.update(cx, |document, _| {
+                let at = Utf8Offset::new(document.len_bytes());
+                let selection = Selection::collapsed_at(at, AnchorBias::After);
+                let transaction = EditTransaction::try_new(
+                    [TextEdit::new(SourceSpan::empty_at(at), " dirty")],
+                    selection,
+                    selection,
+                    EditKind::Insert,
+                    document.revision(),
+                )
+                .unwrap_or_else(|error| panic!("failed to build dirty test edit: {error}"));
+                document
+                    .apply_transaction(transaction)
+                    .unwrap_or_else(|error| panic!("failed to dirty test document: {error}"));
+            });
+        }
+        outcome.id
+    }
+
+    #[gpui::test]
+    fn safe_termination_gate_enables_all_ready_editors_only_outside_review(
+        cx: &mut TestAppContext,
+    ) {
+        let root_path = scratch_directory("termination-gate");
+        std::fs::create_dir_all(&root_path)
+            .unwrap_or_else(|error| panic!("failed to create test directory: {error}"));
+        let file = root_path.join("gated.md");
+        std::fs::write(&file, b"# gated\n")
+            .unwrap_or_else(|error| panic!("failed to create test document: {error}"));
+        let canonical = std::fs::canonicalize(&file)
+            .unwrap_or_else(|error| panic!("failed to canonicalize test document: {error}"));
+        let loaded = load_utf8_file_blocking(&canonical)
+            .unwrap_or_else(|error| panic!("failed to load test document: {error}"));
+        let second_file = root_path.join("second.md");
+        std::fs::write(&second_file, b"# second\n")
+            .unwrap_or_else(|error| panic!("failed to create second test document: {error}"));
+        let second_canonical = std::fs::canonicalize(&second_file)
+            .unwrap_or_else(|error| panic!("failed to canonicalize second test document: {error}"));
+        let second_loaded = load_utf8_file_blocking(&second_canonical)
+            .unwrap_or_else(|error| panic!("failed to load second test document: {error}"));
+        let (root, cx) = cx.add_window_view(move |window, cx| {
+            let mut root = UmarkRoot::new(window, cx);
+            install_ready_test_document(&mut root, file, canonical, loaded, false, window, cx);
+            install_ready_test_document(
+                &mut root,
+                second_file,
+                second_canonical,
+                second_loaded,
+                false,
+                window,
+                cx,
+            );
+            root
+        });
+
+        root.update(cx, |root, cx| {
+            assert_eq!(
+                root.safe_termination_availability(),
+                SafeTerminationAvailability::Unavailable
+            );
+            assert!(root.sessions.values().all(|session| {
+                matches!(
+                    &session.load_state,
+                    DocumentLoadState::Ready { session, .. }
+                        if session.editing_mode()
+                            == RealFileEditingMode::ReadOnlySafeTerminationUnavailable
+                            && session.source_editor().read(cx).is_read_only()
+                )
+            }));
+            let snapshot = root
+                .begin_native_termination_review(cx)
+                .unwrap_or_else(|error| panic!("termination review failed: {error}"));
+            assert_eq!(snapshot.documents.len(), 2);
+            assert!(
+                snapshot
+                    .documents
+                    .iter()
+                    .all(|document| document.state == TerminationDocumentState::Clean)
+            );
+            assert!(matches!(
+                root.enable_safe_termination_editing(cx),
+                Err(TerminationControlError::NativeTerminationReviewActive)
+            ));
+            assert!(root.sessions.values().all(|session| {
+                matches!(
+                    &session.load_state,
+                    DocumentLoadState::Ready { session, .. }
+                        if session.editing_mode()
+                            == RealFileEditingMode::SuspendedForTerminationReview
+                            && session.source_editor().read(cx).is_read_only()
+                )
+            }));
+            root.cancel_native_termination_review(cx);
+            assert!(root.sessions.values().all(|session| {
+                matches!(
+                    &session.load_state,
+                    DocumentLoadState::Ready { session, .. }
+                        if session.editing_mode()
+                            == RealFileEditingMode::ReadOnlySafeTerminationUnavailable
+                            && session.source_editor().read(cx).is_read_only()
+                )
+            }));
+
+            root.enable_safe_termination_editing(cx)
+                .unwrap_or_else(|error| panic!("failed to enable safe editing: {error}"));
+            assert_eq!(
+                root.safe_termination_availability(),
+                SafeTerminationAvailability::Available
+            );
+            assert!(root.sessions.values().all(|session| {
+                matches!(
+                    &session.load_state,
+                    DocumentLoadState::Ready { session, .. }
+                        if session.editing_mode() == RealFileEditingMode::Editable
+                            && !session.source_editor().read(cx).is_read_only()
+                )
+            }));
+            assert!(matches!(
+                root.enable_safe_termination_editing(cx),
+                Err(TerminationControlError::SafeTerminationAlreadyAvailable)
+            ));
+            root.disable_safe_termination_editing(
+                String::from("termination coordinator detached"),
+                cx,
+            );
+            assert!(matches!(
+                root.enable_safe_termination_editing(cx),
+                Err(TerminationControlError::SafeTerminationPermanentlyUnavailable)
+            ));
+        });
+        std::fs::remove_dir_all(root_path)
+            .unwrap_or_else(|error| panic!("failed to remove test directory: {error}"));
+    }
+
+    #[gpui::test]
+    fn termination_snapshot_uses_authoritative_dirty_state_and_never_skips_missing_sessions(
+        cx: &mut TestAppContext,
+    ) {
+        let root_path = scratch_directory("termination-snapshot");
+        std::fs::create_dir_all(&root_path)
+            .unwrap_or_else(|error| panic!("failed to create test directory: {error}"));
+        let file = root_path.join("dirty.md");
+        std::fs::write(&file, b"# dirty\n")
+            .unwrap_or_else(|error| panic!("failed to create test document: {error}"));
+        let canonical = std::fs::canonicalize(&file)
+            .unwrap_or_else(|error| panic!("failed to canonicalize test document: {error}"));
+        let loaded = load_utf8_file_blocking(&canonical)
+            .unwrap_or_else(|error| panic!("failed to load test document: {error}"));
+        let missing_path = root_path.join("missing-session.md");
+        let (root, cx) = cx.add_window_view(move |window, cx| {
+            let mut root = UmarkRoot::new(window, cx);
+            root.enable_safe_termination_editing(cx)
+                .unwrap_or_else(|error| panic!("failed to enable test gate: {error}"));
+            let dirty_id =
+                install_ready_test_document(&mut root, file, canonical, loaded, true, window, cx);
+            let snapshot = root
+                .termination_snapshot(cx)
+                .unwrap_or_else(|error| panic!("dirty termination snapshot failed: {error}"));
+            assert_eq!(snapshot.documents.len(), 1);
+            assert_eq!(snapshot.documents[0].id, dirty_id);
+            assert_eq!(snapshot.documents[0].state, TerminationDocumentState::Dirty);
+            let missing = root
+                .tabs
+                .open_or_focus(missing_path.clone(), missing_path)
+                .unwrap_or_else(|error| panic!("failed to create missing-session tab: {error}"));
+            assert!(matches!(
+                root.termination_snapshot(cx),
+                Err(TerminationControlError::MissingSession { session_id })
+                    if session_id == missing.id
+            ));
+            root
+        });
+        assert_eq!(
+            root.read_with(cx, |root, _| root.safe_termination_availability()),
+            SafeTerminationAvailability::Available
+        );
+        std::fs::remove_dir_all(root_path)
+            .unwrap_or_else(|error| panic!("failed to remove test directory: {error}"));
+    }
+
+    #[gpui::test]
+    fn termination_snapshot_rejects_orphan_ready_dirty_session(cx: &mut TestAppContext) {
+        let root_path = scratch_directory("termination-orphan-ready");
+        std::fs::create_dir_all(&root_path)
+            .unwrap_or_else(|error| panic!("failed to create test directory: {error}"));
+        let file = root_path.join("orphan.md");
+        std::fs::write(&file, b"# orphan\n")
+            .unwrap_or_else(|error| panic!("failed to create test document: {error}"));
+        let canonical = std::fs::canonicalize(&file)
+            .unwrap_or_else(|error| panic!("failed to canonicalize test document: {error}"));
+        let loaded = load_utf8_file_blocking(&canonical)
+            .unwrap_or_else(|error| panic!("failed to load test document: {error}"));
+        let (root, cx) = cx.add_window_view(move |window, cx| {
+            let mut root = UmarkRoot::new(window, cx);
+            let orphan_id =
+                install_ready_test_document(&mut root, file, canonical, loaded, true, window, cx);
+            root.tabs
+                .close(orphan_id)
+                .unwrap_or_else(|error| panic!("failed to orphan test session: {error}"));
+            assert!(matches!(
+                root.termination_snapshot(cx),
+                Err(TerminationControlError::OrphanSession {
+                    session_id,
+                    load_state: TerminationSessionLoadState::Ready,
+                }) if session_id == orphan_id
+            ));
+            root
+        });
+        assert_eq!(
+            root.read_with(cx, |root, _| root.sessions.len()),
+            1,
+            "the regression fixture must retain the orphan Ready session"
+        );
+        std::fs::remove_dir_all(root_path)
+            .unwrap_or_else(|error| panic!("failed to remove test directory: {error}"));
+    }
+
+    #[gpui::test]
+    fn native_termination_fails_closed_without_freezing_active_ime_composition(
+        cx: &mut TestAppContext,
+    ) {
+        let root_path = scratch_directory("termination-active-composition");
+        std::fs::create_dir_all(&root_path)
+            .unwrap_or_else(|error| panic!("failed to create test directory: {error}"));
+        let file = root_path.join("composition.md");
+        std::fs::write(&file, b"# composition\n")
+            .unwrap_or_else(|error| panic!("failed to create test document: {error}"));
+        let canonical = std::fs::canonicalize(&file)
+            .unwrap_or_else(|error| panic!("failed to canonicalize test document: {error}"));
+        let loaded = load_utf8_file_blocking(&canonical)
+            .unwrap_or_else(|error| panic!("failed to load test document: {error}"));
+        let (root, cx) = cx.add_window_view(move |window, cx| {
+            let mut root = UmarkRoot::new(window, cx);
+            let id =
+                install_ready_test_document(&mut root, file, canonical, loaded, false, window, cx);
+            root.enable_safe_termination_editing(cx)
+                .unwrap_or_else(|error| panic!("failed to enable editing gate: {error}"));
+            let document = root
+                .sessions
+                .get(&id)
+                .and_then(|session| match &session.load_state {
+                    DocumentLoadState::Ready { session, .. } => Some(session.document().clone()),
+                    DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+                })
+                .unwrap_or_else(|| panic!("Ready composition document missing"));
+            document.update(cx, |document, _| {
+                let start = Utf8Offset::new(document.len_bytes());
+                let before = Selection::collapsed_at(start, AnchorBias::After);
+                let after_offset = Utf8Offset::new(start.get() + "中".len());
+                let after = Selection::collapsed_at(after_offset, AnchorBias::After);
+                let transient = TransientEdit::new(
+                    TextEdit::new(SourceSpan::empty_at(start), "中"),
+                    after,
+                    document.revision(),
+                );
+                document
+                    .begin_composition(transient, before)
+                    .unwrap_or_else(|error| panic!("failed to begin composition: {error}"));
+                assert!(!document.is_dirty());
+                assert!(document.composition().is_some());
+            });
+            root
+        });
+
+        root.update(cx, |root, cx| {
+            let id = root
+                .tabs
+                .active()
+                .unwrap_or_else(|| panic!("composition document is not active"));
+            assert!(matches!(
+                root.termination_snapshot(cx),
+                Err(TerminationControlError::CompositionInProgress { session_id })
+                    if session_id == id
+            ));
+            assert!(matches!(
+                root.begin_native_termination_review(cx),
+                Err(TerminationControlError::CompositionInProgress { session_id })
+                    if session_id == id
+            ));
+            assert!(!root.native_termination_review_active);
+            let ready = root
+                .sessions
+                .get(&id)
+                .and_then(|session| match &session.load_state {
+                    DocumentLoadState::Ready { session, .. } => Some(session),
+                    DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+                })
+                .unwrap_or_else(|| panic!("Ready composition session missing after denial"));
+            assert_eq!(ready.editing_mode(), RealFileEditingMode::Editable);
+            ready.document().read_with(cx, |document, _| {
+                assert!(document.composition().is_some());
+                assert!(document.materialize_text().ends_with('中'));
+            });
+        });
+        cx.update(|window, app| {
+            root.update(app, |root, root_cx| {
+                let id = root
+                    .tabs
+                    .active()
+                    .unwrap_or_else(|| panic!("composition document is not active"));
+                root.begin_close_batch(VecDeque::from([id]), window, root_cx);
+                assert!(root.close_prompt_active);
+                assert!(root.pending_close_batch.is_some());
+                assert!(root.tabs.descriptor(id).is_some());
+                let ready = root
+                    .sessions
+                    .get(&id)
+                    .and_then(|session| match &session.load_state {
+                        DocumentLoadState::Ready { session, .. } => Some(session),
+                        DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+                    })
+                    .unwrap_or_else(|| panic!("composition session vanished before a choice"));
+                ready.document().read_with(root_cx, |document, _| {
+                    assert!(document.composition().is_some());
+                    assert!(document.materialize_text().ends_with('中'));
+                });
+            });
+        });
+        std::fs::remove_dir_all(root_path)
+            .unwrap_or_else(|error| panic!("failed to remove test directory: {error}"));
+    }
+
+    #[gpui::test]
+    fn completed_save_waits_for_explicit_close_choice_when_ime_composition_is_active(
+        cx: &mut TestAppContext,
+    ) {
+        let root_path = scratch_directory("close-save-active-composition");
+        std::fs::create_dir_all(&root_path)
+            .unwrap_or_else(|error| panic!("failed to create test directory: {error}"));
+        let file = root_path.join("composition.md");
+        std::fs::write(&file, b"# composition\n")
+            .unwrap_or_else(|error| panic!("failed to create test document: {error}"));
+        let canonical = std::fs::canonicalize(&file)
+            .unwrap_or_else(|error| panic!("failed to canonicalize test document: {error}"));
+        let loaded = load_utf8_file_blocking(&canonical)
+            .unwrap_or_else(|error| panic!("failed to load test document: {error}"));
+        let save_job = Rc::new(RefCell::new(None));
+        let save_job_for_window = Rc::clone(&save_job);
+        let (root, cx) = cx.add_window_view(move |window, cx| {
+            let mut root = UmarkRoot::new(window, cx);
+            root.enable_safe_termination_editing(cx)
+                .unwrap_or_else(|error| panic!("failed to enable editing gate: {error}"));
+            let id =
+                install_ready_test_document(&mut root, file, canonical, loaded, false, window, cx);
+            let document = root
+                .sessions
+                .get(&id)
+                .and_then(|session| match &session.load_state {
+                    DocumentLoadState::Ready { session, .. } => Some(session.document().clone()),
+                    DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+                })
+                .unwrap_or_else(|| panic!("Ready composition document missing"));
+            let (snapshot, save_point) = document
+                .update(cx, |document, _| document.snapshot_for_save())
+                .unwrap_or_else(|error| panic!("failed to capture active save: {error}"));
+            let ready = root
+                .sessions
+                .get_mut(&id)
+                .and_then(|session| match &mut session.load_state {
+                    DocumentLoadState::Ready { session, .. } => Some(session),
+                    DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+                })
+                .unwrap_or_else(|| panic!("Ready persistence missing"));
+            let job = match ready
+                .persistence_mut()
+                .prepare_save(snapshot, save_point)
+                .unwrap_or_else(|error| panic!("failed to prepare active save: {error}"))
+            {
+                SavePreparation::Spawn(job) => job,
+                SavePreparation::PendingLatest { .. } => {
+                    panic!("first save unexpectedly became pending")
+                }
+            };
+            *save_job_for_window.borrow_mut() = Some(job);
+
+            document.update(cx, |document, _| {
+                let start = Utf8Offset::new(document.len_bytes());
+                let before = Selection::collapsed_at(start, AnchorBias::After);
+                let after = Selection::collapsed_at(
+                    Utf8Offset::new(start.get() + "中".len()),
+                    AnchorBias::After,
+                );
+                let transient = TransientEdit::new(
+                    TextEdit::new(SourceSpan::empty_at(start), "中"),
+                    after,
+                    document.revision(),
+                );
+                document
+                    .begin_composition(transient, before)
+                    .unwrap_or_else(|error| panic!("failed to begin composition: {error}"));
+            });
+            root
+        });
+        let id = root
+            .read_with(cx, |root, _| root.tabs.active())
+            .unwrap_or_else(|| panic!("composition document is not active"));
+
+        cx.update(|window, app| {
+            root.update(app, |root, root_cx| {
+                root.begin_close_batch(VecDeque::from([id]), window, root_cx);
+                assert_eq!(root.close_save_waiting, Some(id));
+                assert!(!root.close_prompt_active);
+                assert!(root.tabs.descriptor(id).is_some());
+            });
+        });
+        let completion = save_job
+            .borrow_mut()
+            .take()
+            .unwrap_or_else(|| panic!("active save job missing"))
+            .run();
+        cx.update(|window, app| {
+            root.update(app, |root, root_cx| {
+                root.accept_save_completion(completion, window, root_cx);
+                assert!(root.close_prompt_active);
+                assert!(root.pending_close_batch.is_some());
+                assert!(root.tabs.descriptor(id).is_some());
+                let ready = root
+                    .sessions
+                    .get(&id)
+                    .and_then(|session| match &session.load_state {
+                        DocumentLoadState::Ready { session, .. } => Some(session),
+                        DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+                    })
+                    .unwrap_or_else(|| panic!("composition session was closed without a choice"));
+                ready.document().read_with(root_cx, |document, _| {
+                    assert!(document.composition().is_some());
+                    assert!(document.materialize_text().ends_with('中'));
+                });
+            });
+        });
+        std::fs::remove_dir_all(root_path)
+            .unwrap_or_else(|error| panic!("failed to remove test directory: {error}"));
+    }
+
+    #[gpui::test]
+    fn deferred_conflicts_wait_for_denial_and_present_one_in_tab_order(cx: &mut TestAppContext) {
+        let root_path = scratch_directory("termination-deferred-conflicts");
+        std::fs::create_dir_all(&root_path)
+            .unwrap_or_else(|error| panic!("failed to create test directory: {error}"));
+        let first_file = root_path.join("first.md");
+        let second_file = root_path.join("second.md");
+        std::fs::write(&first_file, b"# first\n")
+            .unwrap_or_else(|error| panic!("failed to create first document: {error}"));
+        std::fs::write(&second_file, b"# second\n")
+            .unwrap_or_else(|error| panic!("failed to create second document: {error}"));
+        let first_canonical = std::fs::canonicalize(&first_file)
+            .unwrap_or_else(|error| panic!("failed to canonicalize first document: {error}"));
+        let second_canonical = std::fs::canonicalize(&second_file)
+            .unwrap_or_else(|error| panic!("failed to canonicalize second document: {error}"));
+        let first_loaded = load_utf8_file_blocking(&first_canonical)
+            .unwrap_or_else(|error| panic!("failed to load first document: {error}"));
+        let second_loaded = load_utf8_file_blocking(&second_canonical)
+            .unwrap_or_else(|error| panic!("failed to load second document: {error}"));
+        let (root, cx) = cx.add_window_view(move |window, cx| {
+            let mut root = UmarkRoot::new(window, cx);
+            let first = install_ready_test_document(
+                &mut root,
+                first_file,
+                first_canonical,
+                first_loaded,
+                true,
+                window,
+                cx,
+            );
+            let second = install_ready_test_document(
+                &mut root,
+                second_file,
+                second_canonical,
+                second_loaded,
+                true,
+                window,
+                cx,
+            );
+            root.begin_native_termination_review(cx)
+                .unwrap_or_else(|error| panic!("termination review failed: {error}"));
+            root.show_save_conflict_prompt(second, window, cx);
+            root.show_save_conflict_prompt(first, window, cx);
+            assert!(root.conflict_prompt_sessions.is_empty());
+            assert_eq!(root.deferred_conflict_sessions.len(), 2);
+            assert!(matches!(
+                root.present_next_deferred_conflict(window, cx),
+                Err(TerminationControlError::NativeTerminationReviewActive)
+            ));
+            root.cancel_native_termination_review(cx);
+            assert_eq!(root.next_deferred_conflict_in_tab_order(), Some(first));
+            assert_eq!(
+                conflict_queue_continuation(&Ok::<usize, ()>(0)),
+                ConflictQueueContinuation::Immediate
+            );
+            assert_eq!(
+                conflict_queue_continuation(&Ok::<usize, ()>(2)),
+                ConflictQueueContinuation::AfterSaveAsPanel
+            );
+
+            // Model the first prompt becoming visible without launching a
+            // second real test prompt. While it is active the second conflict
+            // must remain queued and cannot overlap.
+            assert!(root.deferred_conflict_sessions.remove(&first));
+            assert!(root.conflict_prompt_sessions.insert(first));
+            root.show_save_conflict_prompt(second, window, cx);
+            assert_eq!(root.conflict_prompt_sessions.len(), 1);
+            assert!(root.conflict_prompt_sessions.contains(&first));
+            assert!(root.deferred_conflict_sessions.contains(&second));
+            assert_eq!(
+                root.present_next_deferred_conflict(window, cx)
+                    .unwrap_or_else(|error| panic!("overlap guard failed: {error}")),
+                None
+            );
+            assert!(root.conflict_prompt_sessions.contains(&first));
+            assert!(root.deferred_conflict_sessions.contains(&second));
+
+            // Resolving the first prompt makes the second item presentable.
+            assert!(root.conflict_prompt_sessions.remove(&first));
+            assert_eq!(
+                root.present_next_deferred_conflict(window, cx)
+                    .unwrap_or_else(|error| panic!("failed to present second conflict: {error}")),
+                Some(second)
+            );
+            assert!(root.conflict_prompt_sessions.contains(&second));
+            assert!(root.deferred_conflict_sessions.is_empty());
+            root
+        });
+        assert_eq!(
+            root.read_with(cx, |root, _| root.deferred_conflict_sessions.len()),
+            0
+        );
+        std::fs::remove_dir_all(root_path)
+            .unwrap_or_else(|error| panic!("failed to remove test directory: {error}"));
+    }
+
+    #[gpui::test]
+    fn ordinary_conflict_prompts_are_serialized_without_native_review(cx: &mut TestAppContext) {
+        let root_path = scratch_directory("ordinary-serialized-conflicts");
+        std::fs::create_dir_all(&root_path)
+            .unwrap_or_else(|error| panic!("failed to create test directory: {error}"));
+        let first_file = root_path.join("first.md");
+        let second_file = root_path.join("second.md");
+        std::fs::write(&first_file, b"# first\n")
+            .unwrap_or_else(|error| panic!("failed to create first document: {error}"));
+        std::fs::write(&second_file, b"# second\n")
+            .unwrap_or_else(|error| panic!("failed to create second document: {error}"));
+        let first_canonical = std::fs::canonicalize(&first_file)
+            .unwrap_or_else(|error| panic!("failed to canonicalize first document: {error}"));
+        let second_canonical = std::fs::canonicalize(&second_file)
+            .unwrap_or_else(|error| panic!("failed to canonicalize second document: {error}"));
+        let first_loaded = load_utf8_file_blocking(&first_canonical)
+            .unwrap_or_else(|error| panic!("failed to load first document: {error}"));
+        let second_loaded = load_utf8_file_blocking(&second_canonical)
+            .unwrap_or_else(|error| panic!("failed to load second document: {error}"));
+        let (root, cx) = cx.add_window_view(move |window, cx| {
+            let mut root = UmarkRoot::new(window, cx);
+            let first = install_ready_test_document(
+                &mut root,
+                first_file,
+                first_canonical,
+                first_loaded,
+                true,
+                window,
+                cx,
+            );
+            let second = install_ready_test_document(
+                &mut root,
+                second_file,
+                second_canonical,
+                second_loaded,
+                true,
+                window,
+                cx,
+            );
+
+            assert!(!root.native_termination_review_active);
+            root.show_save_conflict_prompt(first, window, cx);
+            assert_eq!(root.conflict_prompt_sessions.len(), 1);
+            assert!(root.conflict_prompt_sessions.contains(&first));
+
+            root.show_save_conflict_prompt(second, window, cx);
+            assert_eq!(root.conflict_prompt_sessions.len(), 1);
+            assert!(root.conflict_prompt_sessions.contains(&first));
+            assert!(!root.conflict_prompt_sessions.contains(&second));
+            assert_eq!(root.deferred_conflict_sessions.len(), 1);
+            assert!(root.deferred_conflict_sessions.contains(&second));
+            root
+        });
+        root.read_with(cx, |root, _| {
+            assert_eq!(root.conflict_prompt_sessions.len(), 1);
+            assert_eq!(root.deferred_conflict_sessions.len(), 1);
+        });
+        std::fs::remove_dir_all(root_path)
+            .unwrap_or_else(|error| panic!("failed to remove test directory: {error}"));
+    }
+
+    #[gpui::test]
+    fn termination_snapshot_accounts_for_loading_and_failed_sessions(cx: &mut TestAppContext) {
+        let (root, cx) = cx.add_window_view(|window, cx| {
+            let mut root = UmarkRoot::new(window, cx);
+            let loading_path = PathBuf::from("/tmp/umark-loading-session.md");
+            let loading = root
+                .tabs
+                .open_or_focus(loading_path.clone(), loading_path.clone())
+                .unwrap_or_else(|error| panic!("failed to create loading tab: {error}"));
+            let loading_ticket = match root
+                .load_coordinator
+                .as_mut()
+                .unwrap_or_else(|| panic!("test shell has no load coordinator"))
+                .prepare(loading.id, loading_path)
+                .unwrap_or_else(|error| panic!("failed to prepare loading session: {error}"))
+            {
+                DocumentLoadPreparation::Spawn(ticket) => ticket,
+                DocumentLoadPreparation::Coalesced(_) => {
+                    panic!("loading session unexpectedly coalesced")
+                }
+            };
+            let loading_descriptor = root
+                .tabs
+                .descriptor(loading.id)
+                .cloned()
+                .unwrap_or_else(|| panic!("loading descriptor missing"));
+            root.sessions.insert(
+                loading.id,
+                UiDocumentSession::loading(loading_descriptor, loading_ticket)
+                    .unwrap_or_else(|error| panic!("failed to create loading session: {error}")),
+            );
+
+            let failed_path = PathBuf::from("/tmp/umark-failed-session.md");
+            let failed = root
+                .tabs
+                .open_or_focus(failed_path.clone(), failed_path.clone())
+                .unwrap_or_else(|error| panic!("failed to create failed tab: {error}"));
+            let failed_ticket = match root
+                .load_coordinator
+                .as_mut()
+                .unwrap_or_else(|| panic!("test shell has no load coordinator"))
+                .prepare(failed.id, failed_path.clone())
+                .unwrap_or_else(|error| panic!("failed to prepare failed session: {error}"))
+            {
+                DocumentLoadPreparation::Spawn(ticket) => ticket,
+                DocumentLoadPreparation::Coalesced(_) => {
+                    panic!("failed session unexpectedly coalesced")
+                }
+            };
+            let failed_generation = failed_ticket.generation();
+            let failed_descriptor = root
+                .tabs
+                .descriptor(failed.id)
+                .cloned()
+                .unwrap_or_else(|| panic!("failed descriptor missing"));
+            let mut failed_session = UiDocumentSession::loading(failed_descriptor, failed_ticket)
+                .unwrap_or_else(|error| panic!("failed to create failed session: {error}"));
+            assert_eq!(
+                failed_session.apply_failed(
+                    failed_generation,
+                    DocumentOpenErrorView::new(
+                        DocumentOpenErrorKind::Unexpected,
+                        Some(failed_path)
+                    ),
+                ),
+                SessionTransition::Applied
+            );
+            root.sessions.insert(failed.id, failed_session);
+
+            let snapshot = root
+                .termination_snapshot(cx)
+                .unwrap_or_else(|error| panic!("non-Ready snapshot failed: {error}"));
+            assert!(snapshot.documents.is_empty());
+            assert_eq!(snapshot.loading_session_count, 1);
+            assert_eq!(snapshot.failed_session_count, 1);
+            root
+        });
+        assert_eq!(root.read_with(cx, |root, _| root.tabs.len()), 2);
+    }
+
+    #[gpui::test]
+    fn save_as_lifecycle_blocks_quit_and_delayed_write_during_native_review(
+        cx: &mut TestAppContext,
+    ) {
+        let root_path = scratch_directory("termination-save-as-lifecycle");
+        std::fs::create_dir_all(&root_path)
+            .unwrap_or_else(|error| panic!("failed to create test directory: {error}"));
+        let file = root_path.join("source.md");
+        let target = root_path.join("selected-target.md");
+        std::fs::write(&file, b"# source\n")
+            .unwrap_or_else(|error| panic!("failed to create test document: {error}"));
+        let canonical = std::fs::canonicalize(&file)
+            .unwrap_or_else(|error| panic!("failed to canonicalize test document: {error}"));
+        let loaded = load_utf8_file_blocking(&canonical)
+            .unwrap_or_else(|error| panic!("failed to load test document: {error}"));
+        let target_for_window = target.clone();
+        let (root, cx) = cx.add_window_view(move |window, cx| {
+            let mut root = UmarkRoot::new(window, cx);
+            let id =
+                install_ready_test_document(&mut root, file, canonical, loaded, true, window, cx);
+            let ticket = root
+                .begin_save_as_interaction(id, SaveAsConflictQueuePolicy::Independent, cx)
+                .unwrap_or_else(|| panic!("failed to begin Save As interaction"));
+            let panel_snapshot = root
+                .termination_snapshot(cx)
+                .unwrap_or_else(|error| panic!("panel snapshot failed: {error}"));
+            assert!(panel_snapshot.local_close_interaction_active);
+            assert!(root.transition_save_as_to_inspection(ticket));
+            let inspection_snapshot = root
+                .begin_native_termination_review(cx)
+                .unwrap_or_else(|error| panic!("inspection review failed: {error}"));
+            assert!(inspection_snapshot.local_close_interaction_active);
+            assert_eq!(
+                root.prepare_native_termination_dont_save(cx)
+                    .unwrap_or_else(|error| panic!("Don't Save preparation failed: {error}")),
+                0
+            );
+            assert!(root.save_as_interaction.is_none());
+            root.cancel_native_termination_review(cx);
+            root.accept_save_as_target_inspection(
+                ticket,
+                Ok(PreparedSaveAsTarget {
+                    display_path: target_for_window.clone(),
+                    canonical_path: target_for_window,
+                    precondition: SavePrecondition::Missing,
+                }),
+                window,
+                cx,
+            );
+            assert!(root.save_targets.staged(id).is_none());
+            let ready = root
+                .sessions
+                .get(&id)
+                .and_then(|session| match &session.load_state {
+                    DocumentLoadState::Ready { session, .. } => Some(session),
+                    DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+                })
+                .unwrap_or_else(|| panic!("Ready session missing after delayed inspection"));
+            assert!(!matches!(
+                ready.persistence().state(),
+                DocumentPersistenceState::Saving { .. }
+            ));
+            assert!(
+                ready
+                    .document()
+                    .read_with(cx, |document, _| document.is_dirty())
+            );
+            root
+        });
+        assert!(!root.read_with(cx, |root, _| root.native_termination_review_active));
+        assert!(
+            !target.exists(),
+            "delayed Save As must not create the target"
+        );
+        std::fs::remove_dir_all(root_path)
+            .unwrap_or_else(|error| panic!("failed to remove test directory: {error}"));
+    }
+
+    #[gpui::test]
+    fn termination_save_emits_document_persistence_change(cx: &mut TestAppContext) {
+        let root_path = scratch_directory("termination-save-event");
+        std::fs::create_dir_all(&root_path)
+            .unwrap_or_else(|error| panic!("failed to create test directory: {error}"));
+        let file = root_path.join("save-event.md");
+        std::fs::write(&file, b"# save event\n")
+            .unwrap_or_else(|error| panic!("failed to create test document: {error}"));
+        let canonical = std::fs::canonicalize(&file)
+            .unwrap_or_else(|error| panic!("failed to canonicalize test document: {error}"));
+        let loaded = load_utf8_file_blocking(&canonical)
+            .unwrap_or_else(|error| panic!("failed to load test document: {error}"));
+        let (root, cx) = cx.add_window_view(move |window, cx| {
+            let mut root = UmarkRoot::new(window, cx);
+            root.enable_safe_termination_editing(cx)
+                .unwrap_or_else(|error| panic!("failed to enable test gate: {error}"));
+            install_ready_test_document(&mut root, file, canonical, loaded, true, window, cx);
+            root
+        });
+        let id = root
+            .read_with(cx, |root, _| root.tabs.active())
+            .unwrap_or_else(|| panic!("test document is not active"));
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let observed = Rc::clone(&events);
+        let _subscription = cx.update(|_, app| {
+            app.subscribe(&root, move |_, event: &UmarkShellEvent, _| {
+                if let UmarkShellEvent::DocumentPersistenceChanged { session_id } = event {
+                    observed.borrow_mut().push(*session_id);
+                }
+            })
+        });
+        cx.update(|window, app| {
+            root.update(app, |root, root_cx| {
+                assert!(matches!(
+                    root.start_native_termination_save(id, window, root_cx),
+                    Err(TerminationControlError::NativeTerminationReviewNotActive)
+                ));
+                root.begin_native_termination_review(root_cx)
+                    .unwrap_or_else(|error| panic!("termination review failed: {error}"));
+                assert!(!root.start_document_save(
+                    id,
+                    None,
+                    DocumentSaveOrigin::User,
+                    window,
+                    root_cx,
+                ));
+                let ready = root
+                    .sessions
+                    .get(&id)
+                    .and_then(|session| match &session.load_state {
+                        DocumentLoadState::Ready { session, .. } => Some(session),
+                        DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+                    })
+                    .unwrap_or_else(|| panic!("Ready session missing after blocked manual save"));
+                assert!(!matches!(
+                    ready.persistence().state(),
+                    DocumentPersistenceState::Saving { .. }
+                ));
+                assert!(
+                    ready
+                        .document()
+                        .read_with(root_cx, |document, _| document.is_dirty())
+                );
+                root.start_native_termination_save(id, window, root_cx)
+                    .unwrap_or_else(|error| panic!("termination save failed to start: {error}"));
+                let ready = root
+                    .sessions
+                    .get(&id)
+                    .and_then(|session| match &session.load_state {
+                        DocumentLoadState::Ready { session, .. } => Some(session),
+                        DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+                    })
+                    .unwrap_or_else(|| panic!("Ready session missing after coordinator save"));
+                assert!(matches!(
+                    ready.persistence().state(),
+                    DocumentPersistenceState::Saving { .. }
+                ));
+            });
+        });
+        cx.run_until_parked();
+        assert!(events.borrow().contains(&id));
+        std::fs::remove_dir_all(root_path)
+            .unwrap_or_else(|error| panic!("failed to remove test directory: {error}"));
+    }
+
+    #[gpui::test]
+    fn native_dont_save_discards_unstarted_pending_candidate_and_keeps_active_save(
+        cx: &mut TestAppContext,
+    ) {
+        let root_path = scratch_directory("termination-dont-save");
+        std::fs::create_dir_all(&root_path)
+            .unwrap_or_else(|error| panic!("failed to create test directory: {error}"));
+        let file = root_path.join("pending.md");
+        std::fs::write(&file, b"# pending\n")
+            .unwrap_or_else(|error| panic!("failed to create test document: {error}"));
+        let canonical = std::fs::canonicalize(&file)
+            .unwrap_or_else(|error| panic!("failed to canonicalize test document: {error}"));
+        let loaded = load_utf8_file_blocking(&canonical)
+            .unwrap_or_else(|error| panic!("failed to load test document: {error}"));
+        let (root, cx) = cx.add_window_view(move |window, cx| {
+            let mut root = UmarkRoot::new(window, cx);
+            let id =
+                install_ready_test_document(&mut root, file, canonical, loaded, true, window, cx);
+            let document = root
+                .sessions
+                .get(&id)
+                .and_then(|session| match &session.load_state {
+                    DocumentLoadState::Ready { session, .. } => Some(session.document().clone()),
+                    DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+                })
+                .unwrap_or_else(|| panic!("Ready test document missing"));
+            let (active_snapshot, active_point) = document
+                .update(cx, |document, _| document.snapshot_for_save())
+                .unwrap_or_else(|error| panic!("failed to capture active save: {error}"));
+            let (pending_snapshot, pending_point) = document
+                .update(cx, |document, _| document.snapshot_for_save())
+                .unwrap_or_else(|error| panic!("failed to capture pending save: {error}"));
+            let ready = root
+                .sessions
+                .get_mut(&id)
+                .and_then(|session| match &mut session.load_state {
+                    DocumentLoadState::Ready { session, .. } => Some(session),
+                    DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+                })
+                .unwrap_or_else(|| panic!("Ready test persistence missing"));
+            assert!(matches!(
+                ready
+                    .persistence_mut()
+                    .prepare_save(active_snapshot, active_point),
+                Ok(SavePreparation::Spawn(_))
+            ));
+            assert!(matches!(
+                ready
+                    .persistence_mut()
+                    .prepare_save(pending_snapshot, pending_point),
+                Ok(SavePreparation::PendingLatest { .. })
+            ));
+            assert!(ready.persistence().has_pending_latest());
+            root
+        });
+        let id = root
+            .read_with(cx, |root, _| root.tabs.active())
+            .unwrap_or_else(|| panic!("test document is not active"));
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let observed = Rc::clone(&events);
+        let _subscription = cx.update(|_, app| {
+            app.subscribe(&root, move |_, event: &UmarkShellEvent, _| {
+                if let UmarkShellEvent::DocumentPersistenceChanged { session_id } = event {
+                    observed.borrow_mut().push(*session_id);
+                }
+            })
+        });
+
+        root.update(cx, |root, cx| {
+            assert!(matches!(
+                root.prepare_native_termination_dont_save(cx),
+                Err(TerminationControlError::NativeTerminationReviewNotActive)
+            ));
+            let ready = root
+                .sessions
+                .get(&id)
+                .and_then(|session| match &session.load_state {
+                    DocumentLoadState::Ready { session, .. } => Some(session),
+                    DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+                })
+                .unwrap_or_else(|| panic!("Ready test persistence missing before review"));
+            assert!(ready.persistence().has_pending_latest());
+            root.begin_native_termination_review(cx)
+                .unwrap_or_else(|error| panic!("termination review failed: {error}"));
+            assert_eq!(
+                root.prepare_native_termination_dont_save(cx)
+                    .unwrap_or_else(|error| panic!("Don't Save preparation failed: {error}")),
+                1
+            );
+            let ready = root
+                .sessions
+                .get(&id)
+                .and_then(|session| match &session.load_state {
+                    DocumentLoadState::Ready { session, .. } => Some(session),
+                    DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+                })
+                .unwrap_or_else(|| panic!("Ready test persistence missing after discard"));
+            assert!(!ready.persistence().has_pending_latest());
+            assert!(matches!(
+                ready.persistence().state(),
+                DocumentPersistenceState::Saving { .. }
+            ));
+        });
+        assert_eq!(events.borrow().as_slice(), &[id]);
+        std::fs::remove_dir_all(root_path)
+            .unwrap_or_else(|error| panic!("failed to remove test directory: {error}"));
+    }
+
+    #[gpui::test]
+    fn native_review_and_cancel_preserve_pending_save_for_normal_promotion(
+        cx: &mut TestAppContext,
+    ) {
+        let root_path = scratch_directory("termination-review-pending-race");
+        std::fs::create_dir_all(&root_path)
+            .unwrap_or_else(|error| panic!("failed to create test directory: {error}"));
+        let file = root_path.join("race.md");
+        std::fs::write(&file, b"# race\n")
+            .unwrap_or_else(|error| panic!("failed to create test document: {error}"));
+        let canonical = std::fs::canonicalize(&file)
+            .unwrap_or_else(|error| panic!("failed to canonicalize test document: {error}"));
+        let loaded = load_utf8_file_blocking(&canonical)
+            .unwrap_or_else(|error| panic!("failed to load test document: {error}"));
+        let (root, cx) = cx.add_window_view(move |window, cx| {
+            let mut root = UmarkRoot::new(window, cx);
+            install_ready_test_document(&mut root, file, canonical, loaded, true, window, cx);
+            root
+        });
+
+        root.update(cx, |root, cx| {
+            let id = root
+                .tabs
+                .active()
+                .unwrap_or_else(|| panic!("test document is not active"));
+            let document = root
+                .sessions
+                .get(&id)
+                .and_then(|session| match &session.load_state {
+                    DocumentLoadState::Ready { session, .. } => Some(session.document().clone()),
+                    DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+                })
+                .unwrap_or_else(|| panic!("Ready test document missing"));
+            let (active_snapshot, active_point) = document
+                .update(cx, |document, _| document.snapshot_for_save())
+                .unwrap_or_else(|error| panic!("failed to capture active save: {error}"));
+            let active_job = {
+                let ready = root
+                    .sessions
+                    .get_mut(&id)
+                    .and_then(|session| match &mut session.load_state {
+                        DocumentLoadState::Ready { session, .. } => Some(session),
+                        DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+                    })
+                    .unwrap_or_else(|| panic!("Ready test persistence missing"));
+                match ready
+                    .persistence_mut()
+                    .prepare_save(active_snapshot, active_point)
+                    .unwrap_or_else(|error| panic!("failed to prepare active save: {error}"))
+                {
+                    SavePreparation::Spawn(job) => job,
+                    SavePreparation::PendingLatest { .. } => {
+                        panic!("first save unexpectedly became pending")
+                    }
+                }
+            };
+
+            document.update(cx, |document, _| {
+                let at = Utf8Offset::new(document.len_bytes());
+                let selection = Selection::collapsed_at(at, AnchorBias::After);
+                let transaction = EditTransaction::try_new(
+                    [TextEdit::new(SourceSpan::empty_at(at), " latest")],
+                    selection,
+                    selection,
+                    EditKind::Insert,
+                    document.revision(),
+                )
+                .unwrap_or_else(|error| panic!("failed to build latest edit: {error}"));
+                document
+                    .apply_transaction(transaction)
+                    .unwrap_or_else(|error| panic!("failed to apply latest edit: {error}"));
+            });
+            let (pending_snapshot, pending_point) = document
+                .update(cx, |document, _| document.snapshot_for_save())
+                .unwrap_or_else(|error| panic!("failed to capture pending save: {error}"));
+            let ready = root
+                .sessions
+                .get_mut(&id)
+                .and_then(|session| match &mut session.load_state {
+                    DocumentLoadState::Ready { session, .. } => Some(session),
+                    DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+                })
+                .unwrap_or_else(|| panic!("Ready test persistence missing"));
+            assert!(matches!(
+                ready
+                    .persistence_mut()
+                    .prepare_save(pending_snapshot, pending_point),
+                Ok(SavePreparation::PendingLatest { .. })
+            ));
+            assert!(ready.persistence().has_pending_latest());
+
+            root.begin_native_termination_review(cx)
+                .unwrap_or_else(|error| panic!("termination review failed: {error}"));
+            let ready = root
+                .sessions
+                .get(&id)
+                .and_then(|session| match &session.load_state {
+                    DocumentLoadState::Ready { session, .. } => Some(session),
+                    DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+                })
+                .unwrap_or_else(|| panic!("Ready test persistence missing after review"));
+            assert!(ready.persistence().has_pending_latest());
+            root.cancel_native_termination_review(cx);
+            let ready = root
+                .sessions
+                .get(&id)
+                .and_then(|session| match &session.load_state {
+                    DocumentLoadState::Ready { session, .. } => Some(session),
+                    DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+                })
+                .unwrap_or_else(|| panic!("Ready test persistence missing after cancel"));
+            assert!(ready.persistence().has_pending_latest());
+
+            let acceptance = root
+                .sessions
+                .get_mut(&id)
+                .and_then(|session| match &mut session.load_state {
+                    DocumentLoadState::Ready { session, .. } => Some(session),
+                    DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+                })
+                .unwrap_or_else(|| panic!("Ready test persistence missing for completion"))
+                .persistence_mut()
+                .accept(active_job.run());
+            let (completion, follow_up) = match acceptance {
+                SaveAcceptance::Accepted {
+                    completion,
+                    follow_up,
+                } => (completion, follow_up),
+                other => panic!("active completion was not accepted: {other:?}"),
+            };
+            let follow_up = follow_up.unwrap_or_else(|| {
+                panic!("pending latest save was not promoted after active save")
+            });
+            assert_eq!(follow_up.ticket().session_id(), id);
+            document
+                .update(cx, |document, _| {
+                    document.acknowledge_saved(completion.save_point())
+                })
+                .unwrap_or_else(|error| panic!("failed to acknowledge active save: {error}"));
+            let ready = root
+                .sessions
+                .get_mut(&id)
+                .and_then(|session| match &mut session.load_state {
+                    DocumentLoadState::Ready { session, .. } => Some(session),
+                    DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+                })
+                .unwrap_or_else(|| panic!("Ready test persistence missing after completion"));
+            assert!(ready.synchronize_document_dirty(cx));
+            assert!(matches!(
+                ready.persistence().state(),
+                DocumentPersistenceState::Saving { .. }
+            ));
+        });
+        std::fs::remove_dir_all(root_path)
+            .unwrap_or_else(|error| panic!("failed to remove test directory: {error}"));
+    }
+
+    #[test]
+    fn application_exit_paths_do_not_call_gpui_quit_or_remove_the_window() {
+        let source = include_str!("shell.rs");
+        assert!(!source.contains(concat!("cx", ".quit()")));
+        assert!(!source.contains(concat!("window", ".remove_window()")));
+        assert!(source.contains(concat!("request_native_application_", "termination()")));
+    }
 
     #[test]
     fn labels_describe_real_shell_surfaces_only() {
@@ -4291,6 +7606,125 @@ mod tests {
         ));
 
         std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn save_as_target_defaults_to_markdown_and_uses_missing_precondition()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = scratch_directory("save-as-missing");
+        std::fs::create_dir_all(&root)?;
+        let prepared =
+            prepare_save_as_target(root.join("new note")).map_err(std::io::Error::other)?;
+
+        assert_eq!(prepared.display_path, root.join("new note.md"));
+        assert_eq!(
+            prepared.canonical_path,
+            std::fs::canonicalize(&root)?.join("new note.md")
+        );
+        assert_eq!(prepared.precondition, SavePrecondition::Missing);
+
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn save_as_target_preserves_markdown_extension_and_exact_existing_revision()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = scratch_directory("save-as-existing");
+        std::fs::create_dir_all(&root)?;
+        let target = root.join("中文 😀.MARKDOWN");
+        std::fs::write(&target, b"existing bytes")?;
+        let expected = read_file_revision_blocking(&target)?;
+
+        let prepared = prepare_save_as_target(target.clone()).map_err(std::io::Error::other)?;
+
+        assert_eq!(prepared.display_path, target.clone());
+        assert_eq!(
+            prepared.canonical_path,
+            std::fs::canonicalize(&root)?.join("中文 😀.MARKDOWN")
+        );
+        assert_eq!(
+            prepared.precondition,
+            SavePrecondition::Unmodified(expected)
+        );
+
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn save_as_target_rejects_non_markdown_and_symbolic_link_targets()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = scratch_directory("save-as-rejections");
+        std::fs::create_dir_all(&root)?;
+        let real = root.join("real.md");
+        let symbolic = root.join("alias.md");
+        std::fs::write(&real, b"real")?;
+        std::os::unix::fs::symlink(&real, &symbolic)?;
+
+        assert!(prepare_save_as_target(root.join("note.txt")).is_err());
+        assert!(prepare_save_as_target(symbolic).is_err());
+
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn save_target_registry_prevents_cross_session_split_brain_and_tracks_staged_target()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let first = DocumentSessionId::try_new(91)?;
+        let second = DocumentSessionId::try_new(92)?;
+        let canonical_path = PathBuf::from("/workspace/reserved.md");
+        let first_target = PreparedSaveAsTarget {
+            display_path: PathBuf::from("/display/first.md"),
+            canonical_path: canonical_path.clone(),
+            precondition: SavePrecondition::Missing,
+        };
+        let second_target = PreparedSaveAsTarget {
+            display_path: PathBuf::from("/display/second.md"),
+            canonical_path: canonical_path.clone(),
+            precondition: SavePrecondition::Missing,
+        };
+        let mut registry = SaveTargetRegistry::default();
+
+        registry
+            .reserve(first, first_target)
+            .map_err(|owner| std::io::Error::other(format!("unexpected owner: {owner:?}")))?;
+        assert_eq!(registry.owner(&canonical_path), Some(first));
+        assert_eq!(
+            registry.staged(first).map(|target| target.canonical_path),
+            Some(canonical_path.clone())
+        );
+        assert_eq!(registry.reserve(second, second_target), Err(first));
+        assert!(registry.staged(second).is_none());
+
+        registry.release(first);
+        assert_eq!(registry.owner(&canonical_path), None);
+        Ok(())
+    }
+
+    #[test]
+    fn unrelated_save_failure_does_not_cancel_a_pending_close_batch()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let closing = DocumentSessionId::try_new(101)?;
+        let unrelated = DocumentSessionId::try_new(102)?;
+
+        assert!(save_failure_blocks_pending_close(
+            Some(closing),
+            Some(closing),
+            closing,
+        ));
+        assert!(save_failure_blocks_pending_close(
+            None,
+            Some(closing),
+            closing,
+        ));
+        assert!(!save_failure_blocks_pending_close(
+            Some(closing),
+            Some(closing),
+            unrelated,
+        ));
         Ok(())
     }
 

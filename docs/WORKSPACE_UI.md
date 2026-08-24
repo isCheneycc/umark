@@ -2,8 +2,9 @@
 
 Step 8B connects the renderer-neutral Workspace Core from Step 8A to the
 formal GPUI application shell. Step 9C adds revision-aware background analysis,
-a native Preview, and a real Outline for those sessions. Real Markdown
-documents remain read-only until the file-lifecycle work in Step 10.
+a native Preview, and a real Outline for those sessions. Step 10A enables safe
+editing and manual save while retaining the same document, editor, analysis,
+Preview, and Outline entities.
 
 ## Ownership and data flow
 
@@ -25,7 +26,7 @@ umark-ui background preparation
                   v
           one Entity<DocumentBuffer>
                   |
-                  +--> one read-only SourceEditor
+                  +--> one editable SourceEditor
                   |
                   v
           committed DocumentSnapshot
@@ -41,6 +42,13 @@ umark-ui background preparation
                   |
                   +--> existing NativePreview
                   `--> virtualized Outline
+
+manual Save / Save As
+  -> snapshot_for_save + exact candidate
+  -> Workspace generation-qualified SaveJob
+  -> GPUI background executor
+  -> atomic document writer
+  -> accepted completion on sole document entity
 ```
 
 `umark-workspace` remains renderer- and executor-neutral. It owns canonical
@@ -48,9 +56,11 @@ path identity, tree metadata, scan generations, tab ordering, restore paths,
 and the renderer-neutral analysis owner. `umark-ui` owns GPUI entities,
 timers, worker dispatch, and view state. It invokes the established
 `umark-document` UTF-8 loader and prepared parser jobs on GPUI's background
-executor; it does not call `fs::read_to_string`, parse file bytes itself,
-reparse for Outline, or save files. `umark-macos` resolves system boundaries,
-while `umark-app` owns persistent state I/O and lifecycle scheduling.
+executor; it does not call `fs::read_to_string` or parse file bytes itself.
+It captures committed save snapshots from the sole document entity and
+dispatches prepared writes off the main thread; it never materializes editor
+text for saving. `umark-macos` resolves system boundaries, while `umark-app`
+owns persistent state I/O and lifecycle scheduling.
 
 ## Native path acquisition
 
@@ -69,8 +79,8 @@ to private AppKit APIs.
   Loading/Error ownership. A restored-root scan cannot clear a newer folder
   request failure or end its loading state early.
 - Replacing the root clears the old tree and expansion state but retains
-  already open document tabs as loose files. Because all real files are
-  still read-only in Step 9C, this transition cannot discard unsaved edits.
+  already open document tabs as loose files. Step 10A retains their document
+  and persistence sessions, so a root change cannot discard unsaved edits.
 - Cmd-O and Cmd-Shift-O route to these operations through the centralized
   Shell action context.
 
@@ -133,7 +143,7 @@ The accepted tree is re-revealed after each scan, and the uniform-list scroll
 handle brings the selected active file into view. Empty accepted trees show a
 real empty state instead of an unexplained blank panel.
 
-There is still no filesystem watcher in Step 9C. Refresh Workspace is the only
+There is still no filesystem watcher in Step 10A. Refresh Workspace is the only
 claim of freshness and always starts a new scan generation.
 
 ## Real document sessions
@@ -177,38 +187,55 @@ new load generation.
 A Ready session contains exactly one `Entity<DocumentBuffer>`. Its
 `SourceEditor` receives that same entity, and the session invariant checks the
 entity identity before accepting Ready state. Step 9C extends that same UI
-session with one analysis owner and one persistent Native Preview. Tab
-switching, theme/mode changes, sidebar changes, accepted reparses, and tree
-refreshes retain all three entities; no second Rope, source text copy, or Undo
-stack is created.
+session with one analysis owner and one persistent Native Preview. Step 10A
+adds renderer-neutral persistence identity and the loaded file revision; it
+does not add text ownership. Tab switching, theme/mode changes, save, Save As,
+sidebar changes, accepted reparses, and tree refreshes retain all entities; no
+second Rope, source text copy, or Undo stack is created.
 
-## Read-only contract
+## Editable real-file contract
 
-Every real file opens with `SourceEditor::set_read_only(true)`. The guard is at
-the editor mutation boundary, not merely a visual overlay:
+A real file opens fail-closed. A Ready load with an initialized persistence
+session remains read-only until the application bootstrap has both installed
+the cancellable macOS termination bridge and attached its application
+coordinator. The Shell starts in a startup-pending gate state; only that
+successful proof sets the formal Source Editor editable. A permanent failure
+keeps Preview, Copy, Find, selection, and scrolling available but blocks real-
+file mutation with an explicit diagnostic. The formal mutation boundary then
+enables:
 
-- typing, marked-text/IME updates, composition commit/unmark, Delete,
-  Backspace, Cut, Paste, Replace Current, Undo, and Redo cannot mutate the
-  document;
-- mutating action handlers are absent from the read-only render tree so native
-  menu validation can disable them;
+- typing, marked-text/IME commit and cancel, Delete, Backspace, Cut, Paste,
+  Replace Current, Undo, and Redo through the established transaction/history
+  layer;
 - Copy, Select All, Find/Find Next/Find Previous, selection, scrolling, and
-  viewport behavior remain available;
-- rejected mutations leave `DocumentRevision` unchanged and produce an
-  observable editor diagnostic.
+  bounded viewport behavior; and
+- committed change events that update dirty state and schedule the existing
+  revision-aware analysis.
 
-The tab/editor chrome shows a restrained read-only lock and the message that
-editing and saving arrive with the file-lifecycle step. There is no dirty dot
-or fake save state. Preview, Outline navigation, links, Copy Code, and mode
-switching cannot create a document transaction. The development Source Editor
-demo remains editable and is visually identified as development-only; it is
-not a real persisted file session.
+The product wrapper is `DocumentSourceSurface`; it retains Find and does not
+own text. Centralized `SaveDocument` and `SaveDocumentAs` actions bind Cmd-S
+and Cmd-Shift-S once for both Source and Preview presentation.
+
+Failed loads, unsupported encoding, oversized files, and explicit permission
+or read-only failures remain non-editable. Active composition blocks committed
+save capture; transient marked text never reaches disk. Preview, Outline
+navigation, links, Copy Code, and mode switching still cannot create a
+document transaction.
+
+Dirty, saving, save-failed, and conflict states have distinct restrained tab
+indicators. Cmd-S in Source or Preview captures `snapshot_for_save`, dispatches
+the exact candidate through the background atomic writer, and acknowledges
+only that candidate after an accepted ordinary success. Source remains
+editable; Preview remains a read-only view of the same document. The
+development Source Editor demo is still identified as development-only and is
+not a persisted file session.
 
 ## Tabs and central surfaces
 
 The static Step 7 tab is replaced by real tab chrome when documents are open.
-Tabs preserve stable order and expose active, loading, ready/read-only, and
-error states. Close, Close Others, Close Right, Next, and Previous delegate to
+Tabs preserve stable order and expose active, loading, ready, dirty, saving,
+save-failed, conflict, and load-error states. Close, Close Others, Close Right,
+Next, and Previous delegate to
 `TabModel`; middle-click close is wired through the public mouse API where
 available. A repeated canonical path focuses its existing tab. The strip is
 horizontally scrollable and automatically brings the active tab into view, so
@@ -224,7 +251,7 @@ Central surface selection is truthful:
 - no Workspace and no tab: Welcome with real Open File/Open Folder actions;
 - Workspace but no tab: select-a-Markdown-file empty state;
 - loading tab: restrained loading state;
-- ready Source-mode tab: formal read-only Source Editor;
+- ready Source-mode tab: formal editable Source Editor;
 - ready Preview-mode tab with accepted analysis: native Preview;
 - pending Preview without last-good content: restrained preparation state;
 - pending/failed Preview with last-good content: retained Preview plus an
@@ -281,7 +308,7 @@ retain last-good rows and show an honest status. Long headings use ellipsis
 and a tooltip; duplicate titles retain distinct parser-assigned identities.
 
 In Source mode, a row click uses the current Outline item's `SourceSpan` to
-move/reveal a collapsed selection and focus the existing read-only editor. In
+move/reveal a collapsed selection and focus the existing editor. In
 Preview mode, the same item's `RenderNodeId` reveals the existing Preview.
 Clicking never changes mode or document revision.
 
@@ -316,11 +343,61 @@ I/O.
 See `PREVIEW_INTEGRATION.md` and `OUTLINE_SIDEBAR.md` for the complete
 generation, resource, virtualization, and navigation contracts.
 
+## Manual save and lifecycle guards
+
+The Workspace persistence coordinator owns checked session/generation state,
+one active writer, latest pending intent, and completion classification. A
+prepared job owns an immutable committed snapshot, its exact save candidate,
+the destination, and `SavePrecondition::Unmodified` for an opened file. It
+contains no GPUI entity or mutable buffer and runs on the background executor.
+
+External-byte mismatch produces a conflict rather than an unconditional
+overwrite. A stale, foreign, duplicate, or closed-session completion cannot
+acknowledge the document, update a path, or recreate a tab. If editing
+continues during a successful write, acknowledgement of the older captured
+candidate leaves the newer state dirty. A post-rename directory-sync failure
+retains its committed physical revision while the session stays dirty in a
+distinct durability-uncertain state with an explicit warning; it is never
+described as an untouched target or ordinary success.
+
+Save As uses the locked GPUI public system panel. Path/title/file revision and
+persisted-tab identity change only after accepted success; cancellation or
+failure keeps the original session identity. Tab close, window close, Umark's
+Quit action, Cmd-Q, Dock Quit, Apple Event termination, and the debug native
+probe converge on a delayed AppKit `terminate:` request. Umark uses
+`performSelector:withObject:afterDelay:` with selector `terminate:`, nil, and
+zero delay so a GPUI action releases its mutable callback stack before AppKit
+enters the Later modal loop. The injected
+`GPUIApplicationDelegate.applicationShouldTerminate:` returns
+`NSTerminateLater`; one application coordinator then guards every session with
+Save/Save All, Don't Save, and Cancel. Repeated Quit does not open another
+alert.
+
+Existing active/pending save work settles before the native choice. Only
+Don't Save discards an unstarted pending-latest candidate, never an active
+writer. Save failure/conflict, uncertain durability, invalid session state,
+and Cancel reply NO. Deferred conflicts are presented sequentially after the
+native reply, and the final path-only application-state flush is allowed only
+when its committed generation is still current; superseded results retry.
+During unresolved/failed restore, the explicit `PreservedExisting` outcome
+keeps the prior state rather than serializing partial state.
+
+The architecture resolves the blocker recorded in `BLOCKED_10A.md`. Native
+interaction passed menu/Cmd-Q/developer/external terminate, final-window close,
+dirty choices, failures/conflict, repeated Quit, and multiple-dirty flows. A
+literal Dock-menu click remains **Needs user manual verification** because the
+available control surface could not acquire Dock accessibility. The fresh
+complete automated/FFI gate passed; results are recorded in the Step 10A
+handoff.
+
+See `FILE_EDITING_AND_MANUAL_SAVE.md` and ADR 023 for the exact flow.
+
 ## Deliberate boundaries
 
-Step 9C does not implement editing or saving real files, dirty state, file
-watching, external-change conflicts, autosave, rename/move/delete, Split,
-WYSIWYG Edit, file associations, `.app` packaging, or DMG work. Preview remains
-native and uses no WebView; raw HTML and diagrams remain inert. Parse/render/
-Outline/mode/scroll state is not persisted. Step 10 owns the editable file
-lifecycle and future Split integration, while Step 11 owns Rich Editor.
+Step 10A does not implement Autosave, untitled documents, Recovery UI, file
+watching, clean external reload, deliberate conflict overwrite,
+rename/move/trash, relative Markdown tab navigation, Split, WYSIWYG Edit, file
+associations, `.app` packaging, or DMG work. Preview remains native and uses
+no WebView; raw HTML and diagrams remain inert. Parse/render/Outline/mode/
+scroll state is not persisted. Steps 10B–10E own the remaining file lifecycle
+and Split work; Step 11 owns Rich Editor.

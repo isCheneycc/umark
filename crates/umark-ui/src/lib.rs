@@ -30,6 +30,9 @@ pub mod theme_adapter;
 pub mod title_bar;
 pub mod workspace_ui;
 
+/// Process-local identity used by public shell/session coordination types.
+pub use umark_workspace::DocumentSessionId;
+
 /// Registers UI-layer actions and historical development-spike key bindings.
 pub fn init(cx: &mut gpui::App) {
     actions::init(cx);

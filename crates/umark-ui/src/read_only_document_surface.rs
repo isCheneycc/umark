@@ -1,8 +1,10 @@
-//! Product surface for one loaded, read-only Markdown document.
+//! Product Source surface for one loaded Markdown document.
 //!
 //! The surface owns no text. It renders the session's existing formal Source
-//! Editor entity and a find-only control; the editor and the session therefore
+//! Editor entity and a find control; the editor and the session therefore
 //! continue to share the single `Entity<DocumentBuffer>` created after load.
+//! Persistence remains owned by the document session and shell, not by this
+//! renderer-only wrapper.
 
 use gpui::{
     AppContext as _, ClickEvent, Context, Entity, Focusable as _, InteractiveElement as _,
@@ -17,14 +19,18 @@ use gpui_component::{
     v_flex,
 };
 
-/// Find-only wrapper around a formal read-only Source Editor.
-pub struct ReadOnlyDocumentSurface {
+const SOURCE_MODE_LABEL: &str = "SOURCE";
+const SOURCE_MODE_TOOLTIP: &str =
+    "Source mode. Editing availability follows the document safety state.";
+
+/// Source-mode wrapper around a formal Source Editor.
+pub struct DocumentSourceSurface {
     editor: Entity<umark_source_editor::SourceEditor>,
     find_input: Entity<InputState>,
     _subscriptions: Vec<Subscription>,
 }
 
-impl ReadOnlyDocumentSurface {
+impl DocumentSourceSurface {
     /// Binds a find UI to an already-created editor without creating text.
     pub fn new(
         editor: Entity<umark_source_editor::SourceEditor>,
@@ -86,7 +92,7 @@ impl ReadOnlyDocumentSurface {
     }
 }
 
-impl Render for ReadOnlyDocumentSurface {
+impl Render for DocumentSourceSurface {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let match_label = match self.editor.read(cx).search_result() {
             Some(result) if result.is_empty() => String::from("No matches"),
@@ -110,17 +116,15 @@ impl Render for ReadOnlyDocumentSurface {
                     .border_color(cx.theme().border)
                     .child(
                         div()
-                            .id("readonly-mode-label")
+                            .id("source-mode-label")
                             .text_xs()
                             .font_semibold()
                             .text_color(cx.theme().muted_foreground)
                             .tooltip(|window, cx| {
-                                gpui_component::tooltip::Tooltip::new(
-                                    "Editing and saving are enabled in the file lifecycle step.",
-                                )
-                                .build(window, cx)
+                                gpui_component::tooltip::Tooltip::new(SOURCE_MODE_TOOLTIP)
+                                    .build(window, cx)
                             })
-                            .child("SOURCE · READ-ONLY"),
+                            .child(SOURCE_MODE_LABEL),
                     )
                     .child(
                         div()
@@ -140,27 +144,27 @@ impl Render for ReadOnlyDocumentSurface {
                             .child(match_label),
                     )
                     .child(
-                        Button::new("readonly-find-previous")
+                        Button::new("source-find-previous")
                             .label("↑")
                             .tooltip("Previous Match")
                             .on_click(cx.listener(Self::find_previous)),
                     )
                     .child(
-                        Button::new("readonly-find-next")
+                        Button::new("source-find-next")
                             .label("↓")
                             .tooltip("Next Match")
                             .on_click(cx.listener(Self::find_next)),
                     )
                     .child(
-                        Button::new("readonly-focus-editor")
+                        Button::new("source-focus-editor")
                             .label("Focus")
-                            .tooltip("Focus the read-only Source Editor")
+                            .tooltip("Focus the Source Editor")
                             .on_click(cx.listener(Self::focus_editor_click)),
                     ),
             )
             .child(
                 div()
-                    .id("readonly-source-editor-container")
+                    .id("source-editor-container")
                     .key_context(umark_source_editor::KEY_CONTEXT)
                     .min_h_0()
                     .flex_1()
@@ -168,5 +172,17 @@ impl Render for ReadOnlyDocumentSurface {
                     .track_focus(&self.editor.read(cx).focus_handle(cx))
                     .child(self.editor.clone()),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SOURCE_MODE_LABEL, SOURCE_MODE_TOOLTIP};
+
+    #[test]
+    fn product_source_surface_label_is_honest_for_all_safety_modes() {
+        assert_eq!(SOURCE_MODE_LABEL, "SOURCE");
+        assert!(!SOURCE_MODE_LABEL.contains("EDITABLE"));
+        assert!(SOURCE_MODE_TOOLTIP.contains("safety state"));
     }
 }

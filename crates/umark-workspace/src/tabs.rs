@@ -92,6 +92,50 @@ impl TabModel {
         Err(WorkspaceError::UnknownDocumentSession { id: id.get() })
     }
 
+    /// Atomically retargets one tab after a successful Save As operation.
+    ///
+    /// The process-local session identity, tab order, and active selection are
+    /// preserved. The display title is derived losslessly from the new selected
+    /// path. A canonical path already owned by another tab is rejected before
+    /// any descriptor field changes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WorkspaceError::UnknownDocumentSession`] when `id` is absent,
+    /// or [`WorkspaceError::TabCanonicalPathConflict`] when another open tab
+    /// already owns `canonical_path`.
+    pub fn retarget_file(
+        &mut self,
+        id: DocumentSessionId,
+        path: PathBuf,
+        canonical_path: PathBuf,
+    ) -> Result<(), WorkspaceError> {
+        let index = self.index_of(id)?;
+        if let Some(existing) = self
+            .tabs
+            .iter()
+            .find(|tab| tab.id != id && tab.canonical_path == canonical_path)
+        {
+            return Err(WorkspaceError::TabCanonicalPathConflict {
+                canonical_path,
+                existing_session_id: existing.id.get(),
+            });
+        }
+
+        let title = path
+            .file_name()
+            .unwrap_or_else(|| path.as_os_str())
+            .to_os_string();
+        let tab = self
+            .tabs
+            .get_mut(index)
+            .ok_or(WorkspaceError::UnknownDocumentSession { id: id.get() })?;
+        tab.path = path;
+        tab.canonical_path = canonical_path;
+        tab.title = title;
+        Ok(())
+    }
+
     /// Closes a session and chooses its right neighbor, then left neighbor.
     pub fn close(&mut self, id: DocumentSessionId) -> Result<TabDescriptor, WorkspaceError> {
         let index = self.index_of(id)?;
@@ -244,6 +288,68 @@ mod tests {
         assert_eq!(duplicate.status, TabOpenStatus::FocusedExisting);
         assert_eq!(duplicate.id, first.id);
         assert_eq!(model.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn retarget_file_updates_path_identity_and_title_without_moving_tab()
+    -> Result<(), WorkspaceError> {
+        let mut model = TabModel::new();
+        let first = open(&mut model, "one.md")?;
+        let second = open(&mut model, "two.md")?;
+        let third = open(&mut model, "three.md")?;
+        model.activate(second)?;
+        let order_before = model.tabs().iter().map(|tab| tab.id).collect::<Vec<_>>();
+
+        let new_path = PathBuf::from("/display/renamed 中文.md");
+        let new_canonical = PathBuf::from("/canonical/renamed 中文.md");
+        model.retarget_file(first, new_path.clone(), new_canonical.clone())?;
+
+        let descriptor = model
+            .descriptor(first)
+            .ok_or(WorkspaceError::UnknownDocumentSession { id: first.get() })?;
+        assert_eq!(descriptor.id, first);
+        assert_eq!(descriptor.path, new_path);
+        assert_eq!(descriptor.canonical_path, new_canonical);
+        assert_eq!(descriptor.title, OsString::from("renamed 中文.md"));
+        assert_eq!(
+            model.tabs().iter().map(|tab| tab.id).collect::<Vec<_>>(),
+            order_before
+        );
+        assert_eq!(model.active(), Some(second));
+        assert_eq!(model.tabs().len(), 3);
+        assert_eq!(model.tabs().get(2).map(|tab| tab.id), Some(third));
+        Ok(())
+    }
+
+    #[test]
+    fn retarget_conflict_is_typed_and_rolls_back_every_field() -> Result<(), WorkspaceError> {
+        let mut model = TabModel::new();
+        let first = open(&mut model, "one.md")?;
+        let second = open(&mut model, "two.md")?;
+        model.activate(first)?;
+        let tabs_before = model.tabs().to_vec();
+        let active_before = model.active();
+        let conflicting_canonical = model
+            .descriptor(second)
+            .map(|tab| tab.canonical_path.clone())
+            .ok_or(WorkspaceError::UnknownDocumentSession { id: second.get() })?;
+
+        let result = model.retarget_file(
+            first,
+            PathBuf::from("/display/would-change-title.md"),
+            conflicting_canonical.clone(),
+        );
+
+        assert_eq!(
+            result,
+            Err(WorkspaceError::TabCanonicalPathConflict {
+                canonical_path: conflicting_canonical,
+                existing_session_id: second.get(),
+            })
+        );
+        assert_eq!(model.tabs(), tabs_before);
+        assert_eq!(model.active(), active_before);
         Ok(())
     }
 

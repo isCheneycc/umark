@@ -11,12 +11,12 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use gpui::{AppContext, Entity};
-use umark_document::{DocumentBuffer, DocumentRevision, FileIoError, FileRevision, Utf8Offset};
+use umark_document::{DocumentBuffer, DocumentRevision, FileIoError, Utf8Offset};
 use umark_preview::NativePreview;
 use umark_source_editor::SourceEditor;
 use umark_workspace::{
-    DocumentAnalysisSession, DocumentOutlineEntry, DocumentSessionId, PreviewRevealRequest,
-    TabDescriptor,
+    DocumentAnalysisSession, DocumentOutlineEntry, DocumentPersistenceSession, DocumentSessionId,
+    PreviewRevealRequest, TabDescriptor,
 };
 
 /// Per-tab product mode available during the Step 9 source/preview phase.
@@ -441,28 +441,78 @@ impl DocumentOpenErrorView {
 }
 
 /// Loaded renderer state for one real document tab.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct ReadyDocumentSession {
     document: Entity<DocumentBuffer>,
     source_editor: Entity<SourceEditor>,
     preview: Entity<NativePreview>,
-    file_revision: FileRevision,
+    persistence: DocumentPersistenceSession,
+    editing_mode: RealFileEditingMode,
+}
+
+/// Why a real-file editor is currently editable or read-only.
+///
+/// This is renderer state only. The application supplies the authoritative
+/// availability of its native cancellable-termination boundary.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RealFileEditingMode {
+    /// Safe native termination is available and ordinary editing is enabled.
+    Editable,
+    /// Editing is fail-closed because safe native termination is unavailable.
+    ReadOnlySafeTerminationUnavailable,
+    /// Editing is frozen while an application termination request is reviewed.
+    SuspendedForTerminationReview,
+}
+
+impl RealFileEditingMode {
+    /// Returns whether the formal Source Editor must reject mutations.
+    #[must_use]
+    pub const fn is_read_only(self) -> bool {
+        !matches!(self, Self::Editable)
+    }
 }
 
 impl ReadyDocumentSession {
-    /// Binds a document and editor only when the editor references that exact
-    /// document entity.
+    /// Test-only fixture constructor for an explicitly editable session.
     ///
     /// # Errors
     ///
-    /// Returns [`DocumentSessionError::MismatchedDocumentEntity`] without
-    /// constructing state when a second document entity was supplied to the
-    /// editor.
-    pub fn try_new<C: AppContext>(
+    /// Returns a typed invariant error without constructing state when the
+    /// descriptor, persistence session, document entity, or editor mode do not
+    /// describe one coherent loaded document.
+    #[cfg(test)]
+    fn try_new<C: AppContext>(
+        descriptor: &TabDescriptor,
         document: Entity<DocumentBuffer>,
         source_editor: Entity<SourceEditor>,
         preview: Entity<NativePreview>,
-        file_revision: FileRevision,
+        persistence: DocumentPersistenceSession,
+        cx: &C,
+    ) -> Result<Self, DocumentSessionError> {
+        Self::try_new_with_editing_mode(
+            descriptor,
+            document,
+            source_editor,
+            preview,
+            persistence,
+            RealFileEditingMode::Editable,
+            cx,
+        )
+    }
+
+    /// Binds renderer entities in an explicit fail-closed editing mode.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed invariant error if the editor's actual read-only state
+    /// disagrees with `editing_mode`, or if any entity/session identity differs.
+    pub(crate) fn try_new_with_editing_mode<C: AppContext>(
+        descriptor: &TabDescriptor,
+        document: Entity<DocumentBuffer>,
+        source_editor: Entity<SourceEditor>,
+        preview: Entity<NativePreview>,
+        mut persistence: DocumentPersistenceSession,
+        editing_mode: RealFileEditingMode,
         cx: &C,
     ) -> Result<Self, DocumentSessionError> {
         let (editor_document_id, read_only) = source_editor.read_with(cx, |editor, _| {
@@ -471,14 +521,31 @@ impl ReadyDocumentSession {
         if editor_document_id != document.entity_id() {
             return Err(DocumentSessionError::MismatchedDocumentEntity);
         }
-        if !read_only {
-            return Err(DocumentSessionError::SourceEditorNotReadOnly);
+        if read_only != editing_mode.is_read_only() {
+            return Err(DocumentSessionError::SourceEditorEditingModeMismatch {
+                expected: editing_mode,
+                actual_read_only: read_only,
+            });
         }
+        if persistence.session_id() != descriptor.id {
+            return Err(DocumentSessionError::PersistenceSessionMismatch {
+                expected: descriptor.id,
+                actual: persistence.session_id(),
+            });
+        }
+        if persistence.target() != descriptor.canonical_path.as_path() {
+            return Err(DocumentSessionError::PersistencePathMismatch {
+                expected: descriptor.canonical_path.clone(),
+                actual: persistence.target().to_path_buf(),
+            });
+        }
+        persistence.set_document_dirty(document.read_with(cx, |document, _| document.is_dirty()));
         Ok(Self {
             document,
             source_editor,
             preview,
-            file_revision,
+            persistence,
+            editing_mode,
         })
     }
 
@@ -500,15 +567,53 @@ impl ReadyDocumentSession {
         &self.preview
     }
 
-    /// Returns the disk-byte identity captured during load.
+    /// Returns the renderer-neutral persistence coordinator.
     #[must_use]
-    pub const fn file_revision(&self) -> FileRevision {
-        self.file_revision
+    pub const fn persistence(&self) -> &DocumentPersistenceSession {
+        &self.persistence
+    }
+
+    /// Returns mutable persistence access for shell orchestration.
+    pub const fn persistence_mut(&mut self) -> &mut DocumentPersistenceSession {
+        &mut self.persistence
+    }
+
+    /// Returns the current explicit real-file editing mode.
+    #[must_use]
+    pub const fn editing_mode(&self) -> RealFileEditingMode {
+        self.editing_mode
+    }
+
+    /// Applies one explicit real-file editing mode to the formal Source Editor.
+    pub(crate) fn set_editing_mode<C: AppContext>(
+        &mut self,
+        editing_mode: RealFileEditingMode,
+        cx: &mut C,
+    ) {
+        self.source_editor.update(cx, |editor, cx| {
+            editor.set_read_only(editing_mode.is_read_only(), cx);
+        });
+        self.editing_mode = editing_mode;
+    }
+
+    /// Returns the authoritative dirty state from the shared document.
+    #[must_use]
+    pub fn is_dirty<C: AppContext>(&self, cx: &C) -> bool {
+        self.document
+            .read_with(cx, |document, _| document.is_dirty())
+    }
+
+    /// Synchronizes presentation state from the document's authoritative
+    /// dirty state and returns the observed value.
+    pub fn synchronize_document_dirty<C: AppContext>(&mut self, cx: &C) -> bool {
+        let dirty = self.is_dirty(cx);
+        self.persistence.set_document_dirty(dirty);
+        dirty
     }
 }
 
 /// Current loading state for a UI document session.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub enum DocumentLoadState {
     /// A background load owns this generation.
     Loading(DocumentLoadTicket),
@@ -516,8 +621,8 @@ pub enum DocumentLoadState {
     Ready {
         /// Generation whose bytes were accepted.
         generation: DocumentLoadGeneration,
-        /// Renderer entities and file revision.
-        session: ReadyDocumentSession,
+        /// Renderer entities and persistence coordination.
+        session: Box<ReadyDocumentSession>,
     },
     /// The accepted generation failed with safe presentation data.
     Failed {
@@ -567,6 +672,9 @@ impl UiDocumentSession {
     /// Starts a newer loading attempt without replacing the descriptor.
     pub fn begin_retry(&mut self, ticket: DocumentLoadTicket) -> Result<(), DocumentSessionError> {
         validate_ticket(&self.descriptor, &ticket)?;
+        if let DocumentLoadState::Ready { session, .. } = &mut self.load_state {
+            session.persistence_mut().close();
+        }
         self.load_state = DocumentLoadState::Loading(ticket);
         Ok(())
     }
@@ -582,9 +690,44 @@ impl UiDocumentSession {
         }
         self.load_state = DocumentLoadState::Ready {
             generation,
-            session,
+            session: Box::new(session),
         };
         SessionTransition::Applied
+    }
+
+    /// Replaces a conflicted Ready lifecycle only after a background reload
+    /// has fully succeeded.
+    ///
+    /// The previous persistence coordinator is closed before the replacement
+    /// becomes visible, so any late save completion is rejected. Callers must
+    /// keep the existing Ready session untouched while disk loading is still
+    /// pending or has failed.
+    pub fn replace_ready_after_confirmed_reload(
+        &mut self,
+        session: ReadyDocumentSession,
+    ) -> Result<(), DocumentSessionError> {
+        let generation = match &mut self.load_state {
+            DocumentLoadState::Ready {
+                generation,
+                session: current,
+            } => {
+                current.persistence_mut().close();
+                *generation
+            }
+            DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => {
+                return Err(DocumentSessionError::ReloadRequiresReady);
+            }
+        };
+        self.load_state = DocumentLoadState::Ready {
+            generation,
+            session: Box::new(session),
+        };
+        self.analysis = DocumentAnalysisSession::new(self.descriptor.id);
+        self.projected_revision = None;
+        self.outline_rows.clear();
+        self.source_heading = None;
+        self.preview_heading = None;
+        Ok(())
     }
 
     /// Applies a safe error only to the matching loading generation.
@@ -698,6 +841,9 @@ impl UiDocumentSession {
     /// Permanently closes analysis and invalidates late parse completions.
     pub fn close(&mut self) {
         let _ = self.analysis.close();
+        if let DocumentLoadState::Ready { session, .. } = &mut self.load_state {
+            session.persistence_mut().close();
+        }
     }
 }
 
@@ -761,8 +907,30 @@ pub enum DocumentSessionError {
     },
     /// The Source Editor was constructed over a different document entity.
     MismatchedDocumentEntity,
-    /// A real-file Source Editor was not switched to read-only before binding.
-    SourceEditorNotReadOnly,
+    /// Persistence was initialized for another process-local document session.
+    PersistenceSessionMismatch {
+        /// Descriptor identity expected by the renderer session.
+        expected: DocumentSessionId,
+        /// Persistence identity supplied by the caller.
+        actual: DocumentSessionId,
+    },
+    /// Persistence was initialized for a different canonical target.
+    PersistencePathMismatch {
+        /// Descriptor target expected by the renderer session.
+        expected: PathBuf,
+        /// Persistence target supplied by the caller.
+        actual: PathBuf,
+    },
+    /// A real-file Source Editor's actual read-only state disagreed with its
+    /// explicit fail-closed editing mode.
+    SourceEditorEditingModeMismatch {
+        /// Mode required by the application safety boundary.
+        expected: RealFileEditingMode,
+        /// Actual state observed on the Source Editor entity.
+        actual_read_only: bool,
+    },
+    /// A confirmed conflict reload was applied to a non-Ready session.
+    ReloadRequiresReady,
 }
 
 impl fmt::Display for DocumentSessionError {
@@ -792,8 +960,25 @@ impl fmt::Display for DocumentSessionError {
             Self::MismatchedDocumentEntity => formatter.write_str(
                 "source editor and document session reference different document entities",
             ),
-            Self::SourceEditorNotReadOnly => {
-                formatter.write_str("real-file source editor must be read-only")
+            Self::PersistenceSessionMismatch { expected, actual } => write!(
+                formatter,
+                "document persistence belongs to session {}, expected {}",
+                actual.get(),
+                expected.get()
+            ),
+            Self::PersistencePathMismatch { expected, actual } => write!(
+                formatter,
+                "document persistence target {actual:?} does not match {expected:?}"
+            ),
+            Self::SourceEditorEditingModeMismatch {
+                expected,
+                actual_read_only,
+            } => write!(
+                formatter,
+                "real-file source editor mode {expected:?} disagrees with read_only={actual_read_only}"
+            ),
+            Self::ReloadRequiresReady => {
+                formatter.write_str("confirmed disk reload requires an existing Ready session")
             }
         }
     }
@@ -807,8 +992,9 @@ mod tests {
     use std::sync::Arc;
 
     use gpui::{AppContext, Context, IntoElement, Render, TestAppContext, Window, div};
-    use umark_document::{FileContentHash, Selection};
+    use umark_document::{FileContentHash, FileRevision, Selection};
     use umark_theme::umark_light;
+    use umark_workspace::{DocumentPersistenceState, SaveAcceptance};
 
     use super::*;
 
@@ -816,7 +1002,15 @@ mod tests {
         session: UiDocumentSession,
     }
 
+    struct EmptyHarness;
+
     impl Render for ReadySessionHarness {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+        }
+    }
+
+    impl Render for EmptyHarness {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
             div()
         }
@@ -830,7 +1024,7 @@ mod tests {
         preview_entity: gpui::EntityId,
         revision: DocumentRevision,
         selection: Selection,
-        file_revision: FileRevision,
+        file_revision: Option<FileRevision>,
     }
 
     fn session(value: u64) -> Result<DocumentSessionId, umark_workspace::WorkspaceError> {
@@ -877,7 +1071,7 @@ mod tests {
             selection: session
                 .source_editor()
                 .read_with(cx, |editor, _| editor.selection()),
-            file_revision: session.file_revision(),
+            file_revision: session.persistence().file_revision(),
         })
     }
 
@@ -1091,6 +1285,359 @@ mod tests {
             .unwrap_or_else(|error| panic!("ready entity identity test failed: {error}"));
     }
 
+    #[gpui::test]
+    fn ready_binding_requires_explicit_editor_mode_and_matching_persistence(
+        cx: &mut TestAppContext,
+    ) {
+        let (_harness, _cx) = cx.add_window_view(|window, cx| {
+            let id = session(41).unwrap_or_else(|error| panic!("invalid test session: {error}"));
+            let descriptor = descriptor(id, "binding.md");
+            let revision = FileRevision::new(FileContentHash::from_bytes([9; 32]), 17);
+
+            let read_only_document = cx.new(|_| DocumentBuffer::from_text("read only"));
+            let read_only_editor_document = read_only_document.clone();
+            let read_only_editor = cx.new(|editor_cx| {
+                let mut editor =
+                    SourceEditor::new(read_only_editor_document, umark_light(), window, editor_cx);
+                assert!(editor.set_read_only(true, editor_cx));
+                editor
+            });
+            let read_only_preview = cx.new(|preview_cx| {
+                NativePreview::new(Arc::new(Default::default()), umark_light(), preview_cx)
+            });
+            let read_only_persistence = DocumentPersistenceSession::for_loaded_file(
+                id,
+                descriptor.canonical_path.clone(),
+                revision,
+            )
+            .unwrap_or_else(|error| panic!("failed to initialize persistence: {error}"));
+            assert!(matches!(
+                ReadyDocumentSession::try_new(
+                    &descriptor,
+                    read_only_document,
+                    read_only_editor,
+                    read_only_preview,
+                    read_only_persistence,
+                    cx,
+                ),
+                Err(DocumentSessionError::SourceEditorEditingModeMismatch {
+                    expected: RealFileEditingMode::Editable,
+                    actual_read_only: true,
+                })
+            ));
+
+            let gated_document = cx.new(|_| DocumentBuffer::from_text("gated"));
+            let gated_editor_document = gated_document.clone();
+            let gated_editor = cx.new(|editor_cx| {
+                let mut editor =
+                    SourceEditor::new(gated_editor_document, umark_light(), window, editor_cx);
+                assert!(editor.set_read_only(true, editor_cx));
+                editor
+            });
+            let gated_preview = cx.new(|preview_cx| {
+                NativePreview::new(Arc::new(Default::default()), umark_light(), preview_cx)
+            });
+            let gated_persistence = DocumentPersistenceSession::for_loaded_file(
+                id,
+                descriptor.canonical_path.clone(),
+                revision,
+            )
+            .unwrap_or_else(|error| panic!("failed to initialize persistence: {error}"));
+            let mut gated = ReadyDocumentSession::try_new_with_editing_mode(
+                &descriptor,
+                gated_document,
+                gated_editor,
+                gated_preview,
+                gated_persistence,
+                RealFileEditingMode::ReadOnlySafeTerminationUnavailable,
+                cx,
+            )
+            .unwrap_or_else(|error| panic!("failed to bind gated Ready session: {error}"));
+            assert_eq!(
+                gated.editing_mode(),
+                RealFileEditingMode::ReadOnlySafeTerminationUnavailable
+            );
+            assert!(gated.source_editor().read(cx).is_read_only());
+            gated.set_editing_mode(RealFileEditingMode::SuspendedForTerminationReview, cx);
+            assert!(gated.source_editor().read(cx).is_read_only());
+            gated.set_editing_mode(RealFileEditingMode::Editable, cx);
+            assert!(!gated.source_editor().read(cx).is_read_only());
+
+            let document = cx.new(|_| DocumentBuffer::from_text("editable"));
+            let different_document = cx.new(|_| DocumentBuffer::from_text("different"));
+            let editor = cx.new(|editor_cx| {
+                SourceEditor::new(different_document, umark_light(), window, editor_cx)
+            });
+            let preview = cx.new(|preview_cx| {
+                NativePreview::new(Arc::new(Default::default()), umark_light(), preview_cx)
+            });
+            let persistence = DocumentPersistenceSession::for_loaded_file(
+                id,
+                descriptor.canonical_path.clone(),
+                revision,
+            )
+            .unwrap_or_else(|error| panic!("failed to initialize persistence: {error}"));
+            assert!(matches!(
+                ReadyDocumentSession::try_new(
+                    &descriptor,
+                    document,
+                    editor,
+                    preview,
+                    persistence,
+                    cx,
+                ),
+                Err(DocumentSessionError::MismatchedDocumentEntity)
+            ));
+
+            let document = cx.new(|_| DocumentBuffer::from_text("editable"));
+            let editor_document = document.clone();
+            let editor = cx.new(|editor_cx| {
+                SourceEditor::new(editor_document, umark_light(), window, editor_cx)
+            });
+            let preview = cx.new(|preview_cx| {
+                NativePreview::new(Arc::new(Default::default()), umark_light(), preview_cx)
+            });
+            let wrong_id = session(42)
+                .unwrap_or_else(|error| panic!("invalid alternate test session: {error}"));
+            let persistence = DocumentPersistenceSession::for_loaded_file(
+                wrong_id,
+                descriptor.canonical_path.clone(),
+                revision,
+            )
+            .unwrap_or_else(|error| panic!("failed to initialize persistence: {error}"));
+            assert!(matches!(
+                ReadyDocumentSession::try_new(
+                    &descriptor,
+                    document,
+                    editor,
+                    preview,
+                    persistence,
+                    cx,
+                ),
+                Err(DocumentSessionError::PersistenceSessionMismatch { .. })
+            ));
+
+            EmptyHarness
+        });
+    }
+
+    #[gpui::test]
+    fn confirmed_reload_is_atomic_replaces_entities_and_isolates_old_persistence(
+        cx: &mut TestAppContext,
+    ) {
+        let (_harness, _cx) = cx.add_window_view(|window, cx| {
+            let id = session(51).unwrap_or_else(|error| panic!("invalid test session: {error}"));
+            let target = std::env::temp_dir()
+                .join(format!("umark-confirmed-reload-{}.md", std::process::id()));
+            let descriptor = TabDescriptor {
+                id,
+                path: target.clone(),
+                canonical_path: target,
+                title: OsString::from("reload.md"),
+            };
+            let mut load_coordinator = DocumentLoadCoordinator::new()
+                .unwrap_or_else(|error| panic!("failed to create load coordinator: {error}"));
+            let ticket = spawned(
+                load_coordinator
+                    .prepare(id, descriptor.canonical_path.clone())
+                    .unwrap_or_else(|error| panic!("failed to prepare load: {error}")),
+            )
+            .unwrap_or_else(|error| panic!("load did not spawn: {error}"));
+            let generation = ticket.generation();
+
+            let old_document = cx.new(|_| DocumentBuffer::from_text("old disk text"));
+            let old_editor_document = old_document.clone();
+            let old_editor = cx.new(|editor_cx| {
+                SourceEditor::new(old_editor_document, umark_light(), window, editor_cx)
+            });
+            let old_preview = cx.new(|preview_cx| {
+                NativePreview::new(Arc::new(Default::default()), umark_light(), preview_cx)
+            });
+            let old_file_revision = FileRevision::new(FileContentHash::from_bytes([1; 32]), 13);
+            let old_persistence = DocumentPersistenceSession::for_loaded_file(
+                id,
+                descriptor.canonical_path.clone(),
+                old_file_revision,
+            )
+            .unwrap_or_else(|error| panic!("failed to initialize old persistence: {error}"));
+            let old_ready = ReadyDocumentSession::try_new(
+                &descriptor,
+                old_document.clone(),
+                old_editor,
+                old_preview,
+                old_persistence,
+                cx,
+            )
+            .unwrap_or_else(|error| panic!("failed to create old Ready state: {error}"));
+            let mut ui_session = UiDocumentSession::loading(descriptor.clone(), ticket)
+                .unwrap_or_else(|error| panic!("failed to create loading session: {error}"));
+            assert_eq!(
+                ui_session.apply_ready(generation, old_ready),
+                SessionTransition::Applied
+            );
+            let before = observe_ready(&ui_session, cx)
+                .unwrap_or_else(|error| panic!("failed to observe old Ready state: {error}"));
+
+            let rejected_document = cx.new(|_| DocumentBuffer::from_text("failed reload text"));
+            let rejected_editor_document = rejected_document.clone();
+            let rejected_editor = cx.new(|editor_cx| {
+                let mut editor =
+                    SourceEditor::new(rejected_editor_document, umark_light(), window, editor_cx);
+                assert!(editor.set_read_only(true, editor_cx));
+                editor
+            });
+            let rejected_preview = cx.new(|preview_cx| {
+                NativePreview::new(Arc::new(Default::default()), umark_light(), preview_cx)
+            });
+            let rejected_persistence = DocumentPersistenceSession::for_loaded_file(
+                id,
+                descriptor.canonical_path.clone(),
+                FileRevision::new(FileContentHash::from_bytes([2; 32]), 18),
+            )
+            .unwrap_or_else(|error| panic!("failed to initialize rejected persistence: {error}"));
+            assert!(matches!(
+                ReadyDocumentSession::try_new(
+                    &descriptor,
+                    rejected_document,
+                    rejected_editor,
+                    rejected_preview,
+                    rejected_persistence,
+                    cx,
+                ),
+                Err(DocumentSessionError::SourceEditorEditingModeMismatch {
+                    expected: RealFileEditingMode::Editable,
+                    actual_read_only: true,
+                })
+            ));
+            let after_failed_candidate = observe_ready(&ui_session, cx).unwrap_or_else(|error| {
+                panic!("failed to observe Ready state after rejected reload: {error}")
+            });
+            assert_eq!(after_failed_candidate, before);
+
+            let (snapshot, save_point) = old_document
+                .update(cx, |document, _| document.snapshot_for_save())
+                .unwrap_or_else(|error| panic!("failed to capture old save candidate: {error}"));
+            let old_save_job = match &mut ui_session.load_state {
+                DocumentLoadState::Ready { session, .. } => session
+                    .persistence_mut()
+                    .prepare_save(snapshot, save_point)
+                    .unwrap_or_else(|error| panic!("failed to prepare old save: {error}"))
+                    .into_job()
+                    .unwrap_or_else(|| panic!("old save unexpectedly became pending")),
+                DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => {
+                    panic!("old session stopped being Ready before replacement")
+                }
+            };
+            let late_old_completion = old_save_job.run();
+
+            let new_document = cx.new(|_| DocumentBuffer::from_text("new disk text"));
+            let new_editor_document = new_document.clone();
+            let new_editor = cx.new(|editor_cx| {
+                SourceEditor::new(new_editor_document, umark_light(), window, editor_cx)
+            });
+            let new_preview = cx.new(|preview_cx| {
+                NativePreview::new(Arc::new(Default::default()), umark_light(), preview_cx)
+            });
+            let new_file_revision = FileRevision::new(FileContentHash::from_bytes([3; 32]), 13);
+            let new_persistence = DocumentPersistenceSession::for_loaded_file(
+                id,
+                descriptor.canonical_path.clone(),
+                new_file_revision,
+            )
+            .unwrap_or_else(|error| panic!("failed to initialize new persistence: {error}"));
+            let new_ready = ReadyDocumentSession::try_new(
+                &descriptor,
+                new_document.clone(),
+                new_editor,
+                new_preview,
+                new_persistence,
+                cx,
+            )
+            .unwrap_or_else(|error| panic!("failed to create replacement Ready state: {error}"));
+            ui_session
+                .replace_ready_after_confirmed_reload(new_ready)
+                .unwrap_or_else(|error| panic!("confirmed reload was rejected: {error}"));
+
+            let after = observe_ready(&ui_session, cx)
+                .unwrap_or_else(|error| panic!("failed to observe replacement state: {error}"));
+            assert_eq!(after.generation, before.generation);
+            assert_ne!(after.document_entity, before.document_entity);
+            assert_ne!(after.source_editor_entity, before.source_editor_entity);
+            assert_ne!(after.preview_entity, before.preview_entity);
+            assert_eq!(after.file_revision, Some(new_file_revision));
+            assert_eq!(new_document.read(cx).materialize_text(), "new disk text");
+
+            let late_acceptance = match &mut ui_session.load_state {
+                DocumentLoadState::Ready { session, .. } => {
+                    let acceptance = session.persistence_mut().accept(late_old_completion);
+                    assert!(matches!(
+                        session.persistence().state(),
+                        DocumentPersistenceState::Clean
+                    ));
+                    acceptance
+                }
+                DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => {
+                    panic!("replacement session stopped being Ready")
+                }
+            };
+            assert!(matches!(
+                late_acceptance,
+                SaveAcceptance::ForeignCoordinator
+            ));
+
+            let non_ready_id =
+                session(52).unwrap_or_else(|error| panic!("invalid non-Ready session: {error}"));
+            let non_ready_descriptor = TabDescriptor {
+                id: non_ready_id,
+                path: PathBuf::from("/display/non-ready.md"),
+                canonical_path: PathBuf::from("/canonical/non-ready.md"),
+                title: OsString::from("non-ready.md"),
+            };
+            let mut non_ready_coordinator = DocumentLoadCoordinator::new()
+                .unwrap_or_else(|error| panic!("failed to create non-Ready coordinator: {error}"));
+            let non_ready_ticket = spawned(
+                non_ready_coordinator
+                    .prepare(non_ready_id, non_ready_descriptor.canonical_path.clone())
+                    .unwrap_or_else(|error| panic!("failed to prepare non-Ready load: {error}")),
+            )
+            .unwrap_or_else(|error| panic!("non-Ready load did not spawn: {error}"));
+            let mut non_ready_session =
+                UiDocumentSession::loading(non_ready_descriptor.clone(), non_ready_ticket)
+                    .unwrap_or_else(|error| {
+                        panic!("failed to create non-Ready UI session: {error}")
+                    });
+            let candidate_document = cx.new(|_| DocumentBuffer::from_text("candidate"));
+            let candidate_editor_document = candidate_document.clone();
+            let candidate_editor = cx.new(|editor_cx| {
+                SourceEditor::new(candidate_editor_document, umark_light(), window, editor_cx)
+            });
+            let candidate_preview = cx.new(|preview_cx| {
+                NativePreview::new(Arc::new(Default::default()), umark_light(), preview_cx)
+            });
+            let candidate_persistence = DocumentPersistenceSession::for_loaded_file(
+                non_ready_id,
+                non_ready_descriptor.canonical_path.clone(),
+                FileRevision::new(FileContentHash::from_bytes([4; 32]), 9),
+            )
+            .unwrap_or_else(|error| panic!("failed to initialize non-Ready persistence: {error}"));
+            let candidate = ReadyDocumentSession::try_new(
+                &non_ready_descriptor,
+                candidate_document,
+                candidate_editor,
+                candidate_preview,
+                candidate_persistence,
+                cx,
+            )
+            .unwrap_or_else(|error| panic!("failed to create non-Ready candidate: {error}"));
+            assert!(matches!(
+                non_ready_session.replace_ready_after_confirmed_reload(candidate),
+                Err(DocumentSessionError::ReloadRequiresReady)
+            ));
+
+            EmptyHarness
+        });
+    }
+
     fn run_ready_entity_identity_test(
         cx: &mut TestAppContext,
     ) -> Result<(), Box<dyn std::error::Error>> {
@@ -1103,20 +1650,27 @@ mod tests {
             let document = cx.new(|_| DocumentBuffer::from_text("# Ready\n\n中文 😀\n"));
             let editor_document = document.clone();
             let source_editor = cx.new(|editor_cx| {
-                let mut editor =
-                    SourceEditor::new(editor_document, umark_light(), window, editor_cx);
-                assert!(editor.set_read_only(true, editor_cx));
-                editor
+                SourceEditor::new(editor_document, umark_light(), window, editor_cx)
             });
             let preview = cx.new(|preview_cx| {
                 NativePreview::new(Arc::new(Default::default()), umark_light(), preview_cx)
             });
             let file_revision = FileRevision::new(FileContentHash::from_bytes([7; 32]), 21);
-            let ready =
-                ReadyDocumentSession::try_new(document, source_editor, preview, file_revision, cx)
-                    .unwrap_or_else(|error| {
-                        panic!("failed to construct ready test session: {error}")
-                    });
+            let persistence = DocumentPersistenceSession::for_loaded_file(
+                descriptor.id,
+                descriptor.canonical_path.clone(),
+                file_revision,
+            )
+            .unwrap_or_else(|error| panic!("failed to initialize persistence: {error}"));
+            let ready = ReadyDocumentSession::try_new(
+                &descriptor,
+                document,
+                source_editor,
+                preview,
+                persistence,
+                cx,
+            )
+            .unwrap_or_else(|error| panic!("failed to construct ready test session: {error}"));
             let mut session =
                 UiDocumentSession::loading(descriptor, ticket).unwrap_or_else(|error| {
                     panic!("failed to construct loading test session: {error}")

@@ -31,6 +31,10 @@ actions!(
         OpenFile,
         /// Replaces the current workspace root using the system folder panel.
         OpenFolder,
+        /// Saves the active document through its persistence coordinator.
+        SaveDocument,
+        /// Chooses a new target and saves the active document there.
+        SaveDocumentAs,
         /// Closes the active real document tab.
         CloseCurrentTab,
         /// Closes every real document tab except the active tab.
@@ -49,8 +53,17 @@ actions!(
         OpenSelectedWorkspaceEntry,
         /// Cycles the built-in theme preference in debug builds.
         CycleTheme,
-        /// Quits Umark through the normal GPUI application lifecycle.
+        /// Requests termination through AppKit's cancellable native pipeline.
         QuitUmark,
+    ]
+);
+
+#[cfg(debug_assertions)]
+actions!(
+    umark_shell_developer,
+    [
+        /// Requests the same native AppKit termination path used by Dock Quit.
+        RequestNativeTermination,
     ]
 );
 
@@ -69,7 +82,7 @@ pub struct ShellKeyBindingSpec {
 }
 
 /// The complete shell shortcut table.
-pub const SHELL_KEY_BINDINGS: [ShellKeyBindingSpec; 9] = [
+pub const SHELL_KEY_BINDINGS: [ShellKeyBindingSpec; 12] = [
     ShellKeyBindingSpec {
         keystroke: "cmd-o",
         action: "OpenFile",
@@ -79,8 +92,20 @@ pub const SHELL_KEY_BINDINGS: [ShellKeyBindingSpec; 9] = [
         action: "OpenFolder",
     },
     ShellKeyBindingSpec {
+        keystroke: "cmd-s",
+        action: "SaveDocument",
+    },
+    ShellKeyBindingSpec {
+        keystroke: "cmd-shift-s",
+        action: "SaveDocumentAs",
+    },
+    ShellKeyBindingSpec {
         keystroke: "cmd-w",
         action: "CloseCurrentTab",
+    },
+    ShellKeyBindingSpec {
+        keystroke: "cmd-q",
+        action: "QuitUmark",
     },
     ShellKeyBindingSpec {
         keystroke: "ctrl-tab",
@@ -113,7 +138,10 @@ pub fn init(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("cmd-o", OpenFile, Some(SHELL_KEY_CONTEXT)),
         KeyBinding::new("cmd-shift-o", OpenFolder, Some(SHELL_KEY_CONTEXT)),
+        KeyBinding::new("cmd-s", SaveDocument, Some(SHELL_KEY_CONTEXT)),
+        KeyBinding::new("cmd-shift-s", SaveDocumentAs, Some(SHELL_KEY_CONTEXT)),
         KeyBinding::new("cmd-w", CloseCurrentTab, Some(SHELL_KEY_CONTEXT)),
+        KeyBinding::new("cmd-q", QuitUmark, Some(SHELL_KEY_CONTEXT)),
         KeyBinding::new("ctrl-tab", NextTab, Some(SHELL_KEY_CONTEXT)),
         KeyBinding::new("ctrl-shift-tab", PreviousTab, Some(SHELL_KEY_CONTEXT)),
         KeyBinding::new("cmd-,", OpenSettings, Some(SHELL_KEY_CONTEXT)),
@@ -136,15 +164,25 @@ mod tests {
 
     #[test]
     fn shell_key_bindings_are_registered_once() {
-        let unique = SHELL_KEY_BINDINGS
+        let unique_pairs = SHELL_KEY_BINDINGS
             .iter()
             .map(|binding| (binding.keystroke, binding.action))
             .collect::<HashSet<_>>();
-        assert_eq!(unique.len(), SHELL_KEY_BINDINGS.len());
+        let unique_keystrokes = SHELL_KEY_BINDINGS
+            .iter()
+            .map(|binding| binding.keystroke)
+            .collect::<HashSet<_>>();
+        let unique_actions = SHELL_KEY_BINDINGS
+            .iter()
+            .map(|binding| binding.action)
+            .collect::<HashSet<_>>();
+        assert_eq!(unique_pairs.len(), SHELL_KEY_BINDINGS.len());
+        assert_eq!(unique_keystrokes.len(), SHELL_KEY_BINDINGS.len());
+        assert_eq!(unique_actions.len(), SHELL_KEY_BINDINGS.len());
     }
 
     #[test]
-    fn shell_claims_open_and_tab_shortcuts_but_not_write_lifecycle_shortcuts() {
+    fn shell_claims_open_save_and_tab_shortcuts() {
         assert!(
             SHELL_KEY_BINDINGS
                 .iter()
@@ -153,7 +191,20 @@ mod tests {
         assert!(SHELL_KEY_BINDINGS.iter().any(|binding| {
             binding.keystroke == "cmd-shift-o" && binding.action == "OpenFolder"
         }));
-        let forbidden = ["cmd-s", "cmd-n"];
+        assert!(
+            SHELL_KEY_BINDINGS.iter().any(|binding| {
+                binding.keystroke == "cmd-s" && binding.action == "SaveDocument"
+            })
+        );
+        assert!(SHELL_KEY_BINDINGS.iter().any(|binding| {
+            binding.keystroke == "cmd-shift-s" && binding.action == "SaveDocumentAs"
+        }));
+        assert!(
+            SHELL_KEY_BINDINGS
+                .iter()
+                .any(|binding| binding.keystroke == "cmd-q" && binding.action == "QuitUmark")
+        );
+        let forbidden = ["cmd-n"];
         assert!(
             SHELL_KEY_BINDINGS
                 .iter()

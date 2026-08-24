@@ -29,6 +29,13 @@ Support directory for `Umark/state.json`. Step 8B reuses the existing exact
 `serde` and `serde_json` pins for the combined application-state DTO; those are
 not new package identities.
 
+Step 10A-R makes the already locked `objc2` 0.6.4,
+`objc2-app-kit` 0.3.2, `objc2-foundation` 0.3.2, and `dispatch2` 0.3.1
+packages direct macOS-only dependencies of `umark-macos`. They implement the
+public AppKit cancellable-termination protocol, its native confirmation alert,
+and next-main-queue-turn dispatch. Their package identities and transitive
+versions were already present through the locked GPUI macOS backend.
+
 Step 4C adds `quickcheck` 1.1.0 only as a development dependency of
 `umark-document`, with default features disabled. It is used by tests and is
 not shipped in Umark product binaries or linked through the FFI release path.
@@ -71,6 +78,79 @@ versions.
 The complete MIT license text selected for `dirs` is the standard text already
 reproduced below for Umark's other MIT-selected dependencies. The upstream
 `LICENSE-MIT` and `LICENSE-APACHE` files remain authoritative.
+
+## objc2 0.6.4
+
+- Package: `objc2`
+- Version: `0.6.4`
+- Role: typed Objective-C runtime objects plus the narrow runtime installation
+  boundary used by `umark-macos`
+- Default features: disabled
+- Enabled feature: `std`
+- Source: `https://crates.io/crates/objc2/0.6.4`
+- Repository: `https://github.com/madsmtm/objc2`
+- Author: Mads Marquart and contributors
+- SPDX license expression: `MIT`
+- Selected license: `MIT`
+- Cargo checksum: `3a12a8ed07aefc768292f076dc3ac8c48f3781c8f2d5851dd3d98950e8c5a89f`
+
+Umark uses public Objective-C runtime functions to read the actual application
+delegate class, obtain the protocol method description, install exactly one
+documented delegate method, and verify the resulting ABI. No delegate proxy,
+method swizzle, or private AppKit API is used.
+
+## objc2-app-kit 0.3.2
+
+- Package: `objc2-app-kit`
+- Version: `0.3.2`
+- Role: typed `NSApplication`, termination reply, and `NSAlert` APIs
+- Default features: disabled
+- Enabled features: `NSAlert`, `NSApplication`, `NSButton`, `NSControl`,
+  `NSResponder`, `NSView`
+- Source: `https://crates.io/crates/objc2-app-kit/0.3.2`
+- Repository: `https://github.com/madsmtm/objc2`
+- SPDX license expression: `Zlib OR Apache-2.0 OR MIT`
+- Selected license: `MIT`
+- Cargo checksum: `d49e936b501e5c5bf01fda3a9452ff86dc3ea98ad5f283e1455153142d97518c`
+
+The binding supplies named `NSTerminateCancel`, `NSTerminateNow`, and
+`NSTerminateLater` equivalents and named native-alert responses, so raw AppKit
+integer constants do not enter Umark application policy.
+
+## objc2-foundation 0.3.2
+
+- Package: `objc2-foundation`
+- Version: `0.3.2`
+- Role: bounded native alert strings in the macOS adapter
+- Default features: disabled
+- Enabled feature: `NSString`
+- Source: `https://crates.io/crates/objc2-foundation/0.3.2`
+- Repository: `https://github.com/madsmtm/objc2`
+- SPDX license expression: `MIT`
+- Selected license: `MIT`
+- Cargo checksum: `e3e0adef53c21f888deb4fa59fc59f7eb17404926ee8a6f59f5df0fd7f9f3272`
+
+Only alert message, informative text, and button labels cross this boundary.
+Document contents never enter an `NSString` through the termination bridge.
+
+## dispatch2 0.3.1
+
+- Package: `dispatch2`
+- Version: `0.3.1`
+- Role: schedule the Umark termination request after the synchronous AppKit
+  delegate callback returns
+- Default features: disabled
+- Enabled feature: `std`
+- Source: `https://crates.io/crates/dispatch2/0.3.1`
+- Repository: `https://github.com/madsmtm/objc2`
+- Authors: Mads Marquart, Mary, and contributors
+- SPDX license expression: `Zlib OR Apache-2.0 OR MIT`
+- Selected license: `MIT`
+- Cargo checksum: `1e0e367e4e7da84520dedcac1901e4da967309406d1e51017ae1abfb97adbd38`
+
+The dispatched closure has its own Rust panic barrier in addition to the
+Objective-C callback barrier. A panic therefore cannot cross dispatch's C ABI
+or leave an `NSTerminateLater` request without a fail-closed reply.
 
 ## ignore 0.4.33
 

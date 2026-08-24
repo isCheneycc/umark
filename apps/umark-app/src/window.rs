@@ -36,6 +36,18 @@ pub fn open(cx: &mut App) -> Task<Result<OpenedUmarkWindow>> {
             } else {
                 eprintln!("failed to retain the Umark shell while constructing its window");
             }
+            let weak_view = view.downgrade();
+            window.on_window_should_close(cx, move |window, cx| {
+                match weak_view.update(cx, |root, cx| root.window_should_close(window, cx)) {
+                    Ok(should_close) => should_close,
+                    Err(error) => {
+                        eprintln!(
+                            "Umark termination: window close failed closed because the shell was unavailable: {error}"
+                        );
+                        false
+                    }
+                }
+            });
             cx.new(|cx| Root::new(view, window, cx))
         })?;
 

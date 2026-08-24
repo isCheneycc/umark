@@ -2,9 +2,11 @@
 //!
 //! The UI emits structural events and owns the path-only DTO. This module
 //! resolves the macOS state path, moves every filesystem operation to the
-//! background executor, debounces ordinary writes, and performs the bounded
-//! final write awaited by GPUI's normal quit lifecycle.
+//! background executor, debounces ordinary writes, and exposes a bounded final
+//! flush that the cancellable native-termination coordinator must await.
 
+use std::error::Error;
+use std::fmt::{self, Display, Formatter};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -17,9 +19,9 @@ use umark_ui::{
 };
 
 use crate::app_model::{
-    ApplicationStateStoreError, ApplicationStateWriteCoordinator, ApplicationStateWriteJob,
-    ApplicationStateWriteOutcome, backup_corrupt_application_state_blocking,
-    read_application_state_bytes_blocking,
+    ApplicationStateGeneration, ApplicationStateStoreError, ApplicationStateWriteCoordinator,
+    ApplicationStateWriteJob, ApplicationStateWriteOutcome,
+    backup_corrupt_application_state_blocking, read_application_state_bytes_blocking,
 };
 use crate::window::OpenedUmarkWindow;
 
@@ -54,7 +56,93 @@ const fn phase_after_serialization_failure(phase: RestorePhase) -> RestorePhase 
     }
 }
 
-struct PersistenceRuntime {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum FinalFlushPreservationReason {
+    RestoreReadInProgress,
+    ExistingStateRequiresPreservation,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum FinalFlushOutcome {
+    Committed {
+        generation: ApplicationStateGeneration,
+        path: PathBuf,
+    },
+    PreservedExisting {
+        reason: FinalFlushPreservationReason,
+    },
+}
+
+#[derive(Debug)]
+pub(crate) enum FinalFlushError {
+    SnapshotSerialization(anyhow::Error),
+    JobPreparation(Box<ApplicationStateStoreError>),
+    Stale {
+        generation: ApplicationStateGeneration,
+        latest: ApplicationStateGeneration,
+    },
+    Write(Box<ApplicationStateStoreError>),
+}
+
+impl Display for FinalFlushError {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::SnapshotSerialization(error) => {
+                write!(
+                    formatter,
+                    "final application-state snapshot could not be serialized: {error:#}"
+                )
+            }
+            Self::JobPreparation(error) => {
+                write!(
+                    formatter,
+                    "final application-state write could not be prepared: {error}"
+                )
+            }
+            Self::Stale { generation, latest } => write!(
+                formatter,
+                "final application-state generation {} was stale behind generation {}",
+                generation.get(),
+                latest.get()
+            ),
+            Self::Write(error) => {
+                write!(formatter, "final application-state write failed: {error}")
+            }
+        }
+    }
+}
+
+impl Error for FinalFlushError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::SnapshotSerialization(error) => Some(error.as_ref()),
+            Self::JobPreparation(error) | Self::Write(error) => Some(error),
+            Self::Stale { .. } => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum FinalFlushPolicy {
+    PreserveExisting(FinalFlushPreservationReason),
+    UseCapturedSnapshot,
+    CaptureLatestSnapshot,
+}
+
+const fn final_flush_policy(phase: RestorePhase) -> FinalFlushPolicy {
+    match phase {
+        RestorePhase::Reading => {
+            FinalFlushPolicy::PreserveExisting(FinalFlushPreservationReason::RestoreReadInProgress)
+        }
+        RestorePhase::PreserveExisting => FinalFlushPolicy::PreserveExisting(
+            FinalFlushPreservationReason::ExistingStateRequiresPreservation,
+        ),
+        RestorePhase::Applying => FinalFlushPolicy::UseCapturedSnapshot,
+        RestorePhase::Settled => FinalFlushPolicy::CaptureLatestSnapshot,
+    }
+}
+
+pub(crate) struct PersistenceRuntime {
     window: WindowHandle<Root>,
     root: Entity<UmarkRoot>,
     state_path: PathBuf,
@@ -198,6 +286,11 @@ impl PersistenceRuntime {
                     ),
                 }
             }
+            UmarkShellEvent::DocumentPersistenceChanged { .. } => {
+                // Dirty/save lifecycle belongs to the native termination
+                // coordinator. Application-state JSON never contains document
+                // text or transient persistence state.
+            }
             UmarkShellEvent::RestorePrepared => {
                 if self.restore_phase != RestorePhase::Applying {
                     eprintln!(
@@ -334,58 +427,81 @@ impl PersistenceRuntime {
         });
     }
 
-    fn prepare_final_write(&mut self, cx: &mut Context<Self>) -> Task<()> {
+    pub(crate) fn prepare_termination_flush(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Result<Task<Result<FinalFlushOutcome, FinalFlushError>>, FinalFlushError> {
         // Dropping the held task cancels a pending debounce before preparing a
         // strictly newer final generation.
         self.debounce_task.take();
-        match self.restore_phase {
-            RestorePhase::Reading | RestorePhase::PreserveExisting => {
+        match final_flush_policy(self.restore_phase) {
+            FinalFlushPolicy::PreserveExisting(reason) => {
                 // Reading has not established whether an existing payload is
                 // valid, and PreserveExisting records a read/serialization
-                // failure. In both cases, leaving the existing file untouched
-                // is safer than replacing it with a partial/default snapshot.
-                return Task::ready(());
+                // failure. In both cases the caller receives an explicit
+                // preservation outcome and decides whether termination is safe.
+                return Ok(Task::ready(Ok(FinalFlushOutcome::PreservedExisting {
+                    reason,
+                })));
             }
-            RestorePhase::Applying => {
+            FinalFlushPolicy::UseCapturedSnapshot => {
                 // `latest_bytes` is the complete saved/current merge emitted
                 // before path validation and refreshed by later user intent.
                 // It is safe to flush without serializing a partial shell.
             }
-            RestorePhase::Settled => {
+            FinalFlushPolicy::CaptureLatestSnapshot => {
                 let root = self.root.clone();
-                if let Err(error) = self.capture_snapshot(&root, cx) {
-                    eprintln!(
-                        "final application-state snapshot could not be serialized; preserving the existing state file: {error:#}"
-                    );
-                    return Task::ready(());
-                }
+                self.capture_snapshot(&root, cx)
+                    .map_err(FinalFlushError::SnapshotSerialization)?;
             }
         }
 
-        let job = match self.coordinator.prepare(self.latest_bytes.clone()) {
-            Ok(job) => job,
-            Err(error) => {
-                eprintln!("final application-state write could not be prepared: {error}");
-                return Task::ready(());
-            }
-        };
+        let job = prepare_final_write_job(&mut self.coordinator, self.latest_bytes.clone())?;
 
-        cx.background_executor().spawn(async move {
-            match job.run() {
-                Ok(ApplicationStateWriteOutcome::Committed { .. }) => {}
-                Ok(ApplicationStateWriteOutcome::Stale { generation, latest }) => eprintln!(
-                    "final application-state generation {} was stale behind generation {}",
-                    generation.get(),
-                    latest.get()
-                ),
-                Err(error) => eprintln!("final application-state write failed: {error}"),
-            }
-        })
+        Ok(cx
+            .background_executor()
+            .spawn(async move { classify_final_write(job.run()) }))
+    }
+
+    /// Confirms that an accepted final outcome still represents current
+    /// application state.
+    ///
+    /// A newer UI event can prepare another generation after the worker's
+    /// final stale check but before its committed result reaches the main
+    /// thread. The termination coordinator must retry in that case instead of
+    /// allowing AppKit to exit with an older state snapshot. A preservation
+    /// outcome is likewise current only while the exact restore phase that
+    /// justified preserving the on-disk payload remains active.
+    pub(crate) fn termination_flush_is_current(&self, outcome: &FinalFlushOutcome) -> bool {
+        final_flush_matches_latest(
+            outcome,
+            self.coordinator.latest_generation(),
+            self.restore_phase,
+        )
+    }
+}
+
+fn final_flush_matches_latest(
+    outcome: &FinalFlushOutcome,
+    latest: Option<ApplicationStateGeneration>,
+    restore_phase: RestorePhase,
+) -> bool {
+    match outcome {
+        FinalFlushOutcome::Committed { generation, .. } => latest == Some(*generation),
+        FinalFlushOutcome::PreservedExisting {
+            reason: FinalFlushPreservationReason::RestoreReadInProgress,
+        } => restore_phase == RestorePhase::Reading,
+        FinalFlushOutcome::PreservedExisting {
+            reason: FinalFlushPreservationReason::ExistingStateRequiresPreservation,
+        } => restore_phase == RestorePhase::PreserveExisting,
     }
 }
 
 /// Installs persistence only after the first window and shell are visible.
-pub fn install(opened: OpenedUmarkWindow, cx: &mut App) -> Result<()> {
+pub(crate) fn install(
+    opened: OpenedUmarkWindow,
+    cx: &mut App,
+) -> Result<Entity<PersistenceRuntime>> {
     let state_path = umark_macos::application::application_state_path()
         .context("resolve the Umark application-state path")?;
     let initial_snapshot = opened.root.read(cx).persistence_snapshot();
@@ -394,13 +510,31 @@ pub fn install(opened: OpenedUmarkWindow, cx: &mut App) -> Result<()> {
         .context("encode the initial application-state snapshot")?;
 
     let runtime = cx.new(|cx| PersistenceRuntime::new(opened, state_path, latest_bytes, cx));
-    cx.on_app_quit({
-        let runtime = runtime.clone();
-        move |cx| runtime.update(cx, |runtime, cx| runtime.prepare_final_write(cx))
-    })
-    .detach();
     runtime.update(cx, PersistenceRuntime::start_restore);
-    Ok(())
+    Ok(runtime)
+}
+
+fn classify_final_write(
+    result: Result<ApplicationStateWriteOutcome, ApplicationStateStoreError>,
+) -> Result<FinalFlushOutcome, FinalFlushError> {
+    match result {
+        Ok(ApplicationStateWriteOutcome::Committed { generation, path }) => {
+            Ok(FinalFlushOutcome::Committed { generation, path })
+        }
+        Ok(ApplicationStateWriteOutcome::Stale { generation, latest }) => {
+            Err(FinalFlushError::Stale { generation, latest })
+        }
+        Err(error) => Err(FinalFlushError::Write(Box::new(error))),
+    }
+}
+
+fn prepare_final_write_job(
+    coordinator: &mut ApplicationStateWriteCoordinator,
+    bytes: Vec<u8>,
+) -> Result<ApplicationStateWriteJob, FinalFlushError> {
+    coordinator
+        .prepare(bytes)
+        .map_err(|error| FinalFlushError::JobPreparation(Box::new(error)))
 }
 
 fn load_restore_state_blocking(path: &Path) -> RestoreOutcome {
@@ -448,7 +582,14 @@ fn backup_invalid_state(path: &Path, reason: String) -> RestoreOutcome {
 
 #[cfg(test)]
 mod tests {
-    use super::{RestorePhase, phase_after_serialization_failure};
+    use std::path::PathBuf;
+
+    use super::{
+        FinalFlushError, FinalFlushOutcome, FinalFlushPolicy, FinalFlushPreservationReason,
+        RestorePhase, classify_final_write, final_flush_matches_latest, final_flush_policy,
+        phase_after_serialization_failure, prepare_final_write_job,
+    };
+    use crate::app_model::{ApplicationStateWriteCoordinator, MAX_APPLICATION_STATE_BYTES};
 
     #[test]
     fn serialization_failure_does_not_end_an_inflight_restore_read() {
@@ -460,5 +601,115 @@ mod tests {
             phase_after_serialization_failure(RestorePhase::Settled),
             RestorePhase::PreserveExisting
         );
+    }
+
+    #[test]
+    fn final_flush_policy_preserves_unresolved_restore_state() {
+        assert_eq!(
+            final_flush_policy(RestorePhase::Reading),
+            FinalFlushPolicy::PreserveExisting(FinalFlushPreservationReason::RestoreReadInProgress)
+        );
+        assert_eq!(
+            final_flush_policy(RestorePhase::PreserveExisting),
+            FinalFlushPolicy::PreserveExisting(
+                FinalFlushPreservationReason::ExistingStateRequiresPreservation
+            )
+        );
+        assert_eq!(
+            final_flush_policy(RestorePhase::Applying),
+            FinalFlushPolicy::UseCapturedSnapshot
+        );
+        assert_eq!(
+            final_flush_policy(RestorePhase::Settled),
+            FinalFlushPolicy::CaptureLatestSnapshot
+        );
+    }
+
+    #[test]
+    fn final_flush_classifies_stale_generation_as_error() {
+        let mut coordinator = ApplicationStateWriteCoordinator::new(PathBuf::from("state.json"));
+        let stale = coordinator
+            .prepare(vec![1])
+            .unwrap_or_else(|error| panic!("first application-state job should prepare: {error}"));
+        let _newest = coordinator
+            .prepare(vec![2])
+            .unwrap_or_else(|error| panic!("second application-state job should prepare: {error}"));
+
+        let result = classify_final_write(stale.run());
+
+        assert!(matches!(result, Err(FinalFlushError::Stale { .. })));
+    }
+
+    #[test]
+    fn final_flush_reports_prepare_failure_before_spawning_a_job() {
+        let mut coordinator = ApplicationStateWriteCoordinator::new(PathBuf::from("state.json"));
+        let oversized = vec![0; MAX_APPLICATION_STATE_BYTES + 1];
+
+        let result = prepare_final_write_job(&mut coordinator, oversized);
+
+        assert!(matches!(result, Err(FinalFlushError::JobPreparation(_))));
+    }
+
+    #[test]
+    fn committed_final_flush_must_still_be_the_latest_requested_generation() {
+        let path = PathBuf::from("state.json");
+        let mut coordinator = ApplicationStateWriteCoordinator::new(path.clone());
+        let committed_job = coordinator
+            .prepare(vec![1])
+            .unwrap_or_else(|error| panic!("final state job should prepare: {error}"));
+        let outcome = FinalFlushOutcome::Committed {
+            generation: committed_job.generation(),
+            path,
+        };
+
+        assert!(final_flush_matches_latest(
+            &outcome,
+            coordinator.latest_generation(),
+            RestorePhase::Settled,
+        ));
+        let _newer_job = coordinator
+            .prepare(vec![2])
+            .unwrap_or_else(|error| panic!("newer state job should prepare: {error}"));
+        assert!(!final_flush_matches_latest(
+            &outcome,
+            coordinator.latest_generation(),
+            RestorePhase::Settled,
+        ));
+    }
+
+    #[test]
+    fn preserve_existing_outcome_is_current_only_while_its_exact_policy_remains_active() {
+        let reading = FinalFlushOutcome::PreservedExisting {
+            reason: FinalFlushPreservationReason::RestoreReadInProgress,
+        };
+        assert!(final_flush_matches_latest(
+            &reading,
+            None,
+            RestorePhase::Reading,
+        ));
+        assert!(!final_flush_matches_latest(
+            &reading,
+            None,
+            RestorePhase::Applying,
+        ));
+        assert!(!final_flush_matches_latest(
+            &reading,
+            None,
+            RestorePhase::Settled,
+        ));
+
+        let preserve_after_failure = FinalFlushOutcome::PreservedExisting {
+            reason: FinalFlushPreservationReason::ExistingStateRequiresPreservation,
+        };
+        assert!(final_flush_matches_latest(
+            &preserve_after_failure,
+            None,
+            RestorePhase::PreserveExisting,
+        ));
+        assert!(!final_flush_matches_latest(
+            &preserve_after_failure,
+            None,
+            RestorePhase::Settled,
+        ));
     }
 }

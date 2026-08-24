@@ -2,21 +2,41 @@
 
 ## Current milestone
 
-M0 — Step 9C: native Preview, Source mode, real Outline, and background parse
-integration — **implementation and independent automated quality gate
-complete; manual native-window/visual acceptance remains user-owned**
+M0 — Step 10A-R / Step 10A: cancellable macOS termination, real-file editing,
+manual save, and dirty close/quit guards — **implementation present; final
+automated/FFI and native dirty-termination gates passed; ready for independent
+commit, with literal Dock-menu accessibility remaining user-manual**
 
 ## Outcome
 
-> **Step 9C connects each Ready UI document session to one persistent native
-> Preview and the Step 9B analysis authority. Source and Preview share the
-> existing document and editor entities; accepted background parses drive both
-> Render Model and a virtualized H1-H6 Outline. A 60 ms composition-aware demo
-> debounce, session/revision/generation stale barriers, last-good error policy,
-> safe link routing, bounded local PNG/JPEG/static-WebP decoding, and strict
-> read-only real-file behavior are integrated without WebView or parser work in
-> Preview. The fresh official-rustup gate passes 531 unit tests plus one
-> doctest, warning-denied Clippy/Rustdoc, exact dependency checks, and FFI F1.**
+> **Step 10A retains each real session's sole `Entity<DocumentBuffer>` and
+> enables it only after persistence plus the strict safe-termination gate are
+> ready. Cmd-S captures an exact save candidate and performs a checked atomic
+> write off the UI thread. Step 10A-R resolves the locked-GPUI lifecycle gap by
+> adding `applicationShouldTerminate:` to the actual
+> `GPUIApplicationDelegate` with `class_addMethod`, preserving the same
+> delegate identity and its existing behavior. Menu, Cmd-Q, Dock, Apple Event,
+> and normal native termination converge on `NSTerminateLater`, a native
+> Save/Save All / Don't Save / Cancel alert, ordered exact saves, generation-
+> checked final application-state flush, and one AppKit YES/NO reply. Save
+> failures and conflicts fail closed. Runtime/native interaction passed for
+> menu, Cmd-Q, developer and external native termination, last-window close,
+> dirty choices, conflicts/failures, multiple dirty tabs, and repeated Quit.
+> A literal Dock-menu click remains user-manual because Dock accessibility was
+> unavailable. The fresh automated/FFI gate passed; Step 10A is accepted and
+> ready for its independent commit. Autosave, Recovery UI, watcher, Split,
+> and file operations remain out of scope. See `docs/BLOCKED_10A.md` for the
+> retained blocker history and resolution.**
+
+The prior milestone result remains accepted:
+
+- Step 9C connects each Ready UI document session to one persistent native
+  Preview and the Step 9B analysis authority. Source and Preview share the
+  existing document and editor entities; accepted background parses drive both
+  Render Model and a virtualized H1-H6 Outline. Its official-rustup gate passed
+  531 unit tests plus one doctest, warning-denied Clippy/Rustdoc, exact
+  dependency checks, and FFI F1. Real files remained intentionally read-only
+  until the Step 10A work now in progress.
 
 The prior milestone result remains accepted:
 
@@ -138,6 +158,9 @@ The prior milestone results remain accepted:
 
 ## Baseline and locked environment
 
+- Step 10A baseline: `4d1f76f5d5b297573b71e1247b557d76d4a06e25`.
+- Baseline subject:
+  `feat(ui): integrate native preview and outline sidebar`.
 - Step 9C baseline: `06ce04410b0dc613e81c872fdffa28a7cac846e7`.
 - Baseline subject:
   `feat(workspace): add document analysis and outline coordination`.
@@ -191,6 +214,90 @@ The prior milestone results remain accepted:
 Release-sensitive builds continue to use the official rustup toolchain. The
 Homebrew Rust installation remains present but is not used to produce Umark
 release artifacts.
+
+## Step 10A real-file editing and manual save
+
+Each successfully loaded real tab retains the same single
+`Entity<DocumentBuffer>`, Source Editor, analysis session, Native Preview, and
+Outline established by Steps 8B–9C. Persistence initialization adds path,
+physical `FileRevision`, lifecycle identity, and renderer-neutral save state;
+it does not add another text buffer. The formal Source Editor leaves
+fail-closed read-only mode only after persistence initialization and the
+application bootstrap's proof that the native termination bridge is installed
+and its coordinator is attached. A permanent bridge failure preserves
+Preview/Copy/Find while keeping real files read-only. The enabled editor then
+uses its existing IME, transaction, clipboard mutation, search replacement,
+and unified history paths.
+
+The Workspace save core owns checked `DocumentPersistenceSession`,
+`SaveGeneration`, `SaveTicket`, `SaveJob`, `SaveCompletion`, and
+`SaveCoordinator` state. One persistence session runs at most one physical
+writer and records a latest follow-up intent rather than racing writers. Jobs
+move an immutable committed snapshot, its exact `DocumentSavePoint` candidate,
+target, and explicit precondition to a caller-selected background executor;
+Workspace owns neither GPUI entities nor full Markdown text.
+
+Manual save is fixed as `snapshot_for_save` → prepare → background
+`save_snapshot_atomic_blocking` → classify → acknowledge the captured
+candidate → install returned `FileRevision`. An edit made while older bytes are
+in flight therefore remains dirty. Foreign, stale, duplicate, and closed-
+session completions cannot update state or resurrect a tab. Active composition
+blocks capture, so transient marked text never enters persistence.
+
+Opened files use `SavePrecondition::Unmodified` with the exact revision from
+load or the last accepted disk write. A mismatch preserves disk and local text
+and enters Conflict; Keep Local grants no implicit overwrite authority. A
+post-rename directory-sync failure updates the known visible disk revision but
+conservatively enters DurabilityUncertain and stays dirty, with an explicit
+warning rather than a false success or false untouched-target claim.
+
+Save As uses the locked GPUI public system panel. Session path, title, revision,
+persisted tab path, and Workspace refresh/reveal intent change only after an
+accepted successful write; cancellation or failure leaves the previous
+identity intact. Source is editable and Preview remains read-only, while Cmd-S
+from either mode saves the same document entity.
+
+Dirty, saving, save-failed, and conflict states have separate tab signals.
+Local tab close retains its Save/Don't Save/Cancel guard. Application
+termination now adds `applicationShouldTerminate:` with `class_addMethod` to
+the actual `GPUIApplicationDelegate`; the same object remains the AppKit
+delegate and the verified arm64 encoding is `Q24@0:8@16`. Umark menu, Cmd-Q,
+Dock Quit, Apple Event, last-window/native quit, and the debug probe converge
+on `NSApplication terminate:` and one `NSTerminateLater` state machine. The
+installation report also verifies return size 8, pointer width 64, unchanged
+delegate identity, and preserved `applicationWillTerminate:`.
+
+The initial request uses public
+`NSObject performSelector:withObject:afterDelay:` (`terminate:`, nil, zero
+delay). Synchronous termination re-entered GPUI while its mutable `App`
+`RefCell` was live; main-dispatch deferral created a queue-ordering deadlock.
+The delayed selector instead starts negotiation on the next AppKit run-loop
+turn after the GPUI callback stack releases.
+
+The application coordinator freezes editors, lets existing active/pending
+save work settle before presenting the native `NSAlert`, and processes Save
+All in exact sequence. Only Don't Save discards an unstarted pending-latest
+candidate; it never cancels an active writer. Failed/conflicted/uncertain Save
+and Cancel reply NO. Deferred conflicts drain sequentially after cancellation.
+Final structural-state persistence rechecks the committed generation and
+retries when superseded; unresolved/failed restore uses the explicit safe
+`PreservedExisting` policy instead of writing partial state. No direct process
+exit or `cx.quit()` bypasses the native route.
+
+Step 10A adds no Autosave, untitled document, Recovery UI, watcher, Split,
+file operations, or relative Markdown navigation. Force Quit, `SIGKILL`, power
+loss, and crashes remain outside cooperative AppKit termination.
+
+Native interaction passed clean Cmd-Q/menu/developer/external terminate and
+last-window close; dirty Save, Don't Save, Cancel, conflict, permission
+failure, multiple-tab choices, and repeated Quit behaved fail-closed with one
+alert. A literal Dock-menu click is **Needs user manual verification** because
+the available control surface could not obtain the Dock AX window. The
+independent Step 10A quality gate passed 615 unit tests plus one doctest,
+warning-denied Clippy/Rustdoc, the native runtime harness, and FFI F1. See
+`docs/FILE_EDITING_AND_MANUAL_SAVE.md`,
+`docs/adr/023-manual-save-and-dirty-session.md`, and
+`docs/STEP_10A_HANDOFF.md`.
 
 ## Step 9C Preview, Source mode, and Outline integration
 
@@ -723,32 +830,66 @@ standard library only. Comrak remains only through `umark-markdown`,
 `umark-render-model` remains a zero-dependency leaf, and the locked GPUI
 revisions did not move.
 
-The Step 8B FFI rebuild returned exactly `F1`: arm64 static library and Swift
+The Step 9C FFI rebuild returned exactly `F1`: arm64 static library and Swift
 Probe, platform macOS, minos 14.0.
 
-## Last accepted quality gate
+The fresh Step 10A-R / Step 10A FFI rebuild returned exactly `F1`: staticlib
+and Swift Probe are arm64, the Probe platform is macOS, and minos is 14.0.
+
+## Step 10A quality gate
+
+| Validation | Result |
+|---|---|
+| Official rustup Rust 1.97.1 / arm64 / macOS 14 | Passed, exit 0 |
+| GPUI revision / exact crate graph | Passed; locked revision unchanged; 15 packages |
+| Locked metadata | Passed; 15 members / 889 packages |
+| `cargo tree -p umark-macos --locked` | Passed, exit 0 |
+| Workspace check / Rustfmt / all-target Clippy `-D warnings` | Passed, exit 0 |
+| `umark-macos` | 17 unit tests passed + runtime termination harness passed |
+| Runtime panic probe | Intentional panic caught fail-closed; harness passed |
+| `umark-workspace` | 72 passed, 0 failed |
+| `umark-ui` | 97 passed, 0 failed |
+| `umark-app` | 36 passed, 0 failed |
+| Full Workspace | 615 unit tests + 1 doctest passed, 0 failed |
+| Warning-denied Rustdoc (`umark-macos`, `umark-workspace`, `umark-ui`) | Passed, exit 0 |
+| FFI | Exit 0, exactly F1 |
+| Staticlib | `target/ffi-rustup-1.97.1/aarch64-apple-darwin/debug/libumark_ffi.a`, arm64 |
+| Swift Probe | `/tmp/umark-ffi-spike`, arm64 / macOS / minos 14.0 |
+| Latest-source Cargo run + external native termination | Delegate/flush/reply completed; exit 0 |
+| `git diff --check` | Passed, exit 0 |
+
+## Prior accepted quality gate (Step 9C)
 
 | Validation | Result |
 |---|---|
 | GPUI revision check | Locked revisions unchanged |
 | Exact internal dependency graph check | 15-package graph passed |
 | Locked Cargo metadata | Passed |
-| `cargo tree -p umark-workspace --locked` | `ignore` 0.4.33, `serde` 1.0.229, `serde_json` 1.0.151, `thiserror` 2.0.20 plus existing internal core crates; no GPUI/AppKit/Tokio |
+| Locked dependency trees | Passed; single GPUI source and exact production pins retained |
 | `cargo tree -p umark-ui --locked` | Passed; locked single GPUI source retained |
 | Workspace check | Passed |
 | Rustfmt check | Passed |
 | Workspace Clippy with `-D warnings` | Passed |
-| `cargo test -p umark-workspace --locked` | 32 passed, 0 failed |
-| `cargo test -p umark-ui --locked` | 60 passed, 0 failed |
-| Source Editor tests in full gate | 147 passed, 0 failed, including bounded 10 MiB cases |
-| Workspace tests | 458 unit tests passed, 0 failed + 1 theme doctest |
-| Warning-denied Rustdoc for Workspace Core and UI | Passed |
+| `cargo test -p umark-preview --locked` | 34 passed, 0 failed |
+| `cargo test -p umark-workspace --locked` | 54 passed, 0 failed |
+| `cargo test -p umark-ui --locked` | 73 passed, 0 failed |
+| Workspace tests | 531 unit tests passed, 0 failed + 1 theme doctest |
+| Warning-denied Rustdoc | Passed |
 | FFI Spike test | Rebuilt and returned exactly `F1`; staticlib and Swift Probe arm64 / macOS minos 14.0 |
 | Native application smoke | Built and window launched; panel/menu/normal-close exit pending user verification |
 | `git diff --check` | Passed |
 
 ## Documentation
 
+- Native cancellable-termination contract:
+  `docs/MACOS_TERMINATION_BRIDGE.md`.
+- Native termination architecture decision:
+  `docs/adr/024-cancellable-macos-termination.md`.
+- Original blocker history and resolution: `docs/BLOCKED_10A.md`.
+- Manual-save contract: `docs/FILE_EDITING_AND_MANUAL_SAVE.md`.
+- Manual-save and dirty-session architecture decision:
+  `docs/adr/023-manual-save-and-dirty-session.md`.
+- Step 10A handoff: `docs/STEP_10A_HANDOFF.md`.
 - Workspace UI contract: `docs/WORKSPACE_UI.md`.
 - Application-state contract: `docs/APPLICATION_STATE.md`.
 - Workspace UI/restore architecture decision:
@@ -808,16 +949,21 @@ Probe, platform macOS, minos 14.0.
 
 ## Remaining scope boundary
 
-Real files remain intentionally read-only. Step 8B has no save/dirty/autosave,
-watcher, external-change conflict handling, file mutation commands, Recovery
-UI, Preview, Outline data, Rich Editor, or functional Edit/Preview/Split
-modes. Tree freshness is explicit Refresh. Restore V1 intentionally rejects
-non-UTF-8 paths during JSON serialization rather than writing lossy identity.
-Native Step 7/8 visual interaction and the normal-close exit require user
-manual verification.
+Step 10A enables safe real-file editing and manual save, but it still has no
+Autosave, untitled documents, Recovery scheduling/UI, watcher, clean external
+reload, deliberate overwrite, file mutation commands, relative Markdown tab
+navigation, Split, or Rich Editor. Tree freshness remains explicit Refresh.
+Restore V1 intentionally rejects non-UTF-8 paths during JSON serialization
+rather than writing lossy identity. Native termination and normal-close exit
+were exercised; literal Dock-menu and full Light/Macchiato visual acceptance
+remain user-manual.
 
 Earlier editor, parser, document, and disk limitations remain as recorded in
 their handoffs.
 
-**Execution stops after the independent Step 8B commit per plan. Step 9
-Preview/Outline and Step 10 File Lifecycle are not entered in this run.**
+**The original Step 10A lifecycle blocker has an implemented architectural
+resolution and the Step 10A automated/FFI/native gate passed. The literal Dock
+menu and full visual checks remain explicitly user-manual; the shared AppKit
+termination selector was exercised by an external native request. No Step 10A
+completion commit is recorded here yet. Step 10B–10E and Step 11 have not been
+entered.**

@@ -7,5 +7,16 @@ rust-version.workspace = true
 [dependencies]
 dirs.workspace = true
 
+[target.'cfg(target_os = "macos")'.dependencies]
+dispatch2.workspace = true
+objc2.workspace = true
+objc2-app-kit.workspace = true
+objc2-foundation.workspace = true
+
+[[test]]
+name = "termination_runtime"
+path = "tests/termination_runtime.rs"
+harness = false
+
 [lints]
 workspace = true

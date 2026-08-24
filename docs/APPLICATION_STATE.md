@@ -145,7 +145,9 @@ Restore is best-effort per path:
 - missing roots/files and other recoverable path diagnostics do not block
   unrelated tabs;
 - loose files outside the root remain ordinary restored tabs;
-- every real restored document is still read-only.
+- every real restored document starts read-only and becomes editable only
+  after persistence initialization and the strict native safe-termination
+  gate both succeed.
 
 No single bad tab can block the rest of the restore. Canonical-path
 deduplication still applies during replay.
@@ -153,15 +155,40 @@ deduplication still applies during replay.
 ## Shutdown flush
 
 The app continuously keeps the newest serializable snapshot available to the
-application lifecycle boundary. A normal final-window close requests a final
-background write and waits through GPUI's public application-quit hook.
+application lifecycle boundary. Cooperative application termination now
+enters the Step 10A-R native bridge before AppKit accepts exit. The bridge
+returns `NSTerminateLater`; after dirty-document policy has reached an allow
+state, the application coordinator prepares a final background state write and
+does not send `replyToApplicationShouldTerminate:YES` until that policy has
+completed.
 
-The locked GPUI implementation enforces an approximately 200 ms hard ceiling
-for asynchronous quit handlers. Umark reports its own write failures, while
-the framework logs the generic quit-timeout diagnostic. The application does
-not block indefinitely or perform the disk write on the UI thread. The most
-recent successful debounced write therefore remains the durable fallback if
-the final flush cannot complete inside the framework budget.
+Final writes retain the normal checked generation protocol. When a worker
+reports a committed generation, the coordinator rechecks it against the latest
+requested structural generation on the main context. If UI state superseded
+the worker result, the coordinator prepares another final flush rather than
+allowing termination with a stale snapshot.
+
+Two restore phases deliberately do not replace the state file:
+
+- while the startup read has not established whether existing bytes are
+  valid; and
+- after a read/serialization failure has selected preserve-existing behavior.
+
+They return the typed `PreservedExisting` outcome. This is an explicit safe
+policy, not a swallowed write error: the known prior structural state remains
+untouched instead of being replaced by a partial or untrusted snapshot. Other
+prepare, write, stale, or durability failures deny termination and keep the
+application open.
+
+The locked GPUI `on_app_quit` hook remains bounded and non-cancellable, so it
+is used only for final cleanup/logging after AppKit accepts termination. It
+does not start the first save, ask the user for a decision, or serve as the
+authoritative final-state write boundary.
+
+Native clean/dirty allow and deny flows, including normal Cargo-run exit, were
+exercised through the application coordinator. The fresh complete automated
+state-persistence/Workspace gate passed; see `docs/STEP_10A_HANDOFF.md` for
+counts and commands.
 
 ## Security and privacy properties
 

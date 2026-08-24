@@ -1,9 +1,10 @@
 use gpui::{App, Menu, MenuItem, OsAction};
+use umark_ui::shell::SafeTerminationAvailability;
 use umark_ui::{
     actions::{
         CloseCurrentTab, CloseOtherTabs, CloseTabsToRight, OpenAbout, OpenFile, OpenFolder,
-        OpenSettings, QuitUmark, RefreshWorkspace, RevealInFinder, ShowWelcome, ToggleFileSidebar,
-        ToggleOutlineSidebar,
+        OpenSettings, QuitUmark, RefreshWorkspace, RevealInFinder, SaveDocument, SaveDocumentAs,
+        ShowWelcome, ToggleFileSidebar, ToggleOutlineSidebar,
     },
     shell::{
         MenuCopy, MenuCut, MenuFind, MenuFindNext, MenuFindPrevious, MenuPaste, MenuRedo,
@@ -12,14 +13,38 @@ use umark_ui::{
 };
 
 #[cfg(debug_assertions)]
-use umark_ui::actions::{ShowImeSpike, ShowLowLevelInputSpike, ShowSourceEditorDevelopment};
+use umark_ui::actions::{
+    RequestNativeTermination, ShowImeSpike, ShowLowLevelInputSpike, ShowSourceEditorDevelopment,
+};
 
 pub fn run() {
     gpui_platform::application().run(|cx: &mut App| {
         gpui_component::init(cx);
         umark_ui::init(cx);
 
-        cx.on_action(|_: &QuitUmark, cx| cx.quit());
+        let (termination_runtime, termination_diagnostic) = match crate::termination::install(cx) {
+                Ok(runtime) => {
+                    let report = runtime.installation_report();
+                    eprintln!(
+                        "Umark termination: installed on {} at 0x{:x}; selector={}, encoding={}, return_size={}, pointer_width={}, willTerminate_preserved={}",
+                        report.delegate_class,
+                        report.delegate_identity,
+                        report.selector_installed,
+                        report.method_encoding,
+                        report.return_size,
+                        report.pointer_width,
+                        report.application_will_terminate_preserved,
+                    );
+                    (Some(runtime), None)
+                }
+                Err(error) => {
+                    let message = format!(
+                        "Editing is disabled because macOS safe-termination handling is unavailable. Bridge installation failed: {error}"
+                    );
+                    eprintln!("Umark termination: {message}");
+                    (None, Some(message))
+                }
+            };
 
         let menus = vec![
             Menu::new("Umark").items([
@@ -32,6 +57,9 @@ pub fn run() {
             Menu::new("File").items([
                 MenuItem::action("Open File…", OpenFile),
                 MenuItem::action("Open Folder…", OpenFolder),
+                MenuItem::separator(),
+                MenuItem::action("Save", SaveDocument),
+                MenuItem::action("Save As…", SaveDocumentAs),
                 MenuItem::separator(),
                 MenuItem::action("Refresh Workspace", RefreshWorkspace),
                 MenuItem::action("Reveal in Finder", RevealInFinder),
@@ -68,38 +96,97 @@ pub fn run() {
                 MenuItem::action("Source Editor Demo", ShowSourceEditorDevelopment),
                 MenuItem::action("IME Spike", ShowImeSpike),
                 MenuItem::action("Low-Level Input Spike", ShowLowLevelInputSpike),
+                MenuItem::separator(),
+                MenuItem::action("Request Native Termination", RequestNativeTermination),
             ]));
             menus
         };
 
         cx.set_menus(menus);
 
-        cx.on_window_closed(|cx, _| {
-            if cx.windows().is_empty() {
-                cx.quit();
-            }
-        })
-        .detach();
-
         cx.activate(true);
 
         let open_window = crate::window::open(cx);
-        cx.spawn(async move |cx| match open_window.await {
-            Ok(opened) => cx.update(|cx| {
-                let diagnostic_root = opened.root.clone();
-                if let Err(error) = crate::persistence::install(opened, cx) {
-                    let message = format!(
-                        "Application-state persistence is unavailable: {error:#}. Umark will continue without saving session state."
-                    );
-                    eprintln!("Umark application state: {message}");
-                    diagnostic_root.update(cx, |root, cx| {
-                        root.report_application_diagnostic(message, cx);
+        cx.spawn(async move |cx| {
+            match open_window.await {
+                Ok(opened) => {
+                    cx.update(|cx| {
+                        let diagnostic_root = opened.root.clone();
+                        let window = opened.window;
+                        if let Some(message) = termination_diagnostic {
+                            diagnostic_root.update(cx, |root, cx| {
+                                root.disable_safe_termination_editing(message, cx);
+                            });
+                        }
+                        let persistence = match crate::persistence::install(opened, cx) {
+                            Ok(runtime) => Some(runtime),
+                            Err(error) => {
+                                let message = format!(
+                                    "Application-state persistence is unavailable: {error:#}. Umark will preserve document safety but cannot complete a normal guarded quit until state persistence is available."
+                                );
+                                eprintln!("Umark application state: {message}");
+                                diagnostic_root.update(cx, |root, cx| {
+                                    root.report_application_diagnostic(message, cx);
+                                });
+                                None
+                            }
+                        };
+
+                        if let Some(runtime) = termination_runtime {
+                            let attachment = runtime.attach(
+                                diagnostic_root.clone(),
+                                window,
+                                persistence,
+                                cx,
+                            );
+                            match attachment {
+                                Ok(())
+                                    if runtime.safe_termination_availability()
+                                        == SafeTerminationAvailability::Available =>
+                                {
+                                    if let Err(error) = diagnostic_root.update(cx, |root, cx| {
+                                        root.enable_safe_termination_editing(cx)
+                                    }) {
+                                        let message = format!(
+                                            "Editing is disabled because macOS safe-termination handling is unavailable. The verified editing gate could not open: {error}"
+                                        );
+                                        eprintln!("Umark termination: {message}");
+                                        diagnostic_root.update(cx, |root, cx| {
+                                            root.disable_safe_termination_editing(message, cx);
+                                        });
+                                    }
+                                }
+                                Ok(()) => {
+                                    let message = String::from(
+                                        "Editing is disabled because macOS safe-termination handling is unavailable. Installation evidence did not authorize editing.",
+                                    );
+                                    eprintln!("Umark termination: {message}");
+                                    diagnostic_root.update(cx, |root, cx| {
+                                        root.disable_safe_termination_editing(message, cx);
+                                    });
+                                }
+                                Err(error) => {
+                                    let message = format!(
+                                        "Editing is disabled because macOS safe-termination handling is unavailable. The application coordinator could not attach: {error}"
+                                    );
+                                    eprintln!("Umark termination: {message}");
+                                    diagnostic_root.update(cx, |root, cx| {
+                                        root.disable_safe_termination_editing(message, cx);
+                                    });
+                                }
+                            }
+                        }
                     });
                 }
-            }),
-            Err(error) => {
-                eprintln!("failed to open the Umark window: {error:#}");
-                cx.update(|cx| cx.quit());
+                Err(error) => {
+                    eprintln!("failed to open the Umark window: {error:#}");
+                    match cx.update(|_| umark_macos::request_native_application_termination()) {
+                        Ok(()) => {}
+                        Err(termination_error) => eprintln!(
+                            "failed to request native termination after window startup failed: {termination_error}"
+                        ),
+                    }
+                }
             }
         })
         .detach();

@@ -387,6 +387,61 @@ external-path drop use public APIs in the already locked GPUI dependency.
    smoke gates, then update ADR 019, `APPLICATION_STATE.md`, notices, and this
    inventory in the same commit.
 
+## macOS cancellable-termination dependencies
+
+Step 10A-R reuses four exact packages that already exist in the locked GPUI
+macOS graph and makes them direct, target-scoped dependencies of
+`umark-macos`:
+
+```text
+umark-macos [macOS only]
+├── objc2 = 0.6.4                 (default features off, std)
+├── objc2-app-kit = 0.3.2         (default features off)
+│   ├── NSAlert
+│   ├── NSApplication
+│   ├── NSButton / NSControl
+│   └── NSResponder / NSView
+├── objc2-foundation = 0.3.2      (default features off, NSString)
+└── dispatch2 = 0.3.1             (default features off, std)
+```
+
+This selection deliberately matches the versions used by locked
+`gpui_macos` at Zed revision
+`e0931d5a9dbf4f781b336fdf448739e74a2ac0b5`. The lock also contains older
+`objc2` 0.5.2 and `objc2-app-kit` / `objc2-foundation` 0.2.2 instances for
+other upstream packages; Umark must not resolve its termination bridge against
+those types. Umark also avoids mixing the older `objc` / `cocoa` binding family
+into the new bridge.
+
+`objc2` provides the public Objective-C runtime access used to query the
+`NSApplicationDelegate` protocol, add the missing method to the actual GPUI
+delegate class, and verify method identity and encoding. `objc2-app-kit`
+provides typed application termination, reply, and alert APIs.
+`objc2-foundation` is used only for bounded alert copy. `dispatch2` schedules
+the application-level handler on the next main-queue turn so GPUI state is not
+re-entered from the synchronous Objective-C callback.
+
+All Objective-C unsafe operations stay inside `umark-macos`. No new internal
+Umark dependency edge is introduced, and `umark-workspace`, `umark-document`,
+and `umark-ui` gain no direct Objective-C dependency. The selected licenses
+and checksums are recorded in `THIRD_PARTY_NOTICES.md`.
+
+### Termination dependency upgrade procedure
+
+1. Keep the four packages aligned with the locked GPUI macOS binding family;
+   do not update them independently without auditing type and ABI compatibility.
+2. Inspect the candidate `NSApplicationDelegate` protocol description and
+   verify the actual delegate class, object identity, selector, encoding,
+   return size, argument count, and existing `applicationWillTerminate:` IMP.
+3. Re-run the single-process runtime installation test and the real
+   `NSApplication terminate:` debug probe on Apple Silicon.
+4. Exercise Menu Quit, Cmd-Q, Dock Quit, Cancel, Save All, Don't Save, save
+   failure, conflict, and last-window termination.
+5. Confirm the bridge and dispatched closure retain separate panic barriers,
+   missing handlers fail closed, and duplicate requests cannot dispatch twice.
+6. Re-run the complete locked Workspace, Rustdoc, dependency-graph, GPUI-pin,
+   macOS 14, and FFI F1 gates before accepting an upgrade.
+
 ## GPUI Upgrade Procedure
 
 1. Select one exact longbridge commit that contains both `gpui-component` and `gpui-base`.

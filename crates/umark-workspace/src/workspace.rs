@@ -161,6 +161,16 @@ pub enum WorkspaceError {
         /// Missing numeric ID.
         id: u64,
     },
+    /// A tab retarget would duplicate another open canonical file identity.
+    #[error(
+        "cannot retarget tab to {canonical_path:?}; canonical file is already open in document session {existing_session_id}"
+    )]
+    TabCanonicalPathConflict {
+        /// Canonical target already owned by another open tab.
+        canonical_path: PathBuf,
+        /// Process-local identity of the existing owner.
+        existing_session_id: u64,
+    },
 }
 
 macro_rules! opaque_id {

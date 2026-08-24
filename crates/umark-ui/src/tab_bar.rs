@@ -1,7 +1,8 @@
-//! Static shell-surface tab chrome for Step 7.
+//! Shell-surface and real document-session tab chrome.
 
 use std::rc::Rc;
 
+use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyElement, App, ClickEvent, InteractiveElement as _, IntoElement as _, ParentElement as _,
     ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div, px,
@@ -13,6 +14,7 @@ use gpui_component::{
     menu::{ContextMenuExt as _, PopupMenuItem},
     tooltip::Tooltip,
 };
+use umark_workspace::DocumentPersistenceState;
 
 use crate::theme_adapter::ShellPalette;
 
@@ -24,10 +26,91 @@ pub const TAB_BAR_HEIGHT: f32 = 36.0;
 pub enum DocumentTabVisualState {
     /// Background file load is still running.
     Loading,
-    /// The document is loaded and intentionally read-only.
-    ReadOnly,
+    /// The in-memory revision matches the last acknowledged disk revision.
+    Clean,
+    /// The document has committed edits that are not acknowledged on disk.
+    Dirty,
+    /// One exact immutable candidate is being saved in the background.
+    Saving,
+    /// The latest save attempt failed before replacing the destination.
+    SaveFailed,
+    /// Disk and memory both changed and require explicit user resolution.
+    Conflict,
+    /// File replacement succeeded but directory durability could not be proven.
+    DurabilityUncertain,
     /// The file failed to load.
-    Failed,
+    LoadFailed,
+}
+
+/// Renderer-neutral copy and glyph for one tab persistence state.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DocumentTabStatusPresentation {
+    /// Compact indicator placed beside the title; empty for a clean tab.
+    pub indicator: &'static str,
+    /// Accessible tooltip explaining the state without relying on color.
+    pub tooltip: &'static str,
+}
+
+impl DocumentTabVisualState {
+    /// Maps persistence-core state to tab chrome.
+    ///
+    /// A closed session has no tab representation and therefore returns
+    /// `None`. A committed-but-not-durably-synchronized save failure is kept
+    /// distinct from an ordinary pre-commit failure.
+    #[must_use]
+    pub fn from_persistence(state: &DocumentPersistenceState) -> Option<Self> {
+        match state {
+            DocumentPersistenceState::Clean => Some(Self::Clean),
+            DocumentPersistenceState::Dirty => Some(Self::Dirty),
+            DocumentPersistenceState::Saving { .. } => Some(Self::Saving),
+            DocumentPersistenceState::SaveFailed { .. } => Some(Self::SaveFailed),
+            DocumentPersistenceState::DurabilityUncertain { .. } => Some(Self::DurabilityUncertain),
+            DocumentPersistenceState::Conflict { .. } => Some(Self::Conflict),
+            DocumentPersistenceState::Closed => None,
+        }
+    }
+
+    /// Returns stable, non-title status presentation for this state.
+    ///
+    /// Dirty state deliberately does not modify the filename with `*`; the
+    /// dedicated indicator remains independently discoverable by tooltip.
+    #[must_use]
+    pub const fn presentation(self) -> DocumentTabStatusPresentation {
+        match self {
+            Self::Loading => DocumentTabStatusPresentation {
+                indicator: "…",
+                tooltip: "Loading from disk",
+            },
+            Self::Clean => DocumentTabStatusPresentation {
+                indicator: "",
+                tooltip: "Saved",
+            },
+            Self::Dirty => DocumentTabStatusPresentation {
+                indicator: "●",
+                tooltip: "Unsaved changes",
+            },
+            Self::Saving => DocumentTabStatusPresentation {
+                indicator: "…",
+                tooltip: "Saving",
+            },
+            Self::SaveFailed => DocumentTabStatusPresentation {
+                indicator: "!",
+                tooltip: "Save failed; in-memory changes are preserved",
+            },
+            Self::Conflict => DocumentTabStatusPresentation {
+                indicator: "!",
+                tooltip: "The file also changed on disk; resolve the conflict before saving",
+            },
+            Self::DurabilityUncertain => DocumentTabStatusPresentation {
+                indicator: "?",
+                tooltip: "The file was replaced, but durable directory sync was not confirmed",
+            },
+            Self::LoadFailed => DocumentTabStatusPresentation {
+                indicator: "!",
+                tooltip: "The file could not be loaded",
+            },
+        }
+    }
 }
 
 /// Click callback used by one real document tab.
@@ -95,6 +178,7 @@ pub fn render_document_tab(
     handlers: DocumentTabHandlers,
 ) -> AnyElement {
     let close_id: SharedString = format!("{}-close", element_id.as_ref()).into();
+    let status_id: SharedString = format!("{}-status", element_id.as_ref()).into();
     let activate = handlers.activate.clone();
     let close = handlers.close.clone();
     let close_aux = handlers.close.clone();
@@ -102,11 +186,7 @@ pub fn render_document_tab(
     let close_others = handlers.close_others.clone();
     let close_right = handlers.close_right.clone();
     let tooltip_path = full_path.clone();
-    let status = match visual_state {
-        DocumentTabVisualState::Loading => "Loading…",
-        DocumentTabVisualState::ReadOnly => "Read-only",
-        DocumentTabVisualState::Failed => "Error",
-    };
+    let status = visual_state.presentation();
 
     h_flex()
         .id(element_id)
@@ -165,17 +245,26 @@ pub fn render_document_tab(
                 .font_medium()
                 .child(title),
         )
-        .child(
-            div()
-                .flex_none()
-                .text_xs()
-                .text_color(match visual_state {
-                    DocumentTabVisualState::Failed => palette.destructive,
-                    DocumentTabVisualState::Loading => palette.text_muted,
-                    DocumentTabVisualState::ReadOnly => palette.text_disabled,
-                })
-                .child(status),
-        )
+        .when(!status.indicator.is_empty(), |tab| {
+            tab.child(
+                div()
+                    .id(status_id)
+                    .flex_none()
+                    .text_xs()
+                    .text_color(match visual_state {
+                        DocumentTabVisualState::Dirty => palette.accent,
+                        DocumentTabVisualState::SaveFailed
+                        | DocumentTabVisualState::Conflict
+                        | DocumentTabVisualState::LoadFailed => palette.destructive,
+                        DocumentTabVisualState::DurabilityUncertain => palette.warning,
+                        DocumentTabVisualState::Loading
+                        | DocumentTabVisualState::Saving
+                        | DocumentTabVisualState::Clean => palette.text_muted,
+                    })
+                    .tooltip(move |window, cx| Tooltip::new(status.tooltip).build(window, cx))
+                    .child(status.indicator),
+            )
+        })
         .child(
             Button::new(close_id)
                 .label("×")
@@ -205,4 +294,134 @@ pub fn render_document_tab_bar(
         .border_color(palette.border_subtle)
         .children(tabs)
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    use umark_document::{FileContentHash, FileIoError, FileRevision};
+    use umark_workspace::{DocumentPersistenceState, DocumentSaveError};
+
+    use super::{DocumentTabStatusPresentation, DocumentTabVisualState};
+
+    #[test]
+    fn persistence_states_have_explicit_non_title_presentations() {
+        let cases = [
+            (
+                DocumentTabVisualState::Loading,
+                DocumentTabStatusPresentation {
+                    indicator: "…",
+                    tooltip: "Loading from disk",
+                },
+            ),
+            (
+                DocumentTabVisualState::Clean,
+                DocumentTabStatusPresentation {
+                    indicator: "",
+                    tooltip: "Saved",
+                },
+            ),
+            (
+                DocumentTabVisualState::Dirty,
+                DocumentTabStatusPresentation {
+                    indicator: "●",
+                    tooltip: "Unsaved changes",
+                },
+            ),
+            (
+                DocumentTabVisualState::Saving,
+                DocumentTabStatusPresentation {
+                    indicator: "…",
+                    tooltip: "Saving",
+                },
+            ),
+            (
+                DocumentTabVisualState::SaveFailed,
+                DocumentTabStatusPresentation {
+                    indicator: "!",
+                    tooltip: "Save failed; in-memory changes are preserved",
+                },
+            ),
+            (
+                DocumentTabVisualState::Conflict,
+                DocumentTabStatusPresentation {
+                    indicator: "!",
+                    tooltip: "The file also changed on disk; resolve the conflict before saving",
+                },
+            ),
+            (
+                DocumentTabVisualState::DurabilityUncertain,
+                DocumentTabStatusPresentation {
+                    indicator: "?",
+                    tooltip: "The file was replaced, but durable directory sync was not confirmed",
+                },
+            ),
+            (
+                DocumentTabVisualState::LoadFailed,
+                DocumentTabStatusPresentation {
+                    indicator: "!",
+                    tooltip: "The file could not be loaded",
+                },
+            ),
+        ];
+
+        for (state, expected) in cases {
+            assert_eq!(state.presentation(), expected);
+        }
+    }
+
+    #[test]
+    fn dirty_state_does_not_encode_state_in_the_filename() {
+        let presentation = DocumentTabVisualState::Dirty.presentation();
+        assert_eq!(presentation.indicator, "●");
+        assert!(!presentation.tooltip.contains('*'));
+    }
+
+    #[test]
+    fn persistence_state_mapping_keeps_failure_categories_distinct() {
+        assert_eq!(
+            DocumentTabVisualState::from_persistence(&DocumentPersistenceState::Clean),
+            Some(DocumentTabVisualState::Clean)
+        );
+        assert_eq!(
+            DocumentTabVisualState::from_persistence(&DocumentPersistenceState::Dirty),
+            Some(DocumentTabVisualState::Dirty)
+        );
+        assert_eq!(
+            DocumentTabVisualState::from_persistence(&DocumentPersistenceState::Conflict {
+                disk_revision: None,
+            }),
+            Some(DocumentTabVisualState::Conflict)
+        );
+        assert_eq!(
+            DocumentTabVisualState::from_persistence(&DocumentPersistenceState::SaveFailed {
+                error: Arc::new(DocumentSaveError::FileOperation(
+                    FileIoError::InvalidTargetPath {
+                        path: PathBuf::from("invalid.md"),
+                    },
+                )),
+            }),
+            Some(DocumentTabVisualState::SaveFailed)
+        );
+        let committed_revision = FileRevision::new(FileContentHash::from_bytes([3; 32]), 17);
+        assert_eq!(
+            DocumentTabVisualState::from_persistence(
+                &DocumentPersistenceState::DurabilityUncertain {
+                    committed_revision,
+                    error: Arc::new(DocumentSaveError::CommittedButDirectorySyncFailed {
+                        path: PathBuf::from("note.md"),
+                        committed_revision,
+                        source: std::io::Error::other("directory sync failed"),
+                    }),
+                }
+            ),
+            Some(DocumentTabVisualState::DurabilityUncertain)
+        );
+        assert_eq!(
+            DocumentTabVisualState::from_persistence(&DocumentPersistenceState::Closed),
+            None
+        );
+    }
 }

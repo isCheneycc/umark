@@ -10,6 +10,7 @@ mod document_session;
 mod file_filter;
 mod file_tree;
 mod persistence;
+mod save;
 mod tabs;
 mod workspace;
 
@@ -27,6 +28,11 @@ pub use persistence::{
     MAX_RESTORE_EXPANDED_DIRECTORIES, MAX_RESTORE_JSON_BYTES, MAX_RESTORE_TABS, RestoreDiagnostic,
     RestoreDiagnosticKind, WORKSPACE_RESTORE_VERSION, WorkspaceRestoreLoad,
     WorkspaceRestoreStateV1,
+};
+pub use save::{
+    DocumentPersistenceSession, DocumentPersistenceState, DocumentSaveError, PendingSaveDiscard,
+    SaveAcceptance, SaveCompletion, SaveCoordinator, SaveGeneration, SaveJob, SavePreparation,
+    SaveTicket,
 };
 pub use tabs::{TabDescriptor, TabModel, TabOpenOutcome, TabOpenStatus};
 pub use workspace::{
