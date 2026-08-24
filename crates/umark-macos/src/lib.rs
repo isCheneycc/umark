@@ -2,6 +2,8 @@ pub mod appearance;
 pub mod application;
 pub mod drag_drop;
 pub mod external_url;
+#[cfg(target_os = "macos")]
+pub mod finder;
 pub mod open_panel;
 pub mod pasteboard;
 pub mod reveal;
@@ -12,6 +14,13 @@ pub mod trash;
 pub mod workspace;
 
 pub use application::application_recovery_directory;
+
+#[cfg(target_os = "macos")]
+pub use finder::{
+    FileSystemItemIdentity, FileSystemItemKind, FinderIntegrationError, FinderRevealOutcome,
+    TrashIdentityStage, TrashItemOutcome, inspect_file_system_item_identity, move_item_to_trash,
+    move_item_to_trash_if_identity, reveal_item_in_finder,
+};
 
 #[cfg(target_os = "macos")]
 pub use termination::{

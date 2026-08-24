@@ -6,7 +6,10 @@ a native Preview, and a real Outline for those sessions. Step 10A enables safe
 editing and manual save while retaining the same document, editor, analysis,
 Preview, and Outline entities. Step 10B adds Autosave, pathless Untitled
 sessions, and Crash Recovery. Step 10C adds generation-checked native file
-observation, exact external-state confirmation, and same-entity reload.
+observation, exact external-state confirmation, and same-entity reload. Step
+10D adds Source/Preview Split over those same entities. Step 10E adds controlled
+Workspace creation and path operations, public macOS Trash/Finder integration,
+and relative Markdown document navigation.
 
 ## Ownership and data flow
 
@@ -100,10 +103,11 @@ produce a non-blocking diagnostic. No private drag-and-drop API is used.
 
 Operational path identity always remains `PathBuf`/`OsString`. Labels and
 tooltips may be lossy display strings, but those strings are never converted
-back into paths. Finder reveal is enabled only when the display path is valid
-UTF-8 because the locked public GPUI macOS implementation currently exposes a
-UTF-8-only reveal path. This affects only that convenience action, not file or
-tab identity.
+back into paths. Step 10E replaces the earlier UTF-8-only GPUI convenience
+reveal with a typed `umark-macos` adapter over public `NSWorkspace` file URLs.
+Finder reveal now retains native path identity, selects the exact existing
+item, or selects its immediate existing directory parent when that item is
+missing.
 
 Symbolic-link Markdown selections are rejected before a tab is created and
 the diagnostic asks the user to open the real target. This matches the
@@ -345,9 +349,9 @@ I/O.
 - In-document anchors reveal a heading from the current accepted Outline.
 - HTTP(S) and mail links may reach only a public macOS system-open boundary.
 - JavaScript, data, file, custom, and unknown schemes are rejected.
-- Relative Markdown stays distinct and is either routed through the existing
-  tab open/focus path or shown as honestly pending; it is never opened as an
-  external URL by mistake.
+- Relative Markdown stays distinct and is resolved in a checked background
+  Workspace job before entering the existing tab open/focus path; it is never
+  opened as an external URL by mistake.
 - Code copy uses GPUI's clipboard without logging the literal or changing the
   document revision.
 - Image destinations remain untrusted local-resource requests. The background
@@ -439,6 +443,87 @@ External Rename/Move is not inode-tracked in v0.1. The old path is treated as
 deleted and the normal Workspace scanner may discover the destination. See
 `FILE_WATCHING_AND_CONFLICTS.md` and ADR 026 for the full contract.
 
+## Controlled Workspace file operations
+
+Step 10E distinguishes Umark-initiated path changes from unobserved external
+Rename/Move. New Markdown File, New Folder, Rename, and Move are prepared as
+renderer-neutral `WorkspaceFileOperationJob` values and dispatched to the
+background executor. A checked Shell generation permits only one active file
+operation and rejects stale completion; Save As, termination review,
+pending/active close, and active conflict presentation exclude that lane. A
+conflict arriving during physical I/O is queued, and eligible Autosave sessions
+are explicitly rearmed when the operation settles, including cancellation.
+
+Names retain `OsString` identity and must be one safe component. Parents and
+destinations are canonical existing directories inside the Workspace.
+Markdown creation uses `create_new`, with an atomic `Untitled.md`,
+`Untitled 2.md`, ... default sequence; directory creation uses `create_dir`.
+Rename/Move uses exact Rustix 1.1.4 `renameat_with(..., NOREPLACE)`, refuses
+destination collisions, rejects self-descendant directory moves, and rejects
+cross-volume moves instead of copying and removing.
+
+For Rename/Move, the Shell first preflights every affected Ready tab. A
+directory operation includes all descendants. Active saving, unresolved
+external state, loading/error tabs, another tab at the destination, or a Save
+As reservation blocks the physical operation. Affected Autosave and watcher
+reconciliation pause until path handoff completes.
+
+After success, the main context updates TabModel and UI descriptors,
+persistence/file-revision identity, path-only application state, Workspace
+selection/expansion, watcher probes/targets, and Recovery metadata. The same
+DocumentBuffer, Source Editor, Preview, analysis session, selection, dirty
+state, save point, and Undo stack remain. Rename/Move is not a document
+transaction. Path-sensitive Preview image requests and decoded resources are
+invalidated so an old-parent completion cannot repopulate the same Preview
+entity. One scanner refresh remains the only tree update authority.
+
+Tree and tab context menus expose only applicable operations and disable
+mutating choices while another operation/dialog owns the interaction. Tree
+drag, batch Rename, Git operations, and automatic Markdown link/image rewrite
+are not implemented.
+
+Trash uses public Foundation through `umark-macos`, always after confirmation.
+It never falls back to permanent deletion. Affected open tabs remain alive and
+become `DeletedOnDisk`; dirty text and Recovery remain. Trashing a directory
+affects descendant tabs, and trashing the Workspace root closes its tree/root
+state without closing those tabs. Finder reveal uses public `NSWorkspace`,
+selecting an immediate existing directory parent for a missing item when
+possible.
+
+Trash operates on the selected display entry instead of following a symlink
+to its canonical target. When only a file or root symlink moves, target-backed
+sessions remain `InSync` and alias-backed tab paths switch to their existing
+canonical target. Known `DeletedOnDisk` and `Inaccessible` sessions do not
+poison watcher replacement; a later successful Save As restores coverage.
+The Workspace root header exposes Reveal and Trash. Preview image reveal first
+uses the loader's background containment/no-symlink resolver, then invokes
+Finder on the main thread.
+
+See `WORKSPACE_FILE_OPERATIONS.md` and ADR 028 for the complete safety and
+reconciliation contract.
+
+## Relative Markdown navigation
+
+The accepted Preview link event contains source session, Preview-generation,
+and source-canonical-path identity. A relative document request validates that
+identity, parses a safe local destination, and resolves it on the background
+executor against the current document parent. Dispatch and completion both
+revalidate the source path, so Rename/Move cannot accept an old-parent result.
+Resolution lexically normalizes, canonicalizes an existing Markdown file, and
+classifies it as Workspace-contained or a Loose File. No network access or
+target-text loading occurs in this resolver.
+
+The target then uses the ordinary canonical open-or-focus and bounded UTF-8
+load pipeline. A fragment remains pending until current revision-aware analysis
+is accepted, then reveals the shared heading mapping in Source and Preview. A
+missing heading leaves the file open and emits a notice. Schemes,
+absolute/network paths, query semantics, non-Markdown targets, and missing
+targets are rejected with typed diagnostics. Relative image destinations stay
+on the existing bounded Preview resource lane.
+
+See `RELATIVE_MARKDOWN_LINKS.md` for the complete resolution and fragment
+policy.
+
 ## Manual save and lifecycle guards
 
 The Workspace persistence coordinator owns checked session/generation state,
@@ -493,10 +578,10 @@ See `FILE_EDITING_AND_MANUAL_SAVE.md` and ADR 023 for the exact flow.
 
 ## Deliberate boundaries
 
-Step 10C does not implement inode-based external rename tracking, a second
-realtime tree index, Umark New/Rename/Move/Trash operations, relative Markdown
-tab navigation, Split, WYSIWYG Edit, file associations, `.app` packaging, or
-DMG work. Preview remains native and uses no WebView; raw HTML and diagrams
-remain inert. Parse/render/Outline/mode/scroll state is not persisted. Step 10D
-owns Split, Step 10E owns controlled file operations and path/watch updates,
-and Step 11 owns Rich Editor.
+Step 10E still does not implement inode-based external rename tracking, a
+second realtime tree index, automatic link/image rewriting, tree drag, batch
+Rename, Git operations, cross-volume copy/remove, permanent Delete, WYSIWYG
+Edit, file associations, `.app` packaging, or DMG work. Preview remains native
+and uses no WebView; raw HTML and diagrams remain inert. Document text,
+Undo/Recovery payload, parse/render data, and clipboard content are not stored
+in application state. Step 11 owns Rich Editor and was not executed here.

@@ -9,10 +9,12 @@
 mod autosave;
 mod document_session;
 mod file_filter;
+mod file_operations;
 mod file_tree;
 mod file_watch;
 mod persistence;
 mod recovery;
+mod relative_markdown_link;
 mod save;
 mod tabs;
 mod workspace;
@@ -28,6 +30,15 @@ pub use document_session::{
     DocumentAnalysisSession, DocumentAnalysisState, DocumentOutlineEntry, PreviewRevealRequest,
 };
 pub use file_filter::{WorkspaceEntryKind, classify_workspace_entry};
+pub use file_operations::{
+    WorkspaceDirectoryAuthorization, WorkspaceDirectoryPreflightJob, WorkspaceEntryNameErrorKind,
+    WorkspaceFileOperationCommitState, WorkspaceFileOperationError, WorkspaceFileOperationJob,
+    WorkspaceFileOperationKind, WorkspaceFileOperationOutcome, WorkspaceFileOperationStage,
+    WorkspacePathIdentity, WorkspacePathKind, WorkspaceSourceAuthorization,
+    WorkspaceSourcePreflightJob, prepare_workspace_trash_identity,
+    revalidate_committed_workspace_file_operation, validate_workspace_entry_name,
+    verify_workspace_root_identity,
+};
 pub use file_tree::{
     DEFAULT_MAX_DEPTH, DEFAULT_MAX_NODES, ScanOptions, WorkspaceDiagnostic, WorkspaceScanOptions,
     WorkspaceTree, WorkspaceTreeNode,
@@ -51,6 +62,10 @@ pub use recovery::{
     RecoveryAcceptance, RecoveryCompletion, RecoveryCoordinationError, RecoveryCoordinator,
     RecoveryGeneration, RecoveryJob, RecoveryJobOutcome, RecoveryOperation, RecoveryPreparation,
     RecoveryScanCompletion, RecoveryScanDiagnostic, RecoveryScanJob, RecoveryTicket,
+};
+pub use relative_markdown_link::{
+    RelativeMarkdownLink, RelativeMarkdownLinkError, RelativeMarkdownTargetLocation,
+    ResolvedRelativeMarkdownLink,
 };
 pub use save::{
     DocumentPersistenceSession, DocumentPersistenceState, DocumentSaveError, PendingSaveDiscard,

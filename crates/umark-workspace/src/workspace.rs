@@ -2,6 +2,8 @@ use std::fmt;
 use std::fs;
 use std::io;
 use std::num::NonZeroU64;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -61,6 +63,13 @@ pub enum WorkspaceError {
     #[error("workspace root is not a directory: {path:?}")]
     RootNotDirectory {
         /// The user-selected path.
+        path: PathBuf,
+    },
+    /// The selected path or its canonical target changed while the root
+    /// identity was being captured.
+    #[error("workspace root changed during identity capture: {path:?}")]
+    RootChangedDuringResolution {
+        /// User-selected path whose observations could not be made coherent.
         path: PathBuf,
     },
     /// Canonicalizing a path failed.
@@ -251,6 +260,19 @@ fn allocate_counter(
 pub struct WorkspaceRoot {
     display_path: PathBuf,
     canonical_path: PathBuf,
+    #[cfg(unix)]
+    physical_identity: WorkspaceRootPhysicalIdentity,
+    #[cfg(unix)]
+    display_physical_identity: WorkspaceRootPhysicalIdentity,
+    #[cfg(unix)]
+    display_is_symbolic_link: bool,
+}
+
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct WorkspaceRootPhysicalIdentity {
+    device: u64,
+    inode: u64,
 }
 
 impl WorkspaceRoot {
@@ -260,6 +282,9 @@ impl WorkspaceRoot {
     /// canonical identity while the original symlink remains the display path.
     pub fn from_path_blocking(display_path: impl Into<PathBuf>) -> Result<Self, WorkspaceError> {
         let display_path = display_path.into();
+        let initial_display_metadata = fs::symlink_metadata(&display_path).map_err(|error| {
+            root_io_error(WorkspaceStage::RootMetadata, display_path.clone(), error)
+        })?;
         let canonical_path = fs::canonicalize(&display_path).map_err(|error| {
             root_io_error(
                 WorkspaceStage::RootCanonicalization,
@@ -273,9 +298,27 @@ impl WorkspaceRoot {
         if !metadata.is_dir() {
             return Err(WorkspaceError::RootNotDirectory { path: display_path });
         }
+        let (display_metadata, metadata) = finish_workspace_root_identity_capture(
+            &display_path,
+            &canonical_path,
+            &initial_display_metadata,
+            &metadata,
+        )?;
         Ok(Self {
             display_path,
             canonical_path,
+            #[cfg(unix)]
+            physical_identity: WorkspaceRootPhysicalIdentity {
+                device: metadata.dev(),
+                inode: metadata.ino(),
+            },
+            #[cfg(unix)]
+            display_physical_identity: WorkspaceRootPhysicalIdentity {
+                device: display_metadata.dev(),
+                inode: display_metadata.ino(),
+            },
+            #[cfg(unix)]
+            display_is_symbolic_link: display_metadata.file_type().is_symlink(),
         })
     }
 
@@ -289,10 +332,86 @@ impl WorkspaceRoot {
         &self.canonical_path
     }
 
+    #[cfg(unix)]
+    pub(crate) const fn physical_identity(&self) -> (u64, u64) {
+        (self.physical_identity.device, self.physical_identity.inode)
+    }
+
+    #[cfg(unix)]
+    pub(crate) const fn display_physical_identity(&self) -> (u64, u64, bool) {
+        (
+            self.display_physical_identity.device,
+            self.display_physical_identity.inode,
+            self.display_is_symbolic_link,
+        )
+    }
+
     /// Returns whether a lexically normalized path is within this root.
     pub fn contains(&self, path: &Path) -> bool {
         crate::persistence::lexically_within(&self.canonical_path, path)
     }
+}
+
+fn finish_workspace_root_identity_capture(
+    display_path: &Path,
+    canonical_path: &Path,
+    initial_display_metadata: &fs::Metadata,
+    initial_canonical_metadata: &fs::Metadata,
+) -> Result<(fs::Metadata, fs::Metadata), WorkspaceError> {
+    let display_metadata = fs::symlink_metadata(display_path).map_err(|error| {
+        root_io_error(
+            WorkspaceStage::RootMetadata,
+            display_path.to_path_buf(),
+            error,
+        )
+    })?;
+    if !same_physical_entry(initial_display_metadata, &display_metadata) {
+        return Err(WorkspaceError::RootChangedDuringResolution {
+            path: display_path.to_path_buf(),
+        });
+    }
+    let confirmed_canonical = fs::canonicalize(display_path).map_err(|error| {
+        root_io_error(
+            WorkspaceStage::RootCanonicalization,
+            display_path.to_path_buf(),
+            error,
+        )
+    })?;
+    if confirmed_canonical != canonical_path {
+        return Err(WorkspaceError::RootChangedDuringResolution {
+            path: display_path.to_path_buf(),
+        });
+    }
+    let canonical_metadata = fs::metadata(&confirmed_canonical).map_err(|error| {
+        root_io_error(
+            WorkspaceStage::RootMetadata,
+            confirmed_canonical.clone(),
+            error,
+        )
+    })?;
+    if !same_physical_entry(initial_canonical_metadata, &canonical_metadata) {
+        return Err(WorkspaceError::RootChangedDuringResolution {
+            path: display_path.to_path_buf(),
+        });
+    }
+    if !canonical_metadata.is_dir() {
+        return Err(WorkspaceError::RootNotDirectory {
+            path: display_path.to_path_buf(),
+        });
+    }
+    Ok((display_metadata, canonical_metadata))
+}
+
+#[cfg(unix)]
+fn same_physical_entry(left: &fs::Metadata, right: &fs::Metadata) -> bool {
+    left.dev() == right.dev() && left.ino() == right.ino() && left.file_type() == right.file_type()
+}
+
+#[cfg(not(unix))]
+fn same_physical_entry(left: &fs::Metadata, right: &fs::Metadata) -> bool {
+    left.file_type() == right.file_type()
+        && left.len() == right.len()
+        && left.modified().ok() == right.modified().ok()
 }
 
 fn root_io_error(stage: WorkspaceStage, path: PathBuf, error: io::Error) -> WorkspaceError {
@@ -621,6 +740,13 @@ mod tests {
         let root = WorkspaceRoot::from_path_blocking(&root_path)?;
         assert_eq!(root.display_path(), root_path);
         assert!(root.canonical_path().is_absolute());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+
+            let metadata = fs::metadata(root.canonical_path())?;
+            assert_eq!(root.physical_identity(), (metadata.dev(), metadata.ino()));
+        }
         fs::remove_file(file_path)?;
         fs::remove_dir_all(root_path)?;
         Ok(())
@@ -639,8 +765,47 @@ mod tests {
         let root = WorkspaceRoot::from_path_blocking(&selected)?;
         assert_eq!(root.display_path(), selected);
         assert_eq!(root.canonical_path(), fs::canonicalize(&target)?);
+        let selected_metadata = fs::symlink_metadata(root.display_path())?;
+        assert_eq!(
+            root.display_physical_identity(),
+            (selected_metadata.dev(), selected_metadata.ino(), true)
+        );
         fs::remove_file(selected)?;
         fs::remove_dir_all(target)?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn root_identity_capture_rejects_a_selected_path_replacement()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::symlink;
+
+        let first_target = scratch_path("capture-first-target");
+        let second_target = scratch_path("capture-second-target");
+        let selected = scratch_path("capture-selected-link");
+        fs::create_dir_all(&first_target)?;
+        fs::create_dir_all(&second_target)?;
+        symlink(&first_target, &selected)?;
+        let initial_display = fs::symlink_metadata(&selected)?;
+        let canonical = fs::canonicalize(&selected)?;
+        let initial_canonical = fs::metadata(&canonical)?;
+
+        fs::remove_file(&selected)?;
+        symlink(&second_target, &selected)?;
+
+        assert!(matches!(
+            finish_workspace_root_identity_capture(
+                &selected,
+                &canonical,
+                &initial_display,
+                &initial_canonical,
+            ),
+            Err(WorkspaceError::RootChangedDuringResolution { .. })
+        ));
+        fs::remove_file(selected)?;
+        fs::remove_dir_all(first_target)?;
+        fs::remove_dir_all(second_target)?;
         Ok(())
     }
 

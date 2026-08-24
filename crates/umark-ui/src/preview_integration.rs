@@ -168,56 +168,9 @@ pub fn load_local_image_blocking(
     document_path: &Path,
     destination: &str,
 ) -> Result<LoadedLocalImage, LocalImageLoadError> {
-    let path_part = match destination.split(['?', '#']).next() {
-        Some(path_part) => path_part,
-        None => return Err(LocalImageLoadError::EmptyDestination),
-    };
-    if path_part.is_empty() {
-        return Err(LocalImageLoadError::EmptyDestination);
-    }
-    let relative = Path::new(path_part);
-    if relative.is_absolute()
-        || path_part.starts_with("//")
-        || path_part.starts_with('\\')
-        || path_part.contains(':')
-        || path_part.trim() != path_part
-        || path_part.chars().any(char::is_control)
-        || relative.components().any(|component| {
-            matches!(
-                component,
-                Component::ParentDir | Component::RootDir | Component::Prefix(_)
-            )
-        })
-    {
-        return Err(LocalImageLoadError::UnsafeDestination);
-    }
-    let parent = document_path
-        .parent()
-        .ok_or(LocalImageLoadError::MissingDocumentDirectory)?;
+    let relative = validated_local_image_destination(destination)?;
     let format = image_format_for_path(relative).ok_or(LocalImageLoadError::UnsupportedFormat)?;
-    let path = checked_descendant_path(parent, relative)?;
-    let canonical_parent =
-        std::fs::canonicalize(parent).map_err(|error| LocalImageLoadError::Io {
-            stage: "canonicalize document directory",
-            kind: error.kind(),
-        })?;
-    let canonical_path = std::fs::canonicalize(&path).map_err(|error| LocalImageLoadError::Io {
-        stage: "canonicalize target",
-        kind: error.kind(),
-    })?;
-    if !canonical_path.starts_with(&canonical_parent) {
-        return Err(LocalImageLoadError::UnsafeDestination);
-    }
-    let metadata = std::fs::symlink_metadata(&path).map_err(|error| LocalImageLoadError::Io {
-        stage: "metadata",
-        kind: error.kind(),
-    })?;
-    if metadata.file_type().is_symlink() {
-        return Err(LocalImageLoadError::SymbolicLink);
-    }
-    if !metadata.is_file() {
-        return Err(LocalImageLoadError::NotRegularFile);
-    }
+    let (path, _, metadata) = resolve_local_image_file_blocking(document_path, destination)?;
     if metadata.len() > MAX_LOCAL_IMAGE_BYTES {
         return Err(LocalImageLoadError::TooLarge {
             actual_bytes: metadata.len(),
@@ -291,6 +244,81 @@ pub fn load_local_image_blocking(
         image,
         source_path: path,
     })
+}
+
+/// Resolves a Preview image destination without reading or decoding its bytes.
+///
+/// This is blocking filesystem work. It shares the loader's containment and
+/// symlink policy so a Finder reveal cannot escape through a path the Preview
+/// itself would reject. Decode format and byte-size limits do not prevent an
+/// otherwise valid local resource from being revealed.
+pub fn resolve_local_image_path_blocking(
+    document_path: &Path,
+    destination: &str,
+) -> Result<PathBuf, LocalImageLoadError> {
+    resolve_local_image_file_blocking(document_path, destination)
+        .map(|(_, canonical_path, _)| canonical_path)
+}
+
+fn resolve_local_image_file_blocking(
+    document_path: &Path,
+    destination: &str,
+) -> Result<(PathBuf, PathBuf, std::fs::Metadata), LocalImageLoadError> {
+    let relative = validated_local_image_destination(destination)?;
+    let parent = document_path
+        .parent()
+        .ok_or(LocalImageLoadError::MissingDocumentDirectory)?;
+    let path = checked_descendant_path(parent, relative)?;
+    let canonical_parent =
+        std::fs::canonicalize(parent).map_err(|error| LocalImageLoadError::Io {
+            stage: "canonicalize document directory",
+            kind: error.kind(),
+        })?;
+    let canonical_path = std::fs::canonicalize(&path).map_err(|error| LocalImageLoadError::Io {
+        stage: "canonicalize target",
+        kind: error.kind(),
+    })?;
+    if !canonical_path.starts_with(&canonical_parent) {
+        return Err(LocalImageLoadError::UnsafeDestination);
+    }
+    let metadata = std::fs::symlink_metadata(&path).map_err(|error| LocalImageLoadError::Io {
+        stage: "metadata",
+        kind: error.kind(),
+    })?;
+    if metadata.file_type().is_symlink() {
+        return Err(LocalImageLoadError::SymbolicLink);
+    }
+    if !metadata.is_file() {
+        return Err(LocalImageLoadError::NotRegularFile);
+    }
+    Ok((path, canonical_path, metadata))
+}
+
+fn validated_local_image_destination(destination: &str) -> Result<&Path, LocalImageLoadError> {
+    let path_part = match destination.split(['?', '#']).next() {
+        Some(path_part) => path_part,
+        None => return Err(LocalImageLoadError::EmptyDestination),
+    };
+    if path_part.is_empty() {
+        return Err(LocalImageLoadError::EmptyDestination);
+    }
+    let relative = Path::new(path_part);
+    if relative.is_absolute()
+        || path_part.starts_with("//")
+        || path_part.starts_with('\\')
+        || path_part.contains(':')
+        || path_part.trim() != path_part
+        || path_part.chars().any(char::is_control)
+        || relative.components().any(|component| {
+            matches!(
+                component,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        })
+    {
+        return Err(LocalImageLoadError::UnsafeDestination);
+    }
+    Ok(relative)
 }
 
 fn checked_descendant_path(parent: &Path, relative: &Path) -> Result<PathBuf, LocalImageLoadError> {
@@ -746,6 +774,15 @@ impl LocalImageLoadCoordinator {
         self.in_flight.retain(|key, _| key.session_id != session_id);
     }
 
+    /// Invalidates in-flight resources after the backing document path changes.
+    ///
+    /// Unlike [`Self::close`], this keeps the session eligible for fresh
+    /// requests. A completion holding an invalidated ticket is classified as
+    /// stale because its exact key is no longer current.
+    pub fn invalidate_session(&mut self, session_id: DocumentSessionId) {
+        self.in_flight.retain(|key, _| key.session_id != session_id);
+    }
+
     fn remove_current(&mut self, ticket: &LocalImageLoadTicket) {
         let key = LocalImageKey {
             session_id: ticket.session_id,
@@ -863,16 +900,26 @@ mod tests {
         let image_path = images.join("中文😀.PNG");
         let jpeg_path = images.join("photo.jpeg");
         let webp_path = images.join("photo.webp");
+        let reveal_only_path = images.join("reveal.gif");
         std::fs::write(&document, b"![alt](images/x.png)")?;
         std::fs::write(&image_path, valid_png())?;
         std::fs::write(&jpeg_path, decodable_jpeg())?;
         std::fs::write(&webp_path, valid_webp())?;
+        std::fs::write(&reveal_only_path, b"GIF89a")?;
 
         let loaded = load_local_image_blocking(&document, "images/中文😀.PNG#ignored")?;
         assert_eq!(loaded.source_path(), image_path);
         assert_eq!(loaded.image().frame_count(), 1);
         assert_eq!(loaded.image().size(0).width.0, 1);
         assert_eq!(loaded.image().size(0).height.0, 1);
+        assert_eq!(
+            resolve_local_image_path_blocking(&document, "images/reveal.gif")?,
+            std::fs::canonicalize(&reveal_only_path)?
+        );
+        assert!(matches!(
+            load_local_image_blocking(&document, "images/reveal.gif"),
+            Err(LocalImageLoadError::UnsupportedFormat)
+        ));
         let debug = format!("{loaded:?}");
         assert!(!debug.contains("137, 80, 78, 71"));
         for destination in ["images/photo.jpeg", "images/photo.webp"] {
@@ -1100,6 +1147,27 @@ mod tests {
             coordinator.accept(&ticket, Some(generation)),
             LocalImageLoadAcceptance::Duplicate
         );
+
+        let invalidated = match coordinator
+            .prepare(id, generation, 9)
+            .map_err(io::Error::other)?
+        {
+            LocalImageLoadPreparation::Spawn(ticket) => ticket,
+            LocalImageLoadPreparation::Coalesced(_) => {
+                panic!("new path-sensitive image request must spawn")
+            }
+        };
+        coordinator.invalidate_session(id);
+        assert_eq!(
+            coordinator.accept(&invalidated, Some(generation)),
+            LocalImageLoadAcceptance::StaleGeneration
+        );
+        assert!(matches!(
+            coordinator
+                .prepare(id, generation, 9)
+                .map_err(io::Error::other)?,
+            LocalImageLoadPreparation::Spawn(_)
+        ));
 
         let second = match coordinator
             .prepare(id, generation, 8)

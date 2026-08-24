@@ -35,10 +35,11 @@ gpui_platform = { git = "https://github.com/zed-industries/zed", features = ["fo
 ignore = { version = "=0.4.33", default-features = false }
 notify = { version = "=8.2.0", default-features = false, features = ["macos_fsevent"] }
 objc2 = { version = "=0.6.4", default-features = false, features = ["std"] }
-objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["NSAlert", "NSApplication", "NSButton", "NSControl", "NSResponder", "NSView"] }
-objc2-foundation = { version = "=0.3.2", default-features = false, features = ["NSString"] }
+objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["NSAlert", "NSApplication", "NSButton", "NSControl", "NSResponder", "NSView", "NSWorkspace"] }
+objc2-foundation = { version = "=0.3.2", default-features = false, features = ["NSString", "std"] }
 quickcheck = { version = "=1.1.0", default-features = false }
 ropey = { version = "=1.6.1", default-features = false, features = ["simd", "cr_lines"] }
+rustix = { version = "=1.1.4", default-features = false, features = ["fs"] }
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = "=1.0.151"
 sha2 = "=0.10.9"

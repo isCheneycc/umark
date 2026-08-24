@@ -2,30 +2,40 @@
 
 ## Current milestone
 
-M0 — Step 10D: Source / Preview Split Mode — **implementation and the complete
-automated gate pass; native/manual visual evidence remains pending**
+M0 — Step 10E: Workspace File Operations and Relative Markdown Navigation —
+**implementation and final exact-candidate automated gate pass; interactive
+native/manual evidence remains pending**
 
 ## Outcome
 
-> **Step 10D enables truthful Source, Preview, and Split document surfaces.
-> Split presents the existing Source Editor and Native Preview side by side
-> over the same sole `Entity<DocumentBuffer>` and analysis authority; mode,
-> divider, theme, tab, and narrow-window transitions do not rebuild any of
-> them. Per-tab ratios default to 50/50 and clamp to 0.25–0.75, while a pure
-> responsive planner temporarily falls back to the last focused pane when two
-> 240 px panes cannot fit, without overwriting the requested Split mode. Source input remains
-> independent of asynchronous parse work and Preview retains last-good content.
-> Outline activation reveals both sides, focuses Source, and preserves revision;
-> current-heading authority follows a tested focus policy. Application state V3
-> restores mode, ratio, independent scroll, directional selection, and Source
-> heading offsets without persisting Markdown or renderer payloads; V1/V2
-> migrate to Source defaults. Focused gates pass 149 Source Editor, 36 Preview,
-> and 159 UI tests; the full Workspace gate passes 755 unit tests plus one
-> doctest, warning-denied Rustdoc, and FFI F1 on arm64/macOS 14. Native visual
-> evidence remains pending in `STEP_10D_HANDOFF.md`. Bidirectional scroll sync and
-> WYSIWYG remain absent; controlled file operations are Step 10E.**
+> **Step 10E adds renderer-neutral background New Markdown File, New Folder,
+> Rename, and Move jobs with native path identity, strict Workspace containment,
+> atomic `create_new`, and exact Rustix 1.1.4 no-replace rename. Successful
+> file/directory path changes retarget open and descendant tabs, persistence,
+> watcher, Recovery, and path-only state while retaining the sole document,
+> editor, Preview, analysis, save point, dirty state, and Undo identity. Public
+> Foundation/AppKit adapters provide recoverable system Trash and Finder reveal
+> without private API or permanent-delete fallback. Preview relative Markdown
+> links now resolve in the background, open or focus Workspace/Loose tabs, and
+> reveal accepted heading anchors without network access or source rewriting.
+> Final gates pass 160 Workspace, 186 UI, and 31 macOS tests, 837 unit tests plus
+> one doctest across the Workspace, warning-denied Clippy/Rustdoc, exact locked
+> dependency checks, and FFI F1 (arm64, macOS minos 14.0). A clean public
+> macOS termination request also completed final flush and Cargo exited 0. The
+> 35 interactive native/manual checks remain pending; no such result is claimed
+> by automated suites. Cross-volume
+> Move, link rewriting, tree drag, batch Rename, permanent Delete, Git operations,
+> and Step 11 Rich Editor remain absent.**
 
 The prior milestone results remain accepted:
+
+- Step 10D provides truthful Source, Preview, and Split presentations over the
+  same document/editor/Preview/analysis identities, checked 25%–75% ratios,
+  narrow-window fallback without changing requested mode, dual Outline reveal,
+  and bounded Version 3 presentation restoration. Its final gate passed 755
+  unit tests plus one doctest, warning-denied Clippy/Rustdoc, dependency checks,
+  and FFI F1. Native/manual Split evidence remains pending in
+  `docs/STEP_10D_HANDOFF.md`.
 
 - Step 10C provides a renderer-neutral, generation-qualified native watcher
   over exact Notify 8.2.0/macOS FSEvents, background exact-revision probes,
@@ -162,6 +172,8 @@ verification** per the handoff.
 
 ## Baseline and locked environment
 
+- Step 10E baseline: `b4a0c4331a5734ace92c35abe5058c5dfb0ee8ee`.
+- Baseline subject: `feat(ui): add source preview split mode`.
 - Step 10D baseline: `c16b8636b7762f1ee5826da9fdc9ef92dbebe6ea`.
 - Baseline subject: `feat(workspace): add file watching and conflict handling`.
 - Step 10C baseline: `f878cb2cb904f2194a7dc5358d51395601600dff`.
@@ -224,6 +236,72 @@ verification** per the handoff.
 Release-sensitive builds continue to use the official rustup toolchain. The
 Homebrew Rust installation remains present but is not used to produce Umark
 release artifacts.
+
+## Step 10E Workspace file operations and relative links
+
+Workspace now owns typed, renderer/executor-neutral blocking jobs for New
+Markdown File, New Folder, Rename, and Move. Names remain `OsString`, identity
+remains `PathBuf`, and canonical parents/destinations must be existing
+directories inside the root. File creation atomically uses `create_new` and a
+checked Untitled sequence. Folder creation uses `create_dir` and creates no
+README.
+
+Rename/Move is a single no-overwrite operation through exact Rustix 1.1.4,
+default features off and only `fs`, using `renameat_with(..., NOREPLACE)`.
+Collision, root mutation, self-descendant directory move, and cross-volume
+Move are typed failures. There is no racy destination pre-check followed by an
+overwriting rename and no copy/remove fallback.
+
+The Shell owns a checked operation generation and preflights every open tab
+under the path. Opaque background authorizations bind the Workspace root,
+parent, and final no-follow device/inode/kind rather than trusting a pathname
+across a system dialog. Rename/Move suspend affected Autosave/watcher work
+before source capture; Move separately authorizes the selected destination.
+Every job revalidates its authorization immediately before mutation, so a
+same-path replacement is rejected. The Shell then retargets tab,
+persistence/file-revision context, path-only state, tree selection/expansion,
+watcher identity, and Recovery metadata on accepted completion. A directory
+operation updates all descendant tabs. DocumentBuffer, Source Editor, Preview,
+analysis owner, selection, Undo, dirty/save-point, and 10 MiB content identity
+remain unchanged. The operation never becomes document Undo and never rewrites
+Markdown links or images.
+
+File operations are mutually exclusive with Save As, pending/active close,
+conflict presentation, Workspace-root requests/external folder drops, and
+native termination review. Conflicts arriving during I/O are queued, while
+completion or cancellation rearms every eligible Autosave session. Rename,
+Move, and Save As invalidate path-sensitive Preview image work so stale old-
+parent resources cannot repopulate the retained Preview entity.
+
+The macOS boundary now wraps public Foundation system Trash and public AppKit
+Finder reveal. Trash never permanently deletes as a fallback and verifies
+source preservation on native failure. An open trashed file or descendant of a
+trashed directory stays open as `DeletedOnDisk`, retaining dirty content and
+Recovery. Trashing the root closes the Workspace model but retains tabs.
+Finder selects an existing item or its immediate existing directory parent.
+Trash preserves selected symlink identity: moving an alias does not mark the
+canonical target deleted, and dead alias-backed tab paths switch to the
+existing canonical target. Known deleted/inaccessible sessions are excluded
+from watcher replacement so sibling missing tabs cannot block Save As recovery.
+The Workspace root and Preview local-image resources both have reachable Finder
+integration; image reveal uses the same background containment/no-symlink path
+validation as Preview loading.
+
+Preview relative Markdown classification now enters a background Workspace
+resolver. It validates local-only syntax, joins and lexically normalizes
+against the current document parent, canonicalizes an existing Markdown file,
+and opens/focuses it as a Workspace or Loose tab. A fragment waits for accepted
+analysis and reveals the shared Source/Preview heading mapping; a missing
+anchor leaves the file open and reports a notice. Dangerous schemes, absolute
+and network paths, queries, missing/non-file/non-Markdown targets, and stale
+source generations or source canonical paths are rejected. No network request
+or automatic link rewrite is performed.
+
+Step 10E suites pass 160 `umark-workspace`, 186 `umark-ui`, and 31
+`umark-macos` tests. The complete exact-candidate gate passes 837 unit tests
+plus one doctest, warning-denied Clippy/Rustdoc, dependency checks, and FFI F1.
+Interactive native/manual scenarios remain explicitly pending in
+`docs/STEP_10E_HANDOFF.md`.
 
 ## Step 10D Source / Preview Split mode
 
@@ -485,8 +563,9 @@ The real Outline supports H1-H6 hierarchy, duplicate IDs, CJK/Emoji, current
 heading, and Source/Preview reveal without mode or revision changes. Link
 routing permits only validated HTTP/HTTPS/mailto through the macOS boundary;
 fragments remain internal, unsafe schemes are rejected, and relative Markdown
-stays a safe not-yet-opened class. Code copy uses GPUI's clipboard and logs no
-literal.
+was initially a safe not-yet-opened class. Step 10E now connects only that
+class to checked local document navigation. Code copy uses GPUI's clipboard
+and logs no literal.
 
 Local PNG, JPEG, and static WebP decode runs through the public locked GPUI
 path after background containment/symlink/ordinary-file/inode checks, a 32 MiB
@@ -1009,6 +1088,39 @@ changed.
 Step 10D adds no dependency or internal edge. Its final isolated FFI rebuild
 remains exactly F1, arm64, and macOS minos 14.0.
 
+Step 10E adds Rustix only to the Workspace application path and expands already
+locked public objc2 AppKit/Foundation features for Trash/Finder. Neither enters
+the `umark-ffi -> umark-markdown -> umark-document` path and no ABI changed.
+The isolated Step 10E FFI rebuild returned exactly `F1`: staticlib and Swift
+Probe are arm64, the Probe platform is macOS, and minos is 14.0.
+
+## Step 10E quality gate
+
+| Validation | Result |
+|---|---|
+| Focused `umark-workspace` suite | **160 passed, 0 failed** |
+| Focused `umark-ui` suite | **186 passed, 0 failed** |
+| Focused `umark-macos` suite | **31 passed, 0 failed** |
+| New/name/collision/containment operations | **Covered by focused tests** |
+| File/directory/subtree retarget and same-entity policy | **Covered by focused tests** |
+| Watcher/persistence/Recovery retarget | **Covered by focused tests** |
+| Trash/Finder typed planning and failure policy | **Covered by focused tests** |
+| Relative Workspace/Loose/CJK/Emoji/non-UTF-8 navigation | **Covered by focused tests** |
+| Fragment reveal / missing anchor | **Covered by focused tests** |
+| 10 MiB Rename/Move identity | **Covered by focused tests** |
+| Official rustup / GPUI revision / exact crate graph | **Passed** |
+| Workspace check / Rustfmt / all-target Clippy `-D warnings` | **Passed** |
+| Full Workspace tests | **837 unit + 1 doctest passed, 0 failed** |
+| Warning-denied Rustdoc | **Passed** |
+| FFI staticlib / Swift Probe | **F1; both arm64; Probe macOS minos 14.0** |
+| Clean native termination smoke | **Final flush completed; Cargo exit 0** |
+| 35 native/manual scenarios | **Needs user manual verification (pending)** |
+| `git diff --check` | **Passed** |
+
+Resolve the independent completion SHA after commit with
+`git log -1 --format=%H -- docs/STEP_10E_HANDOFF.md` and verify subject
+`feat(workspace): add file operations and Finder integration`.
+
 ## Step 10D quality gate
 
 | Validation | Result |
@@ -1117,6 +1229,11 @@ Step 10C commit is checked out.
 
 ## Documentation
 
+- Workspace file-operation contract: `docs/WORKSPACE_FILE_OPERATIONS.md`.
+- Relative Markdown navigation contract: `docs/RELATIVE_MARKDOWN_LINKS.md`.
+- Workspace file-operation architecture decision:
+  `docs/adr/028-workspace-file-operations.md`.
+- Step 10E handoff: `docs/STEP_10E_HANDOFF.md`.
 - Source / Preview Split contract: `docs/SPLIT_MODE.md`.
 - Source / Preview Split architecture decision:
   `docs/adr/027-source-preview-split-mode.md`.
@@ -1198,20 +1315,21 @@ Step 10C commit is checked out.
 
 ## Remaining scope boundary
 
-Step 10D adds Source / Preview Split and Version 3 presentation restoration but
-not bidirectional scroll synchronization, WYSIWYG Edit, inode-based external
-move tracking, a second realtime tree index, New File/Folder, Umark-controlled
-Rename/Move/Trash, expanded Finder operations, relative Markdown tab
-navigation, or Rich Editor. Workspace Restore V1 intentionally rejects
-non-UTF-8 paths during JSON serialization rather than writing lossy identity.
-Literal Dock-menu and full Light/Macchiato/Split visual acceptance remain
-user-manual, and Step 10C native watcher/conflict flows retain their recorded
-manual status.
+Step 10E adds controlled New File/Folder, Umark-initiated Rename/Move/Trash,
+Finder reveal, and relative Markdown tab/heading navigation. It does not add
+automatic link/image rewriting, tree drag, batch Rename, Git operations,
+cross-volume copy/remove, permanent Delete, inode-based external move tracking,
+a second realtime tree index, bidirectional scroll synchronization, WYSIWYG
+Edit, file associations, packaging, or Rich Editor. Workspace Restore V1
+intentionally rejects non-UTF-8 paths during JSON serialization rather than
+writing lossy identity. Literal Dock-menu and full Light/Macchiato/Split/file-
+operation visual acceptance remain user-manual, and Step 10C native
+watcher/conflict flows retain their recorded manual status.
 
 Earlier editor, parser, document, and disk limitations remain as recorded in
 their handoffs.
 
-**Steps 10A, 10B, and 10C have accepted independent commits. Step 10D
-implementation and focused tests are present; the complete gate and independent
-commit remain pending. Step 10E has not been entered; Step 11 remains outside
-the current scope.**
+**Steps 10A through 10E have accepted independent commits. Step 10E's
+implementation and complete exact-candidate automated gate pass; resolve its
+commit through `docs/STEP_10E_HANDOFF.md`. Step 11 has not been entered and
+remains outside the current scope.**

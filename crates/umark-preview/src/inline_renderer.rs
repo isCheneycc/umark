@@ -3,8 +3,9 @@
 use std::collections::HashMap;
 
 use gpui::{
-    AnyElement, FontWeight, Hsla, InteractiveElement as _, IntoElement as _, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, StyledImage as _, div, img, px,
+    AnyElement, FontWeight, Hsla, InteractiveElement as _, IntoElement as _, MouseButton,
+    ParentElement as _, StatefulInteractiveElement as _, Styled as _, StyledImage as _, div, img,
+    px,
 };
 use umark_render_model::{
     BreakText, PlainTextOptions, RawTextPolicy, RenderInline, RenderInlineKind, RenderNodeId,
@@ -190,6 +191,7 @@ fn render_inline(
             let label = image_state_label(&placeholder);
             let request_id = inline.id;
             let keyboard_request_id = inline.id;
+            let reveal_id = inline.id;
             if let PreviewImageLoadState::Loaded(image) = &placeholder.state {
                 return div()
                     .id(("preview-image", inline.id.get()))
@@ -198,6 +200,13 @@ fn render_inline(
                     .max_w(px(640.0))
                     .max_h(px(480.0))
                     .overflow_hidden()
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |preview, _, _, cx| {
+                            preview.request_image_reveal(reveal_id, cx);
+                            cx.stop_propagation();
+                        }),
+                    )
                     .child(
                         img(image.clone())
                             .max_w_full()
@@ -220,6 +229,13 @@ fn render_inline(
                 .cursor_pointer()
                 .focusable()
                 .tab_stop(true)
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |preview, _, _, cx| {
+                        preview.request_image_reveal(reveal_id, cx);
+                        cx.stop_propagation();
+                    }),
+                )
                 .on_click(cx.listener(move |preview, _, _, cx| {
                     preview.request_image_resource(request_id, cx);
                 }))

@@ -171,6 +171,27 @@ pub struct DocumentTabHandlers {
     pub close_others: TabMenuHandler,
     /// Closes tabs to this tab's right.
     pub close_right: TabMenuHandler,
+    /// Saves this tab through the normal exact-revision lane.
+    pub save: TabMenuHandler,
+    /// Opens Save As for this tab.
+    pub save_as: TabMenuHandler,
+    /// Reveals this tab's backing path in Finder.
+    pub reveal: TabMenuHandler,
+    /// Requests a confirmed move of this tab's backing file to Trash.
+    pub trash: TabMenuHandler,
+}
+
+/// One tab's visual and file-operation availability state.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DocumentTabState {
+    /// Whether this tab owns the visible document surface.
+    pub active: bool,
+    /// Honest persistence/load indicator.
+    pub visual: DocumentTabVisualState,
+    /// Whether the document is Ready and can accept save operations.
+    pub operations_enabled: bool,
+    /// Whether the tab has a real filesystem path.
+    pub file_backed: bool,
 }
 
 /// Renders the single non-file tab representing the active shell surface.
@@ -212,8 +233,7 @@ pub fn render_document_tab(
     element_id: SharedString,
     title: SharedString,
     full_path: SharedString,
-    active: bool,
-    visual_state: DocumentTabVisualState,
+    state: DocumentTabState,
     palette: &ShellPalette,
     handlers: DocumentTabHandlers,
 ) -> AnyElement {
@@ -225,8 +245,12 @@ pub fn render_document_tab(
     let close_menu = handlers.close_from_menu.clone();
     let close_others = handlers.close_others.clone();
     let close_right = handlers.close_right.clone();
+    let save = handlers.save.clone();
+    let save_as = handlers.save_as.clone();
+    let reveal = handlers.reveal.clone();
+    let trash = handlers.trash.clone();
     let tooltip_path = full_path.clone();
-    let status = visual_state.presentation();
+    let status = state.visual.presentation();
 
     h_flex()
         .id(element_id)
@@ -239,12 +263,12 @@ pub fn render_document_tab(
         .px_3()
         .border_r_1()
         .border_color(palette.border_subtle)
-        .bg(if active {
+        .bg(if state.active {
             palette.content_background
         } else {
             palette.titlebar_background
         })
-        .text_color(if active {
+        .text_color(if state.active {
             palette.text_primary
         } else {
             palette.text_secondary
@@ -261,7 +285,33 @@ pub fn render_document_tab(
             let close_menu = close_menu.clone();
             let close_others = close_others.clone();
             let close_right = close_right.clone();
-            menu.item(PopupMenuItem::new("Close").on_click(move |_, window, cx| {
+            let save = save.clone();
+            let save_as = save_as.clone();
+            let reveal = reveal.clone();
+            let trash = trash.clone();
+            menu.item(
+                PopupMenuItem::new("Save")
+                    .disabled(!state.operations_enabled)
+                    .on_click(move |_, window, cx| save(window, cx)),
+            )
+            .item(
+                PopupMenuItem::new("Save As…")
+                    .disabled(!state.operations_enabled)
+                    .on_click(move |_, window, cx| save_as(window, cx)),
+            )
+            .item(PopupMenuItem::separator())
+            .item(
+                PopupMenuItem::new("Reveal in Finder")
+                    .disabled(!state.operations_enabled || !state.file_backed)
+                    .on_click(move |_, window, cx| reveal(window, cx)),
+            )
+            .item(
+                PopupMenuItem::new("Move to Trash…")
+                    .disabled(!state.operations_enabled || !state.file_backed)
+                    .on_click(move |_, window, cx| trash(window, cx)),
+            )
+            .item(PopupMenuItem::separator())
+            .item(PopupMenuItem::new("Close").on_click(move |_, window, cx| {
                 close_menu(window, cx);
             }))
             .item(
@@ -291,7 +341,7 @@ pub fn render_document_tab(
                     .id(status_id)
                     .flex_none()
                     .text_xs()
-                    .text_color(match visual_state {
+                    .text_color(match state.visual {
                         DocumentTabVisualState::Dirty => palette.accent,
                         DocumentTabVisualState::SaveFailed
                         | DocumentTabVisualState::Conflict

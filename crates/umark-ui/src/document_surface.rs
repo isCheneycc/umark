@@ -7,7 +7,7 @@ use gpui::{
     StyledImage as _, Window, div, img, px,
 };
 use gpui_component::{
-    StyledExt as _,
+    Disableable as _, StyledExt as _,
     button::{Button, ButtonVariants as _},
     h_flex, v_flex,
 };
@@ -240,6 +240,7 @@ pub fn render_document_error_surface(
     file_name: SharedString,
     message: SharedString,
     palette: &ShellPalette,
+    retry_enabled: bool,
     on_retry: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     on_close: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
@@ -267,6 +268,7 @@ pub fn render_document_error_surface(
                     Button::new("failed-document-retry")
                         .primary()
                         .label("Retry")
+                        .disabled(!retry_enabled)
                         .on_click(on_retry),
                 )
                 .child(

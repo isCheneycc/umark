@@ -31,6 +31,18 @@ actions!(
         OpenFile,
         /// Creates a first-class pathless Markdown document.
         NewDocument,
+        /// Creates a Markdown file inside the current Workspace.
+        NewWorkspaceMarkdownFile,
+        /// Creates a directory inside the current Workspace.
+        NewWorkspaceFolder,
+        /// Renames the selected Workspace entry without rewriting links.
+        RenameWorkspaceEntry,
+        /// Moves the selected Workspace entry to another Workspace directory.
+        MoveWorkspaceEntry,
+        /// Moves the selected Workspace entry to the system Trash.
+        MoveWorkspaceEntryToTrash,
+        /// Moves the active file-backed document to the system Trash.
+        MoveActiveDocumentToTrash,
         /// Replaces the current workspace root using the system folder panel.
         OpenFolder,
         /// Saves the active document through its persistence coordinator.
@@ -51,6 +63,8 @@ actions!(
         RefreshWorkspace,
         /// Reveals the active UTF-8 path in Finder when supported.
         RevealInFinder,
+        /// Reveals the selected Workspace entry in Finder.
+        RevealWorkspaceEntryInFinder,
         /// Opens or toggles the selected real workspace-tree entry.
         OpenSelectedWorkspaceEntry,
         /// Cycles the built-in theme preference in debug builds.

@@ -124,6 +124,16 @@ pub enum DocumentSaveError {
         session_id: DocumentSessionId,
     },
 
+    /// A Umark-initiated rename or move cannot retarget a session while a save
+    /// or another terminal persistence state owns its current path.
+    #[error(
+        "document session {session_id:?} cannot retarget after a file operation from its current persistence state"
+    )]
+    FileOperationRetargetBlocked {
+        /// Affected process-local session.
+        session_id: DocumentSessionId,
+    },
+
     /// An in-sync acknowledgement did not match the session's exact known
     /// disk identity and therefore cannot clear conflict state.
     #[error(
@@ -997,6 +1007,16 @@ impl DocumentPersistenceSession {
         self.target.as_deref()
     }
 
+    /// Reports whether this session owns an active or queued immutable save.
+    ///
+    /// Application-level filesystem operations use this as a mutual-exclusion
+    /// boundary: a Workspace rename, move, create, or Trash operation must not
+    /// begin while any document save can still commit against the old tree.
+    #[must_use]
+    pub const fn has_pending_save_work(&self) -> bool {
+        self.coordinator.has_in_flight_job() || self.coordinator.has_pending_latest()
+    }
+
     /// Reports whether this session still has no chosen file path.
     #[must_use]
     pub const fn is_untitled(&self) -> bool {
@@ -1007,6 +1027,57 @@ impl DocumentPersistenceSession {
     #[must_use]
     pub const fn file_revision(&self) -> Option<FileRevision> {
         self.file_revision
+    }
+
+    /// Verifies that path identity may be changed after a Umark-initiated
+    /// rename or move without disturbing persistence state.
+    ///
+    /// Callers use this before starting blocking filesystem work. A successful
+    /// preflight remains valid while the caller prevents new saves and defers
+    /// watcher reconciliation for this session.
+    ///
+    /// # Errors
+    ///
+    /// Rejects pathless, closed, saving, failed, durability-uncertain,
+    /// conflicting, or externally unresolved sessions.
+    pub fn preflight_file_operation_retarget(&self) -> Result<(), DocumentSaveError> {
+        if self.target.is_none()
+            || self.external_file_state != ExternalFileState::InSync
+            || !matches!(
+                self.state,
+                DocumentPersistenceState::Clean | DocumentPersistenceState::Dirty
+            )
+            || self.coordinator.has_in_flight_job()
+            || self.coordinator.has_pending_latest()
+        {
+            return Err(DocumentSaveError::FileOperationRetargetBlocked {
+                session_id: self.session_id,
+            });
+        }
+        Ok(())
+    }
+
+    /// Retargets an existing file-backed session after a successful
+    /// Umark-initiated same-volume rename or move.
+    ///
+    /// This changes only path identity. The exact content revision, dirty
+    /// state, save point, document/Undo state, and Recovery slot remain
+    /// untouched. Callers must complete the filesystem operation first and
+    /// must preflight every affected session before starting it so this
+    /// infallible-looking commit lane cannot partially update a subtree.
+    ///
+    /// # Errors
+    ///
+    /// Rejects Untitled, closed, saving, failed, durability-uncertain,
+    /// conflicting, or externally unresolved sessions without changing the
+    /// current target.
+    pub fn retarget_after_file_operation(
+        &mut self,
+        target: PathBuf,
+    ) -> Result<(), DocumentSaveError> {
+        self.preflight_file_operation_retarget()?;
+        self.target = Some(target);
+        Ok(())
     }
 
     /// Returns the exact disk-facing state last accepted from the watcher path.
@@ -1314,6 +1385,62 @@ mod tests {
         assert!(session.document_dirty());
         session.set_document_dirty(false);
         assert!(matches!(session.state(), DocumentPersistenceState::Clean));
+        Ok(())
+    }
+
+    #[test]
+    fn file_operation_retarget_preserves_revision_and_clean_or_dirty_state()
+    -> Result<(), Box<dyn Error>> {
+        let revision = FileRevision::new(FileContentHash::from_bytes([9; 32]), 12);
+        let first = PathBuf::from("/tmp/umark-retarget-before.md");
+        let second = PathBuf::from("/tmp/umark-retarget-after.md");
+        let third = PathBuf::from("/tmp/umark-retarget-dirty.md");
+        let mut session =
+            DocumentPersistenceSession::for_loaded_file(session_id(40)?, first, revision)?;
+
+        session.preflight_file_operation_retarget()?;
+        session.retarget_after_file_operation(second.clone())?;
+        assert_eq!(session.target(), Some(second.as_path()));
+        assert_eq!(session.file_revision(), Some(revision));
+        assert!(matches!(session.state(), DocumentPersistenceState::Clean));
+
+        session.set_document_dirty(true);
+        session.preflight_file_operation_retarget()?;
+        session.retarget_after_file_operation(third.clone())?;
+        assert_eq!(session.target(), Some(third.as_path()));
+        assert_eq!(session.file_revision(), Some(revision));
+        assert!(matches!(session.state(), DocumentPersistenceState::Dirty));
+        assert!(session.document_dirty());
+        Ok(())
+    }
+
+    #[test]
+    fn file_operation_retarget_rejects_save_and_external_uncertainty() -> Result<(), Box<dyn Error>>
+    {
+        let path = scratch_path("retarget-blocked.md");
+        fs::write(&path, "base")?;
+        let loaded = load_utf8_file_blocking(&path)?;
+        let (mut buffer, revision) = loaded.into_parts();
+        let mut saving =
+            DocumentPersistenceSession::for_loaded_file(session_id(41)?, path.clone(), revision)?;
+        replace_all(&mut buffer, "candidate")?;
+        saving.set_document_dirty(true);
+        let (snapshot, point) = save_pair(&mut buffer)?;
+        let _job = spawned(saving.prepare_save(snapshot, point)?)?;
+        assert!(matches!(
+            saving.preflight_file_operation_retarget(),
+            Err(DocumentSaveError::FileOperationRetargetBlocked { .. })
+        ));
+
+        let mut conflicted =
+            DocumentPersistenceSession::for_loaded_file(session_id(42)?, path.clone(), revision)?;
+        conflicted.mark_external_state(ExternalFileState::DeletedOnDisk)?;
+        assert!(matches!(
+            conflicted.retarget_after_file_operation(PathBuf::from("/tmp/new-target.md")),
+            Err(DocumentSaveError::FileOperationRetargetBlocked { .. })
+        ));
+        assert_eq!(conflicted.target(), Some(path.as_path()));
+        fs::remove_file(path)?;
         Ok(())
     }
 

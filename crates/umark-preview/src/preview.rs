@@ -77,6 +77,13 @@ pub enum PreviewEvent {
         /// Unresolved destination from the render model.
         destination: String,
     },
+    /// A secondary click asks the application to reveal a local image path.
+    ImageRevealRequested {
+        /// Image inline identity.
+        node_id: RenderNodeId,
+        /// Unresolved destination from the render model.
+        destination: String,
+    },
     /// The renderer-neutral preview scroll position changed.
     ///
     /// The event carries no geometry. Consumers can capture the current value
@@ -490,6 +497,43 @@ impl NativePreview {
         });
         cx.notify();
         true
+    }
+
+    /// Emits a renderer-neutral request to reveal one image resource.
+    ///
+    /// Preview retains no filesystem capability. The application layer must
+    /// resolve this destination against the current, generation-checked
+    /// document path before invoking a platform integration.
+    pub fn request_image_reveal(&mut self, node_id: RenderNodeId, cx: &mut Context<Self>) -> bool {
+        let Some(destination) = self.document_state.image_destination(node_id) else {
+            return false;
+        };
+        cx.emit(PreviewEvent::ImageRevealRequested {
+            node_id,
+            destination: destination.to_owned(),
+        });
+        true
+    }
+
+    /// Clears path-sensitive image requests and decoded resources in place.
+    ///
+    /// This preserves the Preview entity and scroll state while forcing
+    /// visible images to be requested again after their source document moves.
+    pub fn invalidate_image_resources(&mut self, cx: &mut Context<Self>) -> bool {
+        let changed = !self.image_states.is_empty()
+            || !self.image_pixels.is_empty()
+            || self.cached_image_pixels != 0
+            || self.last_image_resource_diagnostic.is_some();
+        self.image_states.clear();
+        self.image_pixels.clear();
+        self.cached_image_pixels = 0;
+        self.last_image_resource_diagnostic = None;
+        for top_level_index in self.document_state.image_top_levels.values().copied() {
+            self.list_state
+                .remeasure_items(top_level_index..top_level_index.saturating_add(1));
+        }
+        cx.notify();
+        changed
     }
 
     /// Installs validated local image bytes supplied by the application layer.
@@ -1387,6 +1431,7 @@ mod tests {
             preview.copy_code_requested("x\0😀".to_owned(), cx);
             assert!(preview.request_image_resource(id(2), cx));
             assert!(!preview.request_image_resource(id(2), cx));
+            assert!(preview.request_image_reveal(id(2), cx));
         });
 
         let heading_document = Arc::new(RenderDocument::new(
@@ -1413,6 +1458,10 @@ mod tests {
                 PreviewEvent::LinkActivated(link),
                 PreviewEvent::CopyCodeRequested("x\0😀".to_owned()),
                 PreviewEvent::ImageResourceRequested {
+                    node_id: id(2),
+                    destination: "photo.png".to_owned(),
+                },
+                PreviewEvent::ImageRevealRequested {
                     node_id: id(2),
                     destination: "photo.png".to_owned(),
                 },
@@ -1460,6 +1509,53 @@ mod tests {
                 node_id: id(2),
                 destination: "photo.png".to_owned(),
             }]
+        );
+    }
+
+    #[gpui::test]
+    fn path_retarget_invalidation_preserves_entity_and_reissues_visible_images(
+        cx: &mut TestAppContext,
+    ) {
+        let document = Arc::new(RenderDocument::new(
+            RenderDocumentMetadata::default(),
+            vec![RenderBlock {
+                id: id(1),
+                kind: RenderBlockKind::Paragraph(ParagraphBlock {
+                    inlines: vec![RenderInline {
+                        id: id(2),
+                        kind: RenderInlineKind::Image(ImageInline {
+                            destination: "photo.png".to_owned(),
+                            title: String::new(),
+                            alt: vec![text(3, "Photo")],
+                        }),
+                    }],
+                }),
+            }],
+        ));
+        let preview = cx.new(|cx| NativePreview::new(document, umark_light(), cx));
+        let received = Rc::new(RefCell::new(Vec::new()));
+        preview.update(cx, {
+            let received = Rc::clone(&received);
+            |preview, cx| {
+                cx.subscribe(&cx.entity(), move |_, _, event: &PreviewEvent, _| {
+                    if let PreviewEvent::ImageResourceRequested { node_id, .. } = event {
+                        received.borrow_mut().push(*node_id);
+                    }
+                })
+                .detach();
+                preview.request_images_for_top_level(0, cx);
+                assert!(preview.invalidate_image_resources(cx));
+                preview.request_images_for_top_level(0, cx);
+            }
+        });
+        assert_eq!(received.borrow().as_slice(), [id(2), id(2)]);
+        assert_eq!(
+            preview.read_with(cx, |preview, _| preview.image_resource_usage()),
+            PreviewImageResourceUsage {
+                loading_count: 1,
+                cached_count: 0,
+                cached_pixels: 0,
+            }
         );
     }
 

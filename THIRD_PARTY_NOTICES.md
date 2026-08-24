@@ -33,14 +33,20 @@ Step 10A-R makes the already locked `objc2` 0.6.4,
 `objc2-app-kit` 0.3.2, `objc2-foundation` 0.3.2, and `dispatch2` 0.3.1
 packages direct macOS-only dependencies of `umark-macos`. They implement the
 public AppKit cancellable-termination protocol, its native confirmation alert,
-and next-main-queue-turn dispatch. Their package identities and transitive
-versions were already present through the locked GPUI macOS backend.
+next-main-queue-turn dispatch, public Foundation system Trash, and public
+AppKit Finder reveal. Their package identities and transitive versions were
+already present through the locked GPUI macOS backend.
 
 Step 10C adds `notify` 8.2.0 as an exact direct production dependency of
 `umark-workspace`, with default features disabled and only `macos_fsevent`
 enabled. The selected macOS backend reuses locked `fsevent-sys` 4.1.0 and adds
 `notify-types` 2.1.0 alongside the older versions already used by upstream
 GPUI dependencies. No Tokio, async-std, or async debouncer is selected.
+
+Step 10E makes the already locked `rustix` 1.1.4 package a direct production
+dependency of `umark-workspace`, with default features disabled and only `fs`
+enabled. Its safe macOS no-replace rename wrapper prevents Rename/Move from
+overwriting a destination created concurrently.
 
 Step 4C adds `quickcheck` 1.1.0 only as a development dependency of
 `umark-document`, with default features disabled. It is used by tests and is
@@ -84,6 +90,38 @@ The complete Creative Commons CC0 1.0 Universal legal code distributed
 upstream as `LICENSE-CC0` remains authoritative. CC0 imposes no attribution
 notice requirement; this inventory retains the exact package identity, SPDX
 expression, checksum, and source so the shipped dependency remains auditable.
+
+## rustix 1.1.4
+
+- Package: `rustix`
+- Version: `1.1.4`
+- Role: stable no-follow directory-handle operations and atomic no-replace
+  Rename/Move in `umark-workspace`
+- Default features: disabled
+- Enabled feature: `fs`
+- Source: `https://crates.io/crates/rustix/1.1.4`
+- Repository: `https://github.com/bytecodealliance/rustix`
+- Authors: Dan Gohman and Jakub Konka
+- SPDX license expression: `Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT`
+- Selected license: `MIT`
+- Rust version: `1.63`
+- Cargo checksum: `b6fe4565b9518b83ef4f91bb47ce29620ca828bd32cb7e408f0062e9930ba190`
+
+Umark enables only the filesystem API. It opens the canonical Workspace root
+and descendants component-by-component with stable `openat` descriptors and
+no symlink following, uses relative `openat`/`mkdirat` for creation, and calls
+`renameat_with(RenameFlags::NOREPLACE)` for Rename/Move; on macOS the latter
+uses public `renameatx_np(RENAME_EXCL)`. Device/inode checks bind the selected
+root and post-commit destination identity. There is no preflight-plus-
+overwrite fallback and no copy-and-remove cross-volume behavior. The package
+and its selected macOS support crates were already present in the locked
+dependency graph before Step 10E, so this direct use adds no new package
+identity.
+
+Umark distributes Rustix under the MIT option. The complete standard MIT text
+reproduced later in this notice applies; upstream `COPYRIGHT`, `LICENSE-MIT`,
+`LICENSE-APACHE`, and `LICENSE-Apache-2.0_WITH_LLVM-exception` remain
+authoritative.
 
 ## notify-types 2.1.0
 
@@ -192,10 +230,11 @@ method swizzle, or private AppKit API is used.
 
 - Package: `objc2-app-kit`
 - Version: `0.3.2`
-- Role: typed `NSApplication`, termination reply, and `NSAlert` APIs
+- Role: typed `NSApplication`, termination reply, `NSAlert`, and public Finder
+  reveal APIs
 - Default features: disabled
 - Enabled features: `NSAlert`, `NSApplication`, `NSButton`, `NSControl`,
-  `NSResponder`, `NSView`
+  `NSResponder`, `NSView`, `NSWorkspace`
 - Source: `https://crates.io/crates/objc2-app-kit/0.3.2`
 - Repository: `https://github.com/madsmtm/objc2`
 - SPDX license expression: `Zlib OR Apache-2.0 OR MIT`
@@ -204,23 +243,26 @@ method swizzle, or private AppKit API is used.
 
 The binding supplies named `NSTerminateCancel`, `NSTerminateNow`, and
 `NSTerminateLater` equivalents and named native-alert responses, so raw AppKit
-integer constants do not enter Umark application policy.
+integer constants do not enter Umark application policy. Step 10E also uses
+the public `NSWorkspace` selection API; no private Finder integration is used.
 
 ## objc2-foundation 0.3.2
 
 - Package: `objc2-foundation`
 - Version: `0.3.2`
-- Role: bounded native alert strings in the macOS adapter
+- Role: bounded native strings and public file-manager/file-URL types in the
+  macOS adapter
 - Default features: disabled
-- Enabled feature: `NSString`
+- Enabled features: `NSString`, `std`
 - Source: `https://crates.io/crates/objc2-foundation/0.3.2`
 - Repository: `https://github.com/madsmtm/objc2`
 - SPDX license expression: `MIT`
 - Selected license: `MIT`
 - Cargo checksum: `e3e0adef53c21f888deb4fa59fc59f7eb17404926ee8a6f59f5df0fd7f9f3272`
 
-Only alert message, informative text, and button labels cross this boundary.
-Document contents never enter an `NSString` through the termination bridge.
+Alert message, informative text, button labels, and filesystem paths for
+system Trash/Finder integration cross this boundary. Document contents never
+enter an `NSString` through these adapters.
 
 ## dispatch2 0.3.1
 

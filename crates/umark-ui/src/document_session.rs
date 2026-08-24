@@ -299,6 +299,9 @@ impl DocumentLoadCoordinator {
 pub enum DocumentOpenErrorKind {
     /// The selected file disappeared before or during loading.
     NotFound,
+    /// The selected item was explicitly moved to the macOS Trash before its
+    /// document bytes became Ready.
+    MovedToTrash,
     /// The process cannot read the selected file.
     PermissionDenied,
     /// The file is not valid UTF-8.
@@ -415,6 +418,12 @@ impl DocumentOpenErrorView {
         self.kind
     }
 
+    /// Returns whether retrying the same disk path can be offered safely.
+    #[must_use]
+    pub const fn is_retryable(&self) -> bool {
+        !matches!(self.kind, DocumentOpenErrorKind::MovedToTrash)
+    }
+
     /// Returns the affected lossless path, when known.
     #[must_use]
     pub fn path(&self) -> Option<&Path> {
@@ -426,6 +435,9 @@ impl DocumentOpenErrorView {
     pub const fn message(&self) -> &'static str {
         match self.kind {
             DocumentOpenErrorKind::NotFound => "The file no longer exists.",
+            DocumentOpenErrorKind::MovedToTrash => {
+                "The file was moved to Trash before it finished opening."
+            }
             DocumentOpenErrorKind::PermissionDenied => {
                 "Umark does not have permission to read this file."
             }
@@ -961,6 +973,27 @@ impl UiDocumentSession {
         }
         self.load_state = DocumentLoadState::Failed { generation, error };
         SessionTransition::Applied
+    }
+
+    /// Converts an unaccepted loading/error surface into a terminal Trash
+    /// presentation while retaining its tab descriptor.
+    ///
+    /// Returns `false` for a Ready document, whose persistence layer must
+    /// instead record `DeletedOnDisk` while preserving accepted bytes.
+    pub(crate) fn fail_unready_after_trash(&mut self) -> bool {
+        let generation = match &self.load_state {
+            DocumentLoadState::Loading(ticket) => ticket.generation(),
+            DocumentLoadState::Failed { generation, .. } => *generation,
+            DocumentLoadState::Ready { .. } => return false,
+        };
+        self.load_state = DocumentLoadState::Failed {
+            generation,
+            error: DocumentOpenErrorView::new(
+                DocumentOpenErrorKind::MovedToTrash,
+                self.descriptor.path().map(Path::to_path_buf),
+            ),
+        };
+        true
     }
 
     fn is_loading_generation(&self, generation: DocumentLoadGeneration) -> bool {

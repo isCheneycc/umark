@@ -2,9 +2,11 @@ use gpui::{App, Menu, MenuItem, OsAction};
 use umark_ui::shell::SafeTerminationAvailability;
 use umark_ui::{
     actions::{
-        CloseCurrentTab, CloseOtherTabs, CloseTabsToRight, NewDocument, OpenAbout, OpenFile,
-        OpenFolder, OpenSettings, QuitUmark, RefreshWorkspace, RevealInFinder, SaveDocument,
-        SaveDocumentAs, ShowWelcome, ToggleFileSidebar, ToggleOutlineSidebar,
+        CloseCurrentTab, CloseOtherTabs, CloseTabsToRight, MoveActiveDocumentToTrash,
+        MoveWorkspaceEntry, MoveWorkspaceEntryToTrash, NewDocument, NewWorkspaceFolder,
+        NewWorkspaceMarkdownFile, OpenAbout, OpenFile, OpenFolder, OpenSettings, QuitUmark,
+        RefreshWorkspace, RenameWorkspaceEntry, RevealInFinder, RevealWorkspaceEntryInFinder,
+        SaveDocument, SaveDocumentAs, ShowWelcome, ToggleFileSidebar, ToggleOutlineSidebar,
     },
     shell::{
         MenuCopy, MenuCut, MenuFind, MenuFindNext, MenuFindPrevious, MenuPaste, MenuRedo,
@@ -56,6 +58,8 @@ pub fn run() {
             ]),
             Menu::new("File").items([
                 MenuItem::action("New Document", NewDocument),
+                MenuItem::action("New Markdown File in Workspace…", NewWorkspaceMarkdownFile),
+                MenuItem::action("New Folder in Workspace…", NewWorkspaceFolder),
                 MenuItem::separator(),
                 MenuItem::action("Open File…", OpenFile),
                 MenuItem::action("Open Folder…", OpenFolder),
@@ -65,6 +69,12 @@ pub fn run() {
                 MenuItem::separator(),
                 MenuItem::action("Refresh Workspace", RefreshWorkspace),
                 MenuItem::action("Reveal in Finder", RevealInFinder),
+                MenuItem::action("Reveal Selected Workspace Entry", RevealWorkspaceEntryInFinder),
+                MenuItem::separator(),
+                MenuItem::action("Rename Selected Workspace Entry…", RenameWorkspaceEntry),
+                MenuItem::action("Move Selected Workspace Entry…", MoveWorkspaceEntry),
+                MenuItem::action("Move Selected Workspace Entry to Trash…", MoveWorkspaceEntryToTrash),
+                MenuItem::action("Move Active Document to Trash…", MoveActiveDocumentToTrash),
                 MenuItem::separator(),
                 MenuItem::action("Close Tab", CloseCurrentTab),
                 MenuItem::action("Close Other Tabs", CloseOtherTabs),

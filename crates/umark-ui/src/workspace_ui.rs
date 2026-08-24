@@ -153,10 +153,50 @@ impl WorkspaceUiModel {
         Ok(())
     }
 
+    /// Selects a current tree node by its lossless path identity.
+    ///
+    /// This is the safe handoff for a context menu rendered before a later
+    /// background tree refresh. A stale path is rejected without falling back
+    /// to the mutable prior selection or a reused process-local node ID.
+    pub fn select_path(&mut self, path: &Path) -> Result<TreeNodeId, WorkspaceUiError> {
+        let tree = self.tree.as_ref().ok_or(WorkspaceUiError::TreeNotReady)?;
+        let node = tree
+            .node_for_path(path)
+            .ok_or_else(|| WorkspaceUiError::UnknownPath {
+                path: path.to_path_buf(),
+            })?;
+        let id = node.id;
+        self.selected_path = Some(node.path.clone());
+        self.selected_id = Some(id);
+        Ok(id)
+    }
+
     /// Clears tree selection without changing expansion.
     pub fn clear_selection(&mut self) {
         self.selected_path = None;
         self.selected_id = None;
+    }
+
+    /// Retargets path-based selection and expansion after an accepted
+    /// workspace rename or move while retaining the currently rendered tree
+    /// until the replacement background scan arrives.
+    ///
+    /// Process-local node IDs are deliberately left untouched during the
+    /// short scan interval. [`Self::apply_tree`] remaps the updated path facts
+    /// onto the replacement tree and discards paths that no longer exist.
+    pub fn retarget_paths_after_file_operation(&mut self, source: &Path, destination: &Path) {
+        self.expanded_paths = self
+            .expanded_paths
+            .iter()
+            .map(|path| {
+                retarget_path_prefix(path, source, destination).unwrap_or_else(|| path.clone())
+            })
+            .collect();
+        if let Some(selected) = self.selected_path.as_mut()
+            && let Some(retargeted) = retarget_path_prefix(selected, source, destination)
+        {
+            *selected = retargeted;
+        }
     }
 
     /// Expands ancestor directories, selects `path`, and plans its virtual row.
@@ -290,6 +330,15 @@ fn remap_expanded(
     (remapped_paths, remapped_ids)
 }
 
+fn retarget_path_prefix(path: &Path, source: &Path, destination: &Path) -> Option<PathBuf> {
+    if path == source {
+        return Some(destination.to_path_buf());
+    }
+    path.strip_prefix(source)
+        .ok()
+        .map(|suffix| destination.join(suffix))
+}
+
 /// Result of expanding ancestors to reveal a current file.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TreeRevealPlan {
@@ -336,6 +385,11 @@ pub enum WorkspaceUiError {
         /// Rejected ID.
         id: TreeNodeId,
     },
+    /// A lossless path is not present in the currently accepted tree.
+    UnknownPath {
+        /// Rejected path.
+        path: PathBuf,
+    },
     /// The requested node is not a real directory.
     NotExpandable {
         /// Rejected ID.
@@ -367,6 +421,9 @@ impl fmt::Display for WorkspaceUiError {
                     "workspace tree does not contain node {}",
                     id.get()
                 )
+            }
+            Self::UnknownPath { path } => {
+                write!(formatter, "workspace tree does not contain path {path:?}")
             }
             Self::NotExpandable { id } => {
                 write!(formatter, "workspace node {} is not a directory", id.get())
@@ -483,6 +540,37 @@ mod tests {
             model.node(first_id).map(|node| node.path.as_path()),
             Some(canonical_directory.as_path())
         );
+        fs::remove_dir_all(path)?;
+        Ok(())
+    }
+
+    #[test]
+    fn rename_retargets_selected_and_expanded_paths_before_refresh()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let path = scratch_path("retarget");
+        let old_directory = path.join("旧目录 😀");
+        fs::create_dir_all(&old_directory)?;
+        fs::write(old_directory.join("文档.md"), b"# heading")?;
+        let root = WorkspaceRoot::from_path_blocking(&path)?;
+        let old_canonical = root.canonical_path().join("旧目录 😀");
+        let old_file = old_canonical.join("文档.md");
+        let new_canonical = root.canonical_path().join("新目录 😀");
+        let new_file = new_canonical.join("文档.md");
+        let mut model = WorkspaceUiModel::new();
+        model.set_root(root.clone());
+        model.apply_tree(scan(&root)?)?;
+        model.restore_expanded_paths([old_canonical.clone()])?;
+        model
+            .reveal_path(&old_file)?
+            .ok_or_else(|| io_error("source file should be visible"))?;
+
+        fs::rename(&old_canonical, &new_canonical)?;
+        model.retarget_paths_after_file_operation(&old_canonical, &new_canonical);
+        assert!(model.expanded_paths().contains(&new_canonical));
+        assert_eq!(model.selected_path(), Some(new_file.as_path()));
+        model.apply_tree(scan(&root)?)?;
+        assert!(model.expanded_paths().contains(&new_canonical));
+        assert_eq!(model.selected_path(), Some(new_file.as_path()));
         fs::remove_dir_all(path)?;
         Ok(())
     }

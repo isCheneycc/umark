@@ -1,12 +1,38 @@
 //! File-sidebar chrome without workspace or filesystem data.
 
+use std::rc::Rc;
+
 use gpui::{
-    AnyElement, App, ClickEvent, IntoElement as _, ParentElement as _, SharedString, Styled as _,
-    Window, div, px,
+    AnyElement, App, ClickEvent, InteractiveElement as _, IntoElement as _, ParentElement as _,
+    SharedString, Styled as _, Window, div, px,
 };
-use gpui_component::{StyledExt as _, button::Button, h_flex, v_flex};
+use gpui_component::{
+    StyledExt as _,
+    button::Button,
+    h_flex,
+    menu::{ContextMenuExt as _, PopupMenuItem},
+    v_flex,
+};
 
 use crate::{empty_state::render_panel_empty_state, theme_adapter::ShellPalette};
+
+/// Shared file-sidebar click callback.
+pub type WorkspaceSidebarHandler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
+
+/// Callbacks for the formal Workspace file-sidebar chrome.
+#[derive(Clone)]
+pub struct WorkspaceSidebarHandlers {
+    /// Open a Workspace directory chooser.
+    pub open_folder: WorkspaceSidebarHandler,
+    /// Refresh the current Workspace scan.
+    pub refresh: WorkspaceSidebarHandler,
+    /// Reveal the captured Workspace root in Finder.
+    pub reveal_root: WorkspaceSidebarHandler,
+    /// Move the captured Workspace root to macOS Trash.
+    pub trash_root: WorkspaceSidebarHandler,
+    /// Collapse the file sidebar.
+    pub collapse: WorkspaceSidebarHandler,
+}
 
 /// Renders the left file-sidebar placeholder and a real collapse control.
 #[must_use]
@@ -62,12 +88,15 @@ pub fn render_workspace_file_sidebar(
     palette: &ShellPalette,
     root_name: Option<SharedString>,
     content: AnyElement,
-    on_open_folder: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-    on_refresh: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-    on_collapse: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    handlers: WorkspaceSidebarHandlers,
 ) -> AnyElement {
     let has_workspace = root_name.is_some();
     let root_name = root_name.unwrap_or_else(|| "NO WORKSPACE".into());
+    let on_open_folder = handlers.open_folder;
+    let on_refresh = handlers.refresh;
+    let on_reveal_root = handlers.reveal_root;
+    let on_trash_root = handlers.trash_root;
+    let on_collapse = handlers.collapse;
 
     v_flex()
         .size_full()
@@ -93,24 +122,31 @@ pub fn render_workspace_file_sidebar(
                             Button::new("workspace-open-folder")
                                 .label("Open")
                                 .tooltip("Open Folder…")
-                                .on_click(on_open_folder),
+                                .on_click(move |event, window, cx| {
+                                    on_open_folder(event, window, cx);
+                                }),
                         )
                         .children(has_workspace.then(|| {
                             Button::new("workspace-refresh")
                                 .label("Refresh")
                                 .tooltip("Refresh Workspace")
-                                .on_click(on_refresh)
+                                .on_click(move |event, window, cx| {
+                                    on_refresh(event, window, cx);
+                                })
                         }))
                         .child(
                             Button::new("collapse-file-sidebar")
                                 .label("Hide")
                                 .tooltip("Collapse File Sidebar")
-                                .on_click(on_collapse),
+                                .on_click(move |event, window, cx| {
+                                    on_collapse(event, window, cx);
+                                }),
                         ),
                 ),
         )
         .child(
             div()
+                .id("workspace-root-header")
                 .h(px(30.0))
                 .w_full()
                 .flex_none()
@@ -124,6 +160,20 @@ pub fn render_workspace_file_sidebar(
                 .text_color(palette.text_muted)
                 .overflow_hidden()
                 .text_ellipsis()
+                .context_menu(move |menu, _, _| {
+                    let reveal = Rc::clone(&on_reveal_root);
+                    let trash = Rc::clone(&on_trash_root);
+                    menu.item(
+                        PopupMenuItem::new("Reveal in Finder")
+                            .disabled(!has_workspace)
+                            .on_click(move |event, window, cx| reveal(event, window, cx)),
+                    )
+                    .item(
+                        PopupMenuItem::new("Move Workspace to Trash…")
+                            .disabled(!has_workspace)
+                            .on_click(move |event, window, cx| trash(event, window, cx)),
+                    )
+                })
                 .child(root_name),
         )
         .child(div().min_h_0().flex_1().overflow_hidden().child(content))

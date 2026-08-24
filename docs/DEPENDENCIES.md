@@ -260,12 +260,15 @@ Step 8A selects four exact external dependencies for `umark-workspace`. Step
 9B adds only the renderer-neutral internal `umark-render-model` edge required
 by the analysis session's public Render Document and node-reveal values. Step
 10C adds one exact external watcher dependency without changing an internal
-Umark edge:
+Umark edge. Step 10E makes the already locked `rustix` 1.1.4 package a direct
+dependency for stable directory-handle operations and atomic macOS no-replace
+Rename/Move:
 
 ```text
 umark-workspace
 ├── ignore = 0.4.33 (default features disabled)
 ├── notify = 8.2.0 (default features disabled; macos_fsevent)
+├── rustix = 1.1.4 (default features disabled; fs)
 ├── serde = 1.0.229 (derive)
 ├── serde_json = 1.0.151
 ├── thiserror = 2.0.20
@@ -326,6 +329,21 @@ they do not read files, hash content, decode UTF-8, or mutate documents. Exact
 file probes run later on the caller's blocking executor. No `notify` type
 crosses into Umark's UI or document public identity.
 
+`rustix` is pinned exactly at 1.1.4 with default features disabled and only
+`fs` enabled. Workspace mutation begins at a trusted `/` handle, opens every
+canonical-root and descendant directory component with
+`DIRECTORY | NOFOLLOW`, verifies the root's construction-time device/inode,
+and performs create/mkdir/rename relative to stable parent descriptors.
+Rename/Move use `renameat_with(RenameFlags::NOREPLACE)`, which maps to public
+macOS `renameatx_np(RENAME_EXCL)`. After mutation, Umark freshly reopens the
+root/parent chain and verifies destination device/inode; a concurrent topology
+change is returned as explicit committed `PathChanged` evidence that callers
+must not open or retarget. These rules close both ancestor-symlink containment
+escape and destination-overwrite races without unsafe code. Cross-volume moves
+remain rejected; no copy-and-remove fallback exists. Rustix 1.1.4 and its macOS
+dependencies were already present in `Cargo.lock`; Step 10E adds only the
+direct Workspace edge and selects no new package version.
+
 `serde` derives the versioned Workspace Restore V1 values. `serde_json`
 performs bounded JSON encode/decode at that model boundary. Both are licensed
 `MIT OR Apache-2.0`. Runtime workspace/path identity remains
@@ -346,15 +364,18 @@ cargo tree -e features -p umark-workspace --locked
 
 1. Review the candidate crate's release notes, license, MSRV, default
    features, and complete normal/build dependency tree.
-2. Keep exact Workspace pins. Preserve `ignore`'s default-features-off policy
-   and `notify`'s default-features-off / explicit `macos_fsevent` policy unless
-   a named feature has a documented product requirement.
+2. Keep exact Workspace pins. Preserve `ignore`'s default-features-off policy,
+   `notify`'s default-features-off / explicit `macos_fsevent` policy, and
+   `rustix`'s default-features-off / `fs`-only policy unless a named feature has
+   a documented product requirement.
 3. Update only the selected packages and necessary lock entries; do not update
    GPUI, Comrak, Tree-sitter, Rust, or the deployment target.
 4. Re-run ignore-source, hidden-file, symlink, natural-sort, limit,
    generation, stale/foreign/duplicate, non-UTF-8 path, and Restore V1 tests,
    plus watcher start/stop, debounce, overflow, exact self-save, root switch,
-   clean reload, conflict, deletion, and 10 MiB fixtures.
+   clean reload, conflict, deletion, atomic no-replace rename races, root
+   identity/ancestor replacement, committed-path-change handling,
+   containment, self-child moves, and 10 MiB fixtures.
 5. Confirm no GPUI/AppKit/async runtime, second scanner, or document contents
    enter `umark-workspace` or persisted JSON. Confirm `notify` remains confined
    to the Workspace watcher adapter.
@@ -434,8 +455,9 @@ umark-macos [macOS only]
 │   ├── NSAlert
 │   ├── NSApplication
 │   ├── NSButton / NSControl
-│   └── NSResponder / NSView
-├── objc2-foundation = 0.3.2      (default features off, NSString)
+│   ├── NSResponder / NSView
+│   └── NSWorkspace
+├── objc2-foundation = 0.3.2      (default features off, NSString, std)
 └── dispatch2 = 0.3.1             (default features off, std)
 ```
 
@@ -450,10 +472,12 @@ into the new bridge.
 `objc2` provides the public Objective-C runtime access used to query the
 `NSApplicationDelegate` protocol, add the missing method to the actual GPUI
 delegate class, and verify method identity and encoding. `objc2-app-kit`
-provides typed application termination, reply, and alert APIs.
-`objc2-foundation` is used only for bounded alert copy. `dispatch2` schedules
-the application-level handler on the next main-queue turn so GPUI state is not
-re-entered from the synchronous Objective-C callback.
+provides typed application termination, reply, alert, and public Finder reveal
+APIs. `objc2-foundation` supplies bounded alert copy plus public file-URL,
+file-manager, array, and error types used by recoverable system Trash and
+Finder integration. `dispatch2` schedules the application-level handler on the
+next main-queue turn so GPUI state is not re-entered from the synchronous
+Objective-C callback.
 
 All Objective-C unsafe operations stay inside `umark-macos`. No new internal
 Umark dependency edge is introduced, and `umark-workspace`, `umark-document`,

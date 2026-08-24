@@ -6,6 +6,7 @@
 //! content-free DTOs through the application boundary.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::ffi::OsString;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -20,7 +21,12 @@ use gpui::{
     StatefulInteractiveElement as _, Styled as _, Subscription, Task, UniformListScrollHandle,
     Window, WindowAppearance, deferred, div, px, uniform_list,
 };
-use gpui_component::{WindowExt as _, h_flex, tooltip::Tooltip, v_flex};
+use gpui_component::{
+    WindowExt as _, h_flex,
+    menu::{ContextMenuExt as _, PopupMenuItem},
+    tooltip::Tooltip,
+    v_flex,
+};
 use umark_document::{
     AnchorBias, DocumentBuffer, DocumentIdentity, DocumentRevision, FileIoError, FileRevision,
     LoadedDocument, RecoveryId, SavePrecondition, Selection, TextAnchor, Utf8Offset,
@@ -36,18 +42,23 @@ use umark_workspace::{
     ExternalFileProbe, ExternalFileState, FileWatchActivation, FileWatchConfiguration,
     FileWatchCoordinator, FileWatchService, FileWatchServiceStatus, FileWatchStopHandle,
     FileWatchTarget, NormalizedFileEvent, NormalizedFileEventKind, PendingSaveDiscard,
-    PreviewRevealRequest, SaveAcceptance, SaveCompletion, SaveJob, SavePreparation, ScanAcceptance,
-    ScanOptions, ScanPreparation, SelfSaveRegistry, TabModel, TabOpenStatus, TreeNodeId,
-    WorkspaceEntryKind, WorkspaceRestoreStateV1, WorkspaceRoot, WorkspaceScanCoordinator,
-    probe_external_file_blocking,
+    PreviewRevealRequest, RelativeMarkdownLink, ResolvedRelativeMarkdownLink, SaveAcceptance,
+    SaveCompletion, SaveJob, SavePreparation, ScanAcceptance, ScanOptions, ScanPreparation,
+    SelfSaveRegistry, TabModel, TabOpenStatus, TreeNodeId, WorkspaceDirectoryAuthorization,
+    WorkspaceDirectoryPreflightJob, WorkspaceEntryKind, WorkspaceFileOperationCommitState,
+    WorkspaceFileOperationJob, WorkspaceFileOperationKind, WorkspaceFileOperationOutcome,
+    WorkspaceRestoreStateV1, WorkspaceRoot, WorkspaceScanCoordinator, WorkspaceSourceAuthorization,
+    WorkspaceSourcePreflightJob, probe_external_file_blocking,
 };
 
 use crate::{
     actions::{
-        CloseCurrentTab, CloseOtherTabs, CloseSettings, CloseTabsToRight, CycleTheme, NewDocument,
-        NextTab, OpenAbout, OpenFile, OpenFolder, OpenSelectedWorkspaceEntry, OpenSettings,
-        PreviousTab, QuitUmark, RefreshWorkspace, RevealInFinder, SHELL_KEY_CONTEXT, SaveDocument,
-        SaveDocumentAs, ShowSourceEditorDevelopment, ShowWelcome, ToggleFileSidebar,
+        CloseCurrentTab, CloseOtherTabs, CloseSettings, CloseTabsToRight, CycleTheme,
+        MoveActiveDocumentToTrash, MoveWorkspaceEntry, MoveWorkspaceEntryToTrash, NewDocument,
+        NewWorkspaceFolder, NewWorkspaceMarkdownFile, NextTab, OpenAbout, OpenFile, OpenFolder,
+        OpenSelectedWorkspaceEntry, OpenSettings, PreviousTab, QuitUmark, RefreshWorkspace,
+        RenameWorkspaceEntry, RevealInFinder, RevealWorkspaceEntryInFinder, SHELL_KEY_CONTEXT,
+        SaveDocument, SaveDocumentAs, ShowSourceEditorDevelopment, ShowWelcome, ToggleFileSidebar,
         ToggleOutlineSidebar, WORKSPACE_TREE_KEY_CONTEXT,
     },
     application_state::{
@@ -67,12 +78,12 @@ use crate::{
         SOURCE_EDITOR_DEMO_TEXT, render_document_error_surface, render_document_loading_surface,
         render_workspace_empty_document_surface, render_workspace_welcome_surface,
     },
-    file_sidebar::render_workspace_file_sidebar,
+    file_sidebar::{WorkspaceSidebarHandlers, render_workspace_file_sidebar},
     mode_switcher::{ModeSwitcherHandlers, ModeSwitcherState},
     outline_sidebar::{OutlineSidebarStatus, render_outline_row, render_workspace_outline_sidebar},
     preview_integration::{
         LocalImageLoadAcceptance, LocalImageLoadCoordinator, LocalImageLoadPreparation,
-        load_local_image_blocking,
+        load_local_image_blocking, resolve_local_image_path_blocking,
     },
     read_only_document_surface::DocumentSourceSurface,
     settings::{AutosaveSelectionHandler, ThemeSelectionHandler, render_settings_content},
@@ -83,8 +94,8 @@ use crate::{
         EffectiveDocumentLayout, MIN_SPLIT_PANE_WIDTH, SPLIT_DIVIDER_WIDTH, resolve_document_layout,
     },
     tab_bar::{
-        DocumentTabHandlers, DocumentTabVisualState, render_document_tab, render_document_tab_bar,
-        render_surface_tab,
+        DocumentTabHandlers, DocumentTabState, DocumentTabVisualState, render_document_tab,
+        render_document_tab_bar, render_surface_tab,
     },
     theme_adapter::{ShellPalette, ShellTypography, sync_component_theme},
     title_bar::{TitleBarHandlers, render_workspace_title_bar},
@@ -553,6 +564,180 @@ struct SaveTargetRegistry {
     reserved_by_path: HashMap<PathBuf, DocumentSessionId>,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct FileOperationRetarget {
+    session_id: DocumentSessionId,
+    old_canonical_path: PathBuf,
+    new_path: PathBuf,
+    new_canonical_path: PathBuf,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct WorkspaceTreeContextIdentity {
+    root: WorkspaceRoot,
+    path: PathBuf,
+    kind: WorkspaceEntryKind,
+}
+
+#[derive(Clone, Debug)]
+struct TrashPreflightPlan {
+    operation_path: PathBuf,
+    affected_identity: PathBuf,
+    trashes_workspace_root: bool,
+    affected: Vec<DocumentSessionId>,
+    workspace_root: Option<WorkspaceRoot>,
+    workspace_identity_path: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug)]
+struct PreparedTrashRequest {
+    plan: TrashPreflightPlan,
+    expected_identity: umark_macos::FileSystemItemIdentity,
+}
+
+#[derive(Debug)]
+enum TrashOperationFailure {
+    WorkspaceBeforeMutation(umark_workspace::WorkspaceFileOperationError),
+    WorkspaceAfterNative(umark_workspace::WorkspaceFileOperationError),
+    NativeSafe(umark_macos::FinderIntegrationError),
+    IdentityUncertain(umark_macos::FinderIntegrationError),
+}
+
+fn workspace_identity_for_native_trash(
+    identity: umark_workspace::WorkspacePathIdentity,
+) -> umark_macos::FileSystemItemIdentity {
+    let kind = match identity.kind() {
+        umark_workspace::WorkspacePathKind::RegularFile => {
+            umark_macos::FileSystemItemKind::RegularFile
+        }
+        umark_workspace::WorkspacePathKind::Directory => umark_macos::FileSystemItemKind::Directory,
+        umark_workspace::WorkspacePathKind::SymbolicLink => {
+            umark_macos::FileSystemItemKind::SymbolicLink
+        }
+        umark_workspace::WorkspacePathKind::Other => umark_macos::FileSystemItemKind::Other,
+    };
+    umark_macos::FileSystemItemIdentity::new(identity.device(), identity.inode(), kind)
+}
+
+fn run_guarded_trash_operation(
+    request: &PreparedTrashRequest,
+) -> Result<(PathBuf, umark_macos::TrashItemOutcome), TrashOperationFailure> {
+    if let Some(root) = request.plan.workspace_root.as_ref() {
+        umark_workspace::verify_workspace_root_identity(root)
+            .map_err(TrashOperationFailure::WorkspaceBeforeMutation)?;
+    }
+
+    let outcome = match umark_macos::move_item_to_trash_if_identity(
+        &request.plan.operation_path,
+        request.expected_identity,
+    ) {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            let uncertain = native_trash_identity_is_uncertain(&error);
+            if let Some(root) = request.plan.workspace_root.as_ref()
+                && let Err(root_error) = umark_workspace::verify_workspace_root_identity(root)
+            {
+                return Err(if native_trash_failure_may_have_started(&error) {
+                    TrashOperationFailure::WorkspaceAfterNative(root_error)
+                } else {
+                    TrashOperationFailure::WorkspaceBeforeMutation(root_error)
+                });
+            }
+            return Err(if uncertain {
+                TrashOperationFailure::IdentityUncertain(error)
+            } else {
+                TrashOperationFailure::NativeSafe(error)
+            });
+        }
+    };
+
+    let intentionally_removed_real_root = request.plan.trashes_workspace_root
+        && request.expected_identity.kind() == umark_macos::FileSystemItemKind::Directory;
+    if !intentionally_removed_real_root && let Some(root) = request.plan.workspace_root.as_ref() {
+        umark_workspace::verify_workspace_root_identity(root)
+            .map_err(TrashOperationFailure::WorkspaceAfterNative)?;
+    }
+    Ok((request.plan.operation_path.clone(), outcome))
+}
+
+fn native_trash_identity_is_uncertain(error: &umark_macos::FinderIntegrationError) -> bool {
+    matches!(
+        error,
+        umark_macos::FinderIntegrationError::TrashIdentityMismatch {
+            stage: umark_macos::TrashIdentityStage::FailurePreservation
+                | umark_macos::TrashIdentityStage::AfterNativeCommit,
+            ..
+        } | umark_macos::FinderIntegrationError::TrashFailedAndSourceMissing { .. }
+            | umark_macos::FinderIntegrationError::TrashPreservationCheckFailed { .. }
+    )
+}
+
+fn native_trash_failure_may_have_started(error: &umark_macos::FinderIntegrationError) -> bool {
+    matches!(
+        error,
+        umark_macos::FinderIntegrationError::TrashIdentityMismatch {
+            stage: umark_macos::TrashIdentityStage::FailurePreservation
+                | umark_macos::TrashIdentityStage::AfterNativeCommit,
+            ..
+        } | umark_macos::FinderIntegrationError::TrashFailed { .. }
+            | umark_macos::FinderIntegrationError::TrashFailedAndSourceMissing { .. }
+            | umark_macos::FinderIntegrationError::TrashPreservationCheckFailed { .. }
+    )
+}
+
+fn workspace_trash_guard(
+    root: Option<&WorkspaceRoot>,
+    operation_path: &Path,
+    affected_identity: &Path,
+) -> (Option<WorkspaceRoot>, Option<PathBuf>) {
+    let workspace_root = root.cloned().filter(|root| {
+        affected_identity == root.canonical_path()
+            || root.contains(affected_identity)
+            || operation_path == root.display_path()
+            || operation_path.starts_with(root.display_path())
+            || operation_path == root.canonical_path()
+            || operation_path.starts_with(root.canonical_path())
+    });
+    let workspace_identity_path = workspace_root.as_ref().and_then(|root| {
+        if operation_path == root.display_path() && root.display_path() != root.canonical_path() {
+            // The selected Workspace display path differs from the canonical
+            // root because its final component or an ancestor is an alias.
+            // Passing the canonical root selects the WorkspaceRoot branch of
+            // the core preflight: it verifies both the stable canonical-root
+            // token and the no-follow identity captured for that display
+            // path. The native Trash source remains `operation_path`, so a
+            // selected final symlink is moved without touching its target.
+            Some(root.canonical_path().to_path_buf())
+        } else if operation_path == root.canonical_path() || root.contains(operation_path) {
+            // Prefer the exact lexical entry being moved. `affected_identity`
+            // may be the canonical target of a leaf symlink and is used only
+            // for affected-session membership/reconciliation.
+            Some(operation_path.to_path_buf())
+        } else if let Ok(relative) = operation_path.strip_prefix(root.display_path()) {
+            (!relative.as_os_str().is_empty()).then(|| root.canonical_path().join(relative))
+        } else if affected_identity == root.canonical_path() || root.contains(affected_identity) {
+            // A loose display alias points into the Workspace. Native
+            // no-follow identity binds that outside alias, while the root token
+            // still prevents reconciliation against a replaced Workspace.
+            None
+        } else {
+            // The display path is an alias within the Workspace but its
+            // canonical target is outside. Native no-follow identity binds the
+            // leaf while the Workspace token still guards root replacement.
+            None
+        }
+    });
+    (workspace_root, workspace_identity_path)
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct PendingRelativeLinkNavigation {
+    source_session_id: DocumentSessionId,
+    source_preview_generation: PreviewDocumentGeneration,
+    source_canonical_path: PathBuf,
+    destination: String,
+}
+
 /// Opaque, blocking shutdown work detached from the renderer and application
 /// crate dependency graph.
 ///
@@ -737,6 +922,10 @@ fn document_change_reconciliation(
 }
 
 impl SaveTargetRegistry {
+    fn is_empty(&self) -> bool {
+        self.staged_by_session.is_empty() && self.reserved_by_path.is_empty()
+    }
+
     fn owner(&self, canonical_path: &Path) -> Option<DocumentSessionId> {
         self.reserved_by_path.get(canonical_path).copied()
     }
@@ -807,6 +996,7 @@ pub struct UmarkRoot {
     file_watch_retry_at: Option<Instant>,
     file_watch_failure: Option<String>,
     file_watch_fail_closed_sessions: HashSet<DocumentSessionId>,
+    persistence_identity_fail_closed_sessions: HashSet<DocumentSessionId>,
     file_watch_polling: bool,
     file_watch_restart_generation: u64,
     file_watch_restart_scheduled: bool,
@@ -840,6 +1030,8 @@ pub struct UmarkRoot {
     pending_document_view_restores: HashMap<DocumentSessionId, PersistedDocumentViewState>,
     pending_recovery_document_view_restores: HashMap<RecoveryId, PersistedDocumentViewState>,
     pending_outline_heading_restores: HashMap<DocumentSessionId, Utf8Offset>,
+    pending_relative_link_anchors: HashMap<DocumentSessionId, String>,
+    pending_relative_link_navigation: VecDeque<PendingRelativeLinkNavigation>,
     applying_restore: bool,
     preserve_transient_surface_during_restore: bool,
     workspace_root_request_generation: u64,
@@ -860,6 +1052,9 @@ pub struct UmarkRoot {
     deferred_conflict_sessions: HashSet<DocumentSessionId>,
     conflict_reload_generation: u64,
     conflict_reload_requests: HashMap<DocumentSessionId, DiskReloadRequest>,
+    file_operation_generation: u64,
+    file_operation_active: bool,
+    file_operation_sessions: HashSet<DocumentSessionId>,
     #[cfg(debug_assertions)]
     developer_surface: Option<DeveloperSurface>,
     #[cfg(debug_assertions)]
@@ -955,6 +1150,7 @@ impl UmarkRoot {
             file_watch_retry_at: None,
             file_watch_failure: None,
             file_watch_fail_closed_sessions: HashSet::new(),
+            persistence_identity_fail_closed_sessions: HashSet::new(),
             file_watch_polling: false,
             file_watch_restart_generation: 0,
             file_watch_restart_scheduled: false,
@@ -989,6 +1185,8 @@ impl UmarkRoot {
             pending_document_view_restores: HashMap::new(),
             pending_recovery_document_view_restores: HashMap::new(),
             pending_outline_heading_restores: HashMap::new(),
+            pending_relative_link_anchors: HashMap::new(),
+            pending_relative_link_navigation: VecDeque::new(),
             applying_restore: false,
             preserve_transient_surface_during_restore: false,
             workspace_root_request_generation: 0,
@@ -1008,6 +1206,9 @@ impl UmarkRoot {
             deferred_conflict_sessions: HashSet::new(),
             conflict_reload_generation: 0,
             conflict_reload_requests: HashMap::new(),
+            file_operation_generation: 0,
+            file_operation_active: false,
+            file_operation_sessions: HashSet::new(),
             #[cfg(debug_assertions)]
             developer_surface: None,
             #[cfg(debug_assertions)]
@@ -2065,7 +2266,8 @@ impl UmarkRoot {
                 || self.close_prompt_active
                 || self.close_save_waiting.is_some()
                 || !self.conflict_prompt_sessions.is_empty()
-                || self.save_as_interaction.is_some(),
+                || self.save_as_interaction.is_some()
+                || self.file_operation_active,
         })
     }
 
@@ -2441,7 +2643,12 @@ impl UmarkRoot {
             })
             .collect::<Vec<_>>();
         for (session_id, file_backed) in dirty_sessions {
-            if file_backed && !self.file_watch_fail_closed_sessions.contains(&session_id) {
+            if file_backed
+                && !self.file_watch_fail_closed_sessions.contains(&session_id)
+                && !self
+                    .persistence_identity_fail_closed_sessions
+                    .contains(&session_id)
+            {
                 self.schedule_debounced_autosave(session_id, window, cx);
             }
             self.schedule_debounced_recovery(session_id, window, cx);
@@ -2562,7 +2769,10 @@ impl UmarkRoot {
             return Err(TerminationControlError::NativeTerminationReviewActive);
         }
         self.termination_snapshot(cx)?;
-        if !self.conflict_prompt_sessions.is_empty() || self.save_as_panel_active() {
+        if self.file_operation_active
+            || !self.conflict_prompt_sessions.is_empty()
+            || self.save_as_panel_active()
+        {
             return Ok(None);
         }
         let next = self.next_deferred_conflict_in_tab_order();
@@ -3509,6 +3719,13 @@ impl UmarkRoot {
     }
 
     fn prompt_for_markdown_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.file_operation_active {
+            self.record_shell_notice(
+                String::from("Wait for the active Workspace file operation before opening files."),
+                cx,
+            );
+            return;
+        }
         let receiver = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -3551,6 +3768,15 @@ impl UmarkRoot {
     }
 
     fn prompt_for_workspace_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.file_operation_active {
+            self.record_shell_notice(
+                String::from(
+                    "Wait for the active Workspace file operation before changing Workspace root.",
+                ),
+                cx,
+            );
+            return;
+        }
         let receiver = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
@@ -3592,6 +3818,15 @@ impl UmarkRoot {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.file_operation_active {
+            self.record_shell_notice(
+                String::from(
+                    "Workspace root change was blocked during a Workspace file operation.",
+                ),
+                cx,
+            );
+            return;
+        }
         let Some(next_epoch) = self.external_drop_epoch.checked_add(1) else {
             self.record_shell_error(String::from("External drop epoch is exhausted."), cx);
             return;
@@ -3607,6 +3842,15 @@ impl UmarkRoot {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.file_operation_active {
+            self.record_shell_notice(
+                String::from(
+                    "Workspace root change was blocked during a Workspace file operation.",
+                ),
+                cx,
+            );
+            return;
+        }
         let Some(request_generation) = self.workspace_root_request_generation.checked_add(1) else {
             self.record_shell_error(
                 String::from("Workspace root request generation is exhausted."),
@@ -3625,6 +3869,16 @@ impl UmarkRoot {
             let result = task.await;
             if let Err(error) = this.update_in(cx, |this, window, cx| {
                 if this.workspace_root_request_generation != request_generation {
+                    return;
+                }
+                if this.file_operation_active {
+                    this.workspace_root_request_loading = false;
+                    this.record_shell_notice(
+                        String::from(
+                            "A completed Workspace root request was rejected because a file operation is active.",
+                        ),
+                        cx,
+                    );
                     return;
                 }
                 match result {
@@ -3674,7 +3928,27 @@ impl UmarkRoot {
             eprintln!("Umark file-watch ignored reconfiguration after terminal shutdown handoff");
             return;
         }
-        let targets = collect_file_watch_targets(self.workspace_ui.root(), &self.tabs);
+        let excluded_sessions = self
+            .sessions
+            .iter()
+            .filter_map(|(id, session)| match &session.load_state {
+                DocumentLoadState::Ready { session, .. }
+                    if self.file_watch_fail_closed_sessions.contains(id)
+                        || self.persistence_identity_fail_closed_sessions.contains(id)
+                        || matches!(
+                            session.persistence().external_file_state(),
+                            ExternalFileState::DeletedOnDisk | ExternalFileState::Inaccessible
+                        ) =>
+                {
+                    Some(*id)
+                }
+                DocumentLoadState::Loading(_)
+                | DocumentLoadState::Failed { .. }
+                | DocumentLoadState::Ready { .. } => None,
+            })
+            .collect::<HashSet<_>>();
+        let targets =
+            collect_file_watch_targets(self.workspace_ui.root(), &self.tabs, &excluded_sessions);
         self.file_watch_desired_targets = targets;
         if self.file_watch_desired_targets.is_empty() && self.file_watch_service.is_none() {
             return;
@@ -4075,6 +4349,14 @@ impl UmarkRoot {
                         self.resume_autosave_after_file_watch_activation(window, cx);
                         let generation = configuration.generation().get();
                         for session_id in ready_file_session_ids(&self.sessions) {
+                            if self
+                                .persistence_identity_fail_closed_sessions
+                                .contains(&session_id)
+                            {
+                                self.file_watch_deferred_sessions.remove(&session_id);
+                                self.file_watch_probes.remove(&session_id);
+                                continue;
+                            }
                             self.file_watch_deferred_sessions.remove(&session_id);
                             self.schedule_file_watch_probe(session_id, generation, window, cx);
                         }
@@ -4154,6 +4436,14 @@ impl UmarkRoot {
             })
             .collect::<Vec<_>>();
         for session_id in session_ids {
+            if self
+                .persistence_identity_fail_closed_sessions
+                .contains(&session_id)
+            {
+                self.file_watch_fail_closed_sessions.insert(session_id);
+                self.autosave_tasks.remove(&session_id);
+                continue;
+            }
             let covered = self.sessions.get(&session_id).is_some_and(|ui_session| {
                 matches!(
                     &ui_session.load_state,
@@ -4186,7 +4476,12 @@ impl UmarkRoot {
                     })
             )
         });
-        if self.file_watch_fail_closed_sessions.contains(&session_id) || target_is_uncovered {
+        if self.file_watch_fail_closed_sessions.contains(&session_id)
+            || self
+                .persistence_identity_fail_closed_sessions
+                .contains(&session_id)
+            || target_is_uncovered
+        {
             RealFileEditingMode::ReadOnlyFileWatchingUnavailable
         } else {
             self.safe_termination_availability().normal_editing_mode()
@@ -4238,7 +4533,10 @@ impl UmarkRoot {
                             == ExternalFileState::InSync
                         && session.is_dirty(cx)
                         && session.document().read(cx).composition().is_none()
-                        && !self.file_watch_fail_closed_sessions.contains(session_id) =>
+                        && !self.file_watch_fail_closed_sessions.contains(session_id)
+                        && !self
+                            .persistence_identity_fail_closed_sessions
+                            .contains(session_id) =>
                 {
                     Some(*session_id)
                 }
@@ -4303,6 +4601,14 @@ impl UmarkRoot {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self
+            .persistence_identity_fail_closed_sessions
+            .contains(&session_id)
+        {
+            self.file_watch_probes.remove(&session_id);
+            self.file_watch_deferred_sessions.remove(&session_id);
+            return;
+        }
         let Some((path, expected_revision)) =
             self.sessions
                 .get(&session_id)
@@ -4399,6 +4705,16 @@ impl UmarkRoot {
             }
             return;
         }
+        if self
+            .persistence_identity_fail_closed_sessions
+            .contains(&completion.session_id)
+        {
+            eprintln!(
+                "Umark file-watch rejected probe for identity-fail-closed session {}",
+                completion.session_id.get()
+            );
+            return;
+        }
 
         let current_generation = self
             .file_watch_coordinator
@@ -4474,6 +4790,26 @@ impl UmarkRoot {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self
+            .persistence_identity_fail_closed_sessions
+            .contains(&session_id)
+        {
+            self.file_watch_probes.remove(&session_id);
+            self.file_watch_deferred_sessions.remove(&session_id);
+            eprintln!(
+                "Umark file-watch refused to acknowledge identity-fail-closed session {}",
+                session_id.get()
+            );
+            return;
+        }
+        if self.file_operation_sessions.contains(&session_id) {
+            self.file_watch_deferred_sessions.insert(session_id);
+            eprintln!(
+                "Umark file-watch deferred disk state during workspace file operation: session={}",
+                session_id.get()
+            );
+            return;
+        }
         match confirmed {
             ConfirmedFileWatchState::InSync | ConfirmedFileWatchState::SelfSave { .. } => {
                 let acknowledgement = self.sessions.get_mut(&session_id).and_then(|session| {
@@ -4619,6 +4955,14 @@ impl UmarkRoot {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self
+            .persistence_identity_fail_closed_sessions
+            .contains(&session_id)
+        {
+            self.file_watch_probes.remove(&session_id);
+            self.file_watch_deferred_sessions.remove(&session_id);
+            return false;
+        }
         let path = self
             .sessions
             .get(&session_id)
@@ -4844,6 +5188,15 @@ impl UmarkRoot {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.file_operation_active {
+            self.record_shell_notice(
+                String::from(
+                    "Wait for the active Workspace file operation before opening another document.",
+                ),
+                cx,
+            );
+            return;
+        }
         if let DocumentOpenIntent::User(generation) = intent {
             let close_generation = self
                 .document_close_intents
@@ -5183,7 +5536,10 @@ impl UmarkRoot {
                 let view = DocumentOpenErrorView::from_file_io(&error);
                 if let Some(session) = self.sessions.get_mut(&session_id) {
                     match session.apply_failed(generation, view) {
-                        SessionTransition::Applied => cx.notify(),
+                        SessionTransition::Applied => {
+                            self.pending_relative_link_anchors.remove(&session_id);
+                            cx.notify();
+                        }
                         SessionTransition::StaleGeneration => self.record_shell_error(
                             String::from(
                                 "An accepted document error did not match the visible load generation.",
@@ -5788,6 +6144,7 @@ impl UmarkRoot {
         {
             self.record_shell_error(message, cx);
         }
+        self.reveal_pending_relative_link_anchor(session_id, cx);
         cx.notify();
     }
 
@@ -5839,6 +6196,9 @@ impl UmarkRoot {
                 let autosave_allowed = document_state.is_some_and(|(_, external_state, _)| {
                     external_state == ExternalFileState::InSync
                         && !self.file_watch_fail_closed_sessions.contains(&session_id)
+                        && !self
+                            .persistence_identity_fail_closed_sessions
+                            .contains(&session_id)
                 });
                 if autosave_allowed {
                     self.schedule_debounced_autosave(session_id, window, cx);
@@ -5926,7 +6286,12 @@ impl UmarkRoot {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.durability.has_session(session_id) {
+        if self.file_operation_sessions.contains(&session_id)
+            || self
+                .persistence_identity_fail_closed_sessions
+                .contains(&session_id)
+            || !self.durability.has_session(session_id)
+        {
             return;
         }
         let Some(revision) = self.ready_document_revision(session_id, cx) else {
@@ -5966,7 +6331,12 @@ impl UmarkRoot {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.durability.has_session(session_id) {
+        if self.file_operation_sessions.contains(&session_id)
+            || self
+                .persistence_identity_fail_closed_sessions
+                .contains(&session_id)
+            || !self.durability.has_session(session_id)
+        {
             return;
         }
         let Some(revision) = self.ready_document_revision(session_id, cx) else {
@@ -5994,6 +6364,23 @@ impl UmarkRoot {
         cx: &mut Context<Self>,
     ) {
         let session_id = intent.ticket().session_id();
+        if self
+            .persistence_identity_fail_closed_sessions
+            .contains(&session_id)
+        {
+            eprintln!(
+                "Umark autosave rejected for identity-fail-closed session {}",
+                session_id.get()
+            );
+            return;
+        }
+        if self.file_operation_active || self.file_operation_sessions.contains(&session_id) {
+            eprintln!(
+                "Umark autosave deferred during Workspace file operation: session={}",
+                session_id.get()
+            );
+            return;
+        }
         let Some(revision) = self.ready_document_revision(session_id, cx) else {
             return;
         };
@@ -6348,7 +6735,73 @@ impl UmarkRoot {
                 })
                 .detach();
             }
+            PreviewEvent::ImageRevealRequested {
+                node_id,
+                destination,
+            } => {
+                self.reveal_preview_image_resource(
+                    session_id,
+                    generation,
+                    node_id.get(),
+                    destination,
+                    cx,
+                );
+            }
         }
+    }
+
+    fn reveal_preview_image_resource(
+        &mut self,
+        session_id: DocumentSessionId,
+        generation: PreviewDocumentGeneration,
+        node_id: u64,
+        destination: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(document_path) = self.sessions.get(&session_id).and_then(|session| {
+            (session.preview_generation() == generation)
+                .then(|| session.descriptor.canonical_path().map(Path::to_path_buf))
+                .flatten()
+        }) else {
+            self.record_shell_error(
+                String::from("The Preview image source document is no longer current."),
+                cx,
+            );
+            return;
+        };
+        let request_document_path = document_path.clone();
+        let task = cx.background_executor().spawn(async move {
+            resolve_local_image_path_blocking(&request_document_path, &destination)
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            if let Err(error) = this.update(cx, move |this, cx| {
+                let request_is_current = this.sessions.get(&session_id).is_some_and(|session| {
+                    session.preview_generation() == generation
+                        && session.descriptor.canonical_path() == Some(document_path.as_path())
+                });
+                if !request_is_current {
+                    eprintln!(
+                        "Umark Preview image reveal ignored after source changed: session={} generation={} node={} source={}",
+                        session_id.get(),
+                        generation.get(),
+                        node_id,
+                        document_path.display()
+                    );
+                    return;
+                }
+                match result {
+                    Ok(path) => this.reveal_path_in_finder(&path, cx),
+                    Err(error) => this.record_shell_error(
+                        format!("Preview image could not be revealed in Finder: {error}"),
+                        cx,
+                    ),
+                }
+            }) {
+                eprintln!("Umark Preview image reveal completion lost its shell: {error}");
+            }
+        })
+        .detach();
     }
 
     fn handle_document_preview_link(
@@ -6419,10 +6872,29 @@ impl UmarkRoot {
                         .record_shell_error(format!("External Preview link rejected: {error}"), cx),
                 }
             }
-            PreviewLinkKind::RelativeDocument => self.record_shell_error(
-                String::from("Opening relative Markdown links is pending."),
-                cx,
-            ),
+            PreviewLinkKind::RelativeDocument => {
+                let Some(source_canonical_path) = self
+                    .sessions
+                    .get(&session_id)
+                    .and_then(|session| session.descriptor.canonical_path().map(Path::to_path_buf))
+                else {
+                    self.record_shell_error(
+                        String::from(
+                            "Relative Markdown navigation requires a file-backed source document.",
+                        ),
+                        cx,
+                    );
+                    return;
+                };
+                self.pending_relative_link_navigation
+                    .push_back(PendingRelativeLinkNavigation {
+                        source_session_id: session_id,
+                        source_preview_generation: generation,
+                        source_canonical_path,
+                        destination: link.destination,
+                    });
+                cx.notify();
+            }
             PreviewLinkKind::RelativeResource => self.record_shell_error(
                 String::from("This relative Preview resource is not a navigable document."),
                 cx,
@@ -6431,6 +6903,191 @@ impl UmarkRoot {
                 String::from("Unsafe or unsupported Preview link scheme rejected."),
                 cx,
             ),
+        }
+    }
+
+    fn start_pending_relative_link_navigation(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.file_operation_active {
+            return;
+        }
+        let Some(request) = self.pending_relative_link_navigation.pop_front() else {
+            return;
+        };
+        if !self.pending_relative_link_navigation.is_empty() {
+            cx.notify();
+        }
+        let request_is_current =
+            self.sessions
+                .get(&request.source_session_id)
+                .is_some_and(|session| {
+                    session.preview_generation() == request.source_preview_generation
+                        && session.descriptor.canonical_path()
+                            == Some(request.source_canonical_path.as_path())
+                });
+        if !request_is_current {
+            eprintln!(
+                "Umark relative link ignored because its source session, generation, or path is stale: session={} generation={} source={}",
+                request.source_session_id.get(),
+                request.source_preview_generation.get(),
+                request.source_canonical_path.display()
+            );
+            return;
+        }
+        let source_path = request.source_canonical_path.clone();
+        let link = match RelativeMarkdownLink::try_new(request.destination.clone()) {
+            Ok(link) => link,
+            Err(error) => {
+                self.record_shell_error(format!("Relative Markdown link rejected: {error}"), cx);
+                return;
+            }
+        };
+        let active_root = self.workspace_ui.root().cloned();
+        let task = cx.background_executor().spawn(async move {
+            let root = match active_root {
+                Some(root) => Ok(root),
+                None => source_path
+                    .parent()
+                    .ok_or_else(|| String::from("The source document has no parent directory."))
+                    .and_then(|parent| {
+                        WorkspaceRoot::from_path_blocking(parent).map_err(|error| error.to_string())
+                    }),
+            }?;
+            link.resolve_blocking(&root, &source_path)
+                .map_err(|error| error.to_string())
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            if let Err(error) = this.update_in(cx, |this, window, cx| {
+                this.accept_relative_link_navigation(request, result, window, cx);
+            }) {
+                eprintln!("Umark relative-link completion lost its window: {error}");
+            }
+        })
+        .detach();
+    }
+
+    fn accept_relative_link_navigation(
+        &mut self,
+        request: PendingRelativeLinkNavigation,
+        result: Result<ResolvedRelativeMarkdownLink, String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let request_is_current =
+            self.sessions
+                .get(&request.source_session_id)
+                .is_some_and(|session| {
+                    session.preview_generation() == request.source_preview_generation
+                        && session.descriptor.canonical_path()
+                            == Some(request.source_canonical_path.as_path())
+                });
+        if !request_is_current {
+            eprintln!(
+                "Umark relative-link completion ignored after source changed: session={} generation={} source={}",
+                request.source_session_id.get(),
+                request.source_preview_generation.get(),
+                request.source_canonical_path.display()
+            );
+            self.record_shell_notice(
+                String::from(
+                    "Relative link navigation was cancelled because the source document moved; activate the link again.",
+                ),
+                cx,
+            );
+            return;
+        }
+        let resolved = match result {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                self.record_shell_error(
+                    format!("Relative Markdown link could not open: {error}"),
+                    cx,
+                );
+                return;
+            }
+        };
+        let canonical_path = resolved.canonical_path().to_path_buf();
+        let fragment = resolved.fragment().map(str::to_owned);
+        let Some(intent_generation) = self.next_document_intent_generation(cx) else {
+            return;
+        };
+        self.open_prepared_document(
+            PreparedDocumentPath {
+                display_path: canonical_path.clone(),
+                canonical_path: canonical_path.clone(),
+            },
+            DocumentOpenIntent::User(intent_generation),
+            window,
+            cx,
+        );
+        let Some(target_session_id) = self
+            .tabs
+            .descriptor_for_canonical_path(&canonical_path)
+            .map(|descriptor| descriptor.id)
+        else {
+            self.record_shell_error(
+                String::from("Relative Markdown target did not produce an open document tab."),
+                cx,
+            );
+            return;
+        };
+        if let Some(fragment) = fragment {
+            self.pending_relative_link_anchors
+                .insert(target_session_id, fragment);
+            self.reveal_pending_relative_link_anchor(target_session_id, cx);
+        }
+    }
+
+    fn reveal_pending_relative_link_anchor(
+        &mut self,
+        session_id: DocumentSessionId,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(anchor) = self.pending_relative_link_anchors.get(&session_id).cloned() else {
+            return;
+        };
+        let Some((reveal, ready)) = self.sessions.get(&session_id).and_then(|session| {
+            session.analysis().current_render_document()?;
+            let reveal = session.analysis().reveal_for_anchor(&anchor);
+            let ready = match &session.load_state {
+                DocumentLoadState::Ready { session, .. } => {
+                    Some((session.source_editor().clone(), session.preview().clone()))
+                }
+                DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+            }?;
+            Some((reveal, ready))
+        }) else {
+            return;
+        };
+        self.pending_relative_link_anchors.remove(&session_id);
+        let Some(reveal) = reveal else {
+            self.record_shell_notice(
+                format!("Opened the linked Markdown file, but heading #{anchor} was not found."),
+                cx,
+            );
+            return;
+        };
+        let (editor, preview) = ready;
+        editor.update(cx, |editor, cx| {
+            editor.set_selection(
+                Selection::collapsed_at(reveal.source_span.start(), AnchorBias::After),
+                cx,
+            );
+            editor.reveal_offset(reveal.source_span.start().get(), cx);
+        });
+        let revealed = preview.update(cx, |preview, cx| preview.reveal_node(reveal.heading_id, cx));
+        if !revealed {
+            self.record_shell_error(
+                format!(
+                    "Relative Markdown heading mapping failed for document session {}.",
+                    session_id.get()
+                ),
+                cx,
+            );
         }
     }
 
@@ -6450,6 +7107,7 @@ impl UmarkRoot {
         match transition {
             Some(SessionTransition::Applied) => {
                 self.source_surfaces.remove(&session_id);
+                self.pending_relative_link_anchors.remove(&session_id);
                 self.record_shell_error(message, cx);
             }
             Some(SessionTransition::StaleGeneration) => self.record_shell_error(
@@ -6692,6 +7350,22 @@ impl UmarkRoot {
         let Some(id) = self.tabs.active() else {
             return;
         };
+        self.save_document_by_id(id, window, cx);
+    }
+
+    fn save_document_by_id(
+        &mut self,
+        id: DocumentSessionId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.file_operation_active {
+            self.record_shell_notice(
+                String::from("Wait for the active Workspace file operation before saving."),
+                cx,
+            );
+            return;
+        }
         let requires_save_as = self.sessions.get(&id).is_some_and(|session| {
             matches!(
                 &session.load_state,
@@ -6723,6 +7397,22 @@ impl UmarkRoot {
         let Some(id) = self.tabs.active() else {
             return;
         };
+        self.save_document_as_by_id(id, window, cx);
+    }
+
+    fn save_document_as_by_id(
+        &mut self,
+        id: DocumentSessionId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.file_operation_active {
+            self.record_shell_notice(
+                String::from("Wait for the active Workspace file operation before Save As."),
+                cx,
+            );
+            return;
+        }
         self.prompt_for_save_as(id, SaveAsConflictQueuePolicy::Independent, window, cx);
     }
 
@@ -6958,6 +7648,22 @@ impl UmarkRoot {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.file_operation_active || self.file_operation_sessions.contains(&id) {
+            self.record_shell_notice(
+                String::from("Save was blocked during a Workspace file operation."),
+                cx,
+            );
+            return false;
+        }
+        if save_as.is_none() && self.persistence_identity_fail_closed_sessions.contains(&id) {
+            self.record_shell_notice(
+                String::from(
+                    "Saving to this path is disabled because its filesystem identity is no longer trusted. Use Save As to choose a verified target.",
+                ),
+                cx,
+            );
+            return false;
+        }
         if !self.durability.has_session(id) {
             self.record_shell_error(
                 String::from("Saving is disabled because crash Recovery storage is unavailable."),
@@ -7257,6 +7963,10 @@ impl UmarkRoot {
             .cloned();
         if committed && let Some(staged) = staged_save_as {
             let previous_view_identity = self.document_view_identity(id);
+            let previous_canonical_path = self
+                .tabs
+                .descriptor(id)
+                .and_then(|descriptor| descriptor.canonical_path().map(Path::to_path_buf));
             match self
                 .tabs
                 .retarget_file(id, staged.display_path, target.clone())
@@ -7267,6 +7977,9 @@ impl UmarkRoot {
                         self.sessions.get_mut(&id),
                     ) {
                         session.descriptor = descriptor;
+                    }
+                    if previous_canonical_path.as_deref() != Some(target.as_path()) {
+                        self.invalidate_path_sensitive_preview_resources(id, cx);
                     }
                     if let Some(PersistedDocumentViewIdentity::Recovery { recovery_id }) =
                         previous_view_identity
@@ -7285,6 +7998,8 @@ impl UmarkRoot {
                     self.mark_tab_state_changed(cx);
                     self.file_watch_probes.remove(&id);
                     self.file_watch_deferred_sessions.remove(&id);
+                    self.persistence_identity_fail_closed_sessions.remove(&id);
+                    self.file_watch_fail_closed_sessions.remove(&id);
                     self.reconfigure_file_watching(window, cx);
                     if self
                         .workspace_ui
@@ -7380,7 +8095,10 @@ impl UmarkRoot {
             // into path-associated metadata without changing its session slot.
             self.schedule_debounced_recovery(id, window, cx);
         }
-        if reschedule.autosave && !self.file_watch_fail_closed_sessions.contains(&id) {
+        if reschedule.autosave
+            && !self.file_watch_fail_closed_sessions.contains(&id)
+            && !self.persistence_identity_fail_closed_sessions.contains(&id)
+        {
             self.schedule_debounced_autosave(id, window, cx);
         }
         if succeeded && !has_follow_up && self.close_save_waiting == Some(id) {
@@ -7522,6 +8240,7 @@ impl UmarkRoot {
             return;
         }
         if self.native_termination_review_active
+            || self.file_operation_active
             || self.save_as_panel_active()
             || !self.conflict_prompt_sessions.is_empty()
         {
@@ -7776,6 +8495,7 @@ impl UmarkRoot {
                 }
                 self.pending_document_view_restores.remove(&id);
                 self.pending_outline_heading_restores.remove(&id);
+                self.pending_relative_link_anchors.remove(&id);
                 self.autosave_tasks.remove(&id);
                 self.recovery_debounce_tasks.remove(&id);
                 self.source_surfaces.remove(&id);
@@ -7786,6 +8506,7 @@ impl UmarkRoot {
                 self.file_watch_probes.remove(&id);
                 self.file_watch_deferred_sessions.remove(&id);
                 self.file_watch_fail_closed_sessions.remove(&id);
+                self.persistence_identity_fail_closed_sessions.remove(&id);
                 if let Some(path) = closed.canonical_path()
                     && let Err(error) = self.self_save_registry.remove(path)
                 {
@@ -7886,6 +8607,23 @@ impl UmarkRoot {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.file_operation_active {
+            self.record_shell_notice(
+                String::from("Wait for the active Workspace file operation before closing tabs."),
+                cx,
+            );
+            return;
+        }
+        if sessions
+            .iter()
+            .any(|id| self.file_operation_sessions.contains(id))
+        {
+            self.record_shell_notice(
+                String::from("Wait for the active workspace file operation before closing tabs."),
+                cx,
+            );
+            return;
+        }
         if self.native_termination_review_active {
             self.record_shell_notice(
                 String::from(
@@ -8069,6 +8807,17 @@ impl UmarkRoot {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.file_operation_sessions.contains(&id) {
+            self.abort_pending_close();
+            self.record_shell_error(
+                format!(
+                    "Document session {} could not close while its Workspace path operation is active.",
+                    id.get()
+                ),
+                cx,
+            );
+            return;
+        }
         if let Some(batch) = self.pending_close_batch.as_mut()
             && batch.sessions.front().copied() == Some(id)
         {
@@ -8181,30 +8930,2058 @@ impl UmarkRoot {
         }
     }
 
+    fn new_workspace_markdown_file_action(
+        &mut self,
+        _: &NewWorkspaceMarkdownFile,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((root, parent)) = self.workspace_creation_context(cx) else {
+            return;
+        };
+        let Some(generation) = self.begin_file_operation(cx) else {
+            return;
+        };
+        let task = cx
+            .background_executor()
+            .spawn(async move { WorkspaceDirectoryPreflightJob::new(root, parent).run() });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            if let Err(error) = this.update_in(cx, |this, window, cx| {
+                if !this.file_operation_is_current(generation) {
+                    return;
+                }
+                match result {
+                    Ok(authorization) => this.prompt_for_workspace_markdown_file(
+                        generation,
+                        authorization,
+                        window,
+                        cx,
+                    ),
+                    Err(error) => {
+                        this.reject_workspace_file_operation_preflight(
+                            generation,
+                            &[],
+                            "New Markdown File",
+                            error,
+                            window,
+                            cx,
+                        );
+                    }
+                }
+            }) {
+                eprintln!("Umark New Markdown File preflight lost its window: {error}");
+            }
+        })
+        .detach();
+    }
+
+    fn prompt_for_workspace_markdown_file(
+        &mut self,
+        generation: u64,
+        authorization: WorkspaceDirectoryAuthorization,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let initial_parent = authorization.path().to_path_buf();
+        let receiver = cx.prompt_for_new_path(&initial_parent, Some("Untitled.md"));
+        cx.spawn_in(window, async move |this, cx| {
+            let result = receiver.await;
+            if let Err(error) = this.update_in(cx, |this, window, cx| {
+                if !this.file_operation_is_current(generation) {
+                    return;
+                }
+                match result {
+                    Ok(Ok(Some(path))) => {
+                        if path.parent() != Some(initial_parent.as_path()) {
+                            this.finish_file_operation(generation, &[], window, cx);
+                            this.record_shell_error(
+                                String::from(
+                                    "Create the Markdown file in the preflighted Workspace directory; start the action again after selecting another directory.",
+                                ),
+                                cx,
+                            );
+                            return;
+                        }
+                        let Some(name) = path.file_name().map(OsString::from) else {
+                            this.finish_file_operation(generation, &[], window, cx);
+                            this.record_shell_error(
+                                String::from("New Markdown File requires a filename."),
+                                cx,
+                            );
+                            return;
+                        };
+                        let requested_name = (name.as_os_str() != "Untitled.md").then_some(name);
+                        this.spawn_workspace_file_operation(
+                            generation,
+                            WorkspaceFileOperationJob::new_markdown_file(
+                                authorization,
+                                requested_name,
+                            ),
+                            Vec::new(),
+                            window,
+                            cx,
+                        );
+                    }
+                    Ok(Ok(None)) => this.finish_file_operation(generation, &[], window, cx),
+                    Ok(Err(error)) => {
+                        this.finish_file_operation(generation, &[], window, cx);
+                        this.record_shell_error(
+                            format!("New Markdown File panel failed: {error}"),
+                            cx,
+                        );
+                    }
+                    Err(error) => {
+                        this.finish_file_operation(generation, &[], window, cx);
+                        this.record_shell_error(
+                            format!("New Markdown File panel was canceled internally: {error}"),
+                            cx,
+                        );
+                    }
+                }
+            }) {
+                eprintln!("Umark New Markdown File panel lost its window: {error}");
+            }
+        })
+        .detach();
+    }
+
+    fn new_workspace_folder_action(
+        &mut self,
+        _: &NewWorkspaceFolder,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((root, parent)) = self.workspace_creation_context(cx) else {
+            return;
+        };
+        let Some(generation) = self.begin_file_operation(cx) else {
+            return;
+        };
+        let task = cx
+            .background_executor()
+            .spawn(async move { WorkspaceDirectoryPreflightJob::new(root, parent).run() });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            if let Err(error) = this.update_in(cx, |this, window, cx| {
+                if !this.file_operation_is_current(generation) {
+                    return;
+                }
+                match result {
+                    Ok(authorization) => this.prompt_for_new_workspace_folder_entry(
+                        generation,
+                        authorization,
+                        window,
+                        cx,
+                    ),
+                    Err(error) => {
+                        this.reject_workspace_file_operation_preflight(
+                            generation,
+                            &[],
+                            "New Folder",
+                            error,
+                            window,
+                            cx,
+                        );
+                    }
+                }
+            }) {
+                eprintln!("Umark New Folder preflight lost its window: {error}");
+            }
+        })
+        .detach();
+    }
+
+    fn prompt_for_new_workspace_folder_entry(
+        &mut self,
+        generation: u64,
+        authorization: WorkspaceDirectoryAuthorization,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let initial_parent = authorization.path().to_path_buf();
+        let receiver = cx.prompt_for_new_path(&initial_parent, Some("New Folder"));
+        cx.spawn_in(window, async move |this, cx| {
+            let result = receiver.await;
+            if let Err(error) = this.update_in(cx, |this, window, cx| {
+                if !this.file_operation_is_current(generation) {
+                    return;
+                }
+                match result {
+                    Ok(Ok(Some(path))) => {
+                        if path.parent() != Some(initial_parent.as_path()) {
+                            this.finish_file_operation(generation, &[], window, cx);
+                            this.record_shell_error(
+                                String::from(
+                                    "Create the folder in the preflighted Workspace directory; start the action again after selecting another directory.",
+                                ),
+                                cx,
+                            );
+                            return;
+                        }
+                        let Some(name) = path.file_name().map(OsString::from) else {
+                            this.finish_file_operation(generation, &[], window, cx);
+                            this.record_shell_error(
+                                String::from("New Folder requires a folder name."),
+                                cx,
+                            );
+                            return;
+                        };
+                        this.spawn_workspace_file_operation(
+                            generation,
+                            WorkspaceFileOperationJob::new_folder(authorization, name),
+                            Vec::new(),
+                            window,
+                            cx,
+                        );
+                    }
+                    Ok(Ok(None)) => this.finish_file_operation(generation, &[], window, cx),
+                    Ok(Err(error)) => {
+                        this.finish_file_operation(generation, &[], window, cx);
+                        this.record_shell_error(format!("New Folder panel failed: {error}"), cx);
+                    }
+                    Err(error) => {
+                        this.finish_file_operation(generation, &[], window, cx);
+                        this.record_shell_error(
+                            format!("New Folder panel was canceled internally: {error}"),
+                            cx,
+                        );
+                    }
+                }
+            }) {
+                eprintln!("Umark New Folder panel lost its window: {error}");
+            }
+        })
+        .detach();
+    }
+
+    fn rename_workspace_entry_action(
+        &mut self,
+        _: &RenameWorkspaceEntry,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((root, source)) = self.selected_workspace_operation_source(cx) else {
+            return;
+        };
+        let Some(generation) = self.begin_file_operation(cx) else {
+            return;
+        };
+        let affected = self.session_ids_at_or_below(&source);
+        self.suspend_sessions_for_file_operation(&affected);
+        let task = cx
+            .background_executor()
+            .spawn(async move { WorkspaceSourcePreflightJob::new(root, source).run() });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            if let Err(error) = this.update_in(cx, |this, window, cx| {
+                if !this.file_operation_is_current(generation) {
+                    return;
+                }
+                match result {
+                    Ok(authorization) => this.prompt_for_workspace_rename(
+                        generation,
+                        authorization,
+                        affected,
+                        window,
+                        cx,
+                    ),
+                    Err(error) => {
+                        this.reject_workspace_file_operation_preflight(
+                            generation,
+                            &affected,
+                            "Rename source",
+                            error,
+                            window,
+                            cx,
+                        );
+                    }
+                }
+            }) {
+                eprintln!("Umark Rename source preflight lost its window: {error}");
+            }
+        })
+        .detach();
+    }
+
+    fn prompt_for_workspace_rename(
+        &mut self,
+        generation: u64,
+        authorization: WorkspaceSourceAuthorization,
+        affected: Vec<DocumentSessionId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let source = authorization.path().to_path_buf();
+        let Some(parent) = source.parent().map(Path::to_path_buf) else {
+            self.finish_file_operation(generation, &affected, window, cx);
+            self.record_shell_error(
+                String::from("The Workspace root cannot be renamed here."),
+                cx,
+            );
+            return;
+        };
+        let suggested_name = lossless_rename_prompt_default(&source);
+        if source.file_name().is_some() && suggested_name.is_none() {
+            self.record_shell_notice(
+                String::from(
+                    "This filename is not valid UTF-8, so Rename cannot prefill a lossy replacement. Enter the new name explicitly or cancel.",
+                ),
+                cx,
+            );
+        }
+        let receiver = cx.prompt_for_new_path(&parent, suggested_name.as_deref());
+        cx.spawn_in(window, async move |this, cx| {
+            let result = receiver.await;
+            if let Err(error) = this.update_in(cx, |this, window, cx| {
+                if !this.file_operation_is_current(generation) {
+                    return;
+                }
+                match result {
+                    Ok(Ok(Some(path))) => {
+                        if path.parent() != Some(parent.as_path()) {
+                            this.finish_file_operation(generation, &affected, window, cx);
+                            this.record_shell_error(
+                                String::from(
+                                    "Rename keeps the item in its current directory; use Move for another directory.",
+                                ),
+                                cx,
+                            );
+                            return;
+                        }
+                        let Some(name) = path.file_name().map(OsString::from) else {
+                            this.finish_file_operation(generation, &affected, window, cx);
+                            this.record_shell_error(String::from("Rename requires a filename."), cx);
+                            return;
+                        };
+                        let destination = parent.join(&name);
+                        let plans = match this.prepare_file_operation_retargets(
+                            &source,
+                            &destination,
+                        ) {
+                            Ok(plans) => plans,
+                            Err(message) => {
+                                this.finish_file_operation(generation, &affected, window, cx);
+                                this.record_shell_error(message, cx);
+                                return;
+                            }
+                        };
+                        this.spawn_workspace_file_operation(
+                            generation,
+                            WorkspaceFileOperationJob::rename(authorization, name),
+                            plans,
+                            window,
+                            cx,
+                        );
+                    }
+                    Ok(Ok(None)) => {
+                        this.finish_file_operation(generation, &affected, window, cx)
+                    }
+                    Ok(Err(error)) => {
+                        this.finish_file_operation(generation, &affected, window, cx);
+                        this.record_shell_error(format!("Rename panel failed: {error}"), cx);
+                    }
+                    Err(error) => {
+                        this.finish_file_operation(generation, &affected, window, cx);
+                        this.record_shell_error(
+                            format!("Rename panel was canceled internally: {error}"),
+                            cx,
+                        );
+                    }
+                }
+            }) {
+                eprintln!("Umark Rename panel lost its window: {error}");
+            }
+        })
+        .detach();
+    }
+
+    fn move_workspace_entry_action(
+        &mut self,
+        _: &MoveWorkspaceEntry,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((root, source)) = self.selected_workspace_operation_source(cx) else {
+            return;
+        };
+        let Some(generation) = self.begin_file_operation(cx) else {
+            return;
+        };
+        let affected = self.session_ids_at_or_below(&source);
+        self.suspend_sessions_for_file_operation(&affected);
+        let task = cx
+            .background_executor()
+            .spawn(async move { WorkspaceSourcePreflightJob::new(root, source).run() });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            if let Err(error) = this.update_in(cx, |this, window, cx| {
+                if !this.file_operation_is_current(generation) {
+                    return;
+                }
+                match result {
+                    Ok(authorization) => this.prompt_for_workspace_move(
+                        generation,
+                        authorization,
+                        affected,
+                        window,
+                        cx,
+                    ),
+                    Err(error) => {
+                        this.reject_workspace_file_operation_preflight(
+                            generation,
+                            &affected,
+                            "Move source",
+                            error,
+                            window,
+                            cx,
+                        );
+                    }
+                }
+            }) {
+                eprintln!("Umark Move source preflight lost its window: {error}");
+            }
+        })
+        .detach();
+    }
+
+    fn prompt_for_workspace_move(
+        &mut self,
+        generation: u64,
+        source_authorization: WorkspaceSourceAuthorization,
+        affected: Vec<DocumentSessionId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Move to Workspace Folder".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = receiver.await;
+            if let Err(error) = this.update_in(cx, |this, window, cx| {
+                if !this.file_operation_is_current(generation) {
+                    return;
+                }
+                match result {
+                    Ok(Ok(Some(paths))) => {
+                        let Some(destination_directory) = paths.into_iter().next() else {
+                            this.finish_file_operation(generation, &affected, window, cx);
+                            return;
+                        };
+                        this.preflight_workspace_move_destination(
+                            generation,
+                            source_authorization,
+                            destination_directory,
+                            affected,
+                            window,
+                            cx,
+                        );
+                    }
+                    Ok(Ok(None)) => this.finish_file_operation(generation, &affected, window, cx),
+                    Ok(Err(error)) => {
+                        this.finish_file_operation(generation, &affected, window, cx);
+                        this.record_shell_error(format!("Move panel failed: {error}"), cx);
+                    }
+                    Err(error) => {
+                        this.finish_file_operation(generation, &affected, window, cx);
+                        this.record_shell_error(
+                            format!("Move panel was canceled internally: {error}"),
+                            cx,
+                        );
+                    }
+                }
+            }) {
+                eprintln!("Umark Move panel lost its window: {error}");
+            }
+        })
+        .detach();
+    }
+
+    fn preflight_workspace_move_destination(
+        &mut self,
+        generation: u64,
+        source_authorization: WorkspaceSourceAuthorization,
+        destination_directory: PathBuf,
+        affected: Vec<DocumentSessionId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let root = source_authorization.workspace_root().clone();
+        let task = cx.background_executor().spawn(async move {
+            WorkspaceDirectoryPreflightJob::new(root, destination_directory).run()
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            if let Err(error) = this.update_in(cx, |this, window, cx| {
+                if !this.file_operation_is_current(generation) {
+                    return;
+                }
+                let destination_authorization = match result {
+                    Ok(authorization) => authorization,
+                    Err(error) => {
+                        this.reject_workspace_file_operation_preflight(
+                            generation,
+                            &affected,
+                            "Move destination",
+                            error,
+                            window,
+                            cx,
+                        );
+                        return;
+                    }
+                };
+                let source = source_authorization.path().to_path_buf();
+                let Some(file_name) = source.file_name() else {
+                    this.finish_file_operation(generation, &affected, window, cx);
+                    this.record_shell_error(
+                        String::from("The Workspace root cannot be moved here."),
+                        cx,
+                    );
+                    return;
+                };
+                let destination = destination_authorization.path().join(file_name);
+                let plans = match this.prepare_file_operation_retargets(&source, &destination) {
+                    Ok(plans) => plans,
+                    Err(message) => {
+                        this.finish_file_operation(generation, &affected, window, cx);
+                        this.record_shell_error(message, cx);
+                        return;
+                    }
+                };
+                let job = match WorkspaceFileOperationJob::move_to_directory(
+                    source_authorization,
+                    destination_authorization,
+                ) {
+                    Ok(job) => job,
+                    Err(error) => {
+                        this.finish_file_operation(generation, &affected, window, cx);
+                        this.record_shell_error(format!("Move authorization failed: {error}"), cx);
+                        return;
+                    }
+                };
+                this.spawn_workspace_file_operation(generation, job, plans, window, cx);
+            }) {
+                eprintln!("Umark Move destination preflight lost its window: {error}");
+            }
+        })
+        .detach();
+    }
+
+    fn workspace_creation_context(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Option<(WorkspaceRoot, PathBuf)> {
+        let root = self.workspace_ui.root().cloned();
+        let Some(root) = root else {
+            self.record_shell_error(
+                String::from("Open a Workspace before creating files or folders."),
+                cx,
+            );
+            return None;
+        };
+        let parent = self
+            .workspace_ui
+            .selected_id()
+            .and_then(|id| self.workspace_ui.node(id))
+            .and_then(|node| match node.kind {
+                WorkspaceEntryKind::Directory => Some(node.path.clone()),
+                _ => node.path.parent().map(Path::to_path_buf),
+            })
+            .unwrap_or_else(|| root.canonical_path().to_path_buf());
+        Some((root, parent))
+    }
+
+    fn selected_workspace_operation_source(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Option<(WorkspaceRoot, PathBuf)> {
+        let Some(root) = self.workspace_ui.root().cloned() else {
+            self.record_shell_error(String::from("No Workspace is open."), cx);
+            return None;
+        };
+        let Some(source) = self.workspace_ui.selected_path().map(Path::to_path_buf) else {
+            self.record_shell_error(String::from("Select a Workspace entry first."), cx);
+            return None;
+        };
+        if source == root.canonical_path() {
+            self.record_shell_error(
+                String::from("The Workspace root cannot be renamed or moved by this action."),
+                cx,
+            );
+            return None;
+        }
+        Some((root, source))
+    }
+
+    fn select_workspace_tree_context_identity(
+        &mut self,
+        identity: &WorkspaceTreeContextIdentity,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.workspace_ui.root() != Some(&identity.root) {
+            self.record_shell_error(
+                String::from(
+                    "This file-tree menu belongs to an earlier Workspace. Reopen the menu on the current tree.",
+                ),
+                cx,
+            );
+            return false;
+        }
+        let current_kind = self
+            .workspace_ui
+            .tree()
+            .and_then(|tree| tree.node_for_path(&identity.path))
+            .map(|node| node.kind);
+        if current_kind != Some(identity.kind) {
+            self.record_shell_error(
+                format!(
+                    "This file-tree menu is stale because {:?} is no longer the same tree entry. Reopen the menu before continuing.",
+                    identity.path
+                ),
+                cx,
+            );
+            return false;
+        }
+        if let Err(error) = self.workspace_ui.select_path(&identity.path) {
+            self.record_shell_error(
+                format!("This file-tree menu is stale and was not applied: {error}"),
+                cx,
+            );
+            return false;
+        }
+        true
+    }
+
+    fn prepare_file_operation_retargets(
+        &self,
+        source: &Path,
+        destination: &Path,
+    ) -> Result<Vec<FileOperationRetarget>, String> {
+        let affected = self
+            .tabs
+            .tabs()
+            .iter()
+            .filter_map(|descriptor| {
+                let canonical = descriptor.canonical_path()?;
+                let display = descriptor.path()?;
+                let new_display = retarget_path_prefix(display, source, destination);
+                let new_canonical = retarget_path_prefix(canonical, source, destination);
+                if new_display.is_none() && new_canonical.is_none() {
+                    return None;
+                }
+                let new_canonical_path = new_canonical.unwrap_or_else(|| canonical.to_path_buf());
+                let new_path = new_display.unwrap_or_else(|| new_canonical_path.clone());
+                Some((
+                    descriptor,
+                    canonical.to_path_buf(),
+                    new_path,
+                    new_canonical_path,
+                ))
+            })
+            .collect::<Vec<_>>();
+        let affected_ids = affected
+            .iter()
+            .map(|(descriptor, _, _, _)| descriptor.id)
+            .collect::<HashSet<_>>();
+        let mut planned_targets = HashSet::new();
+        let mut plans = Vec::with_capacity(affected.len());
+        for (descriptor, old_canonical_path, new_path, new_canonical_path) in affected {
+            let ready = self
+                .sessions
+                .get(&descriptor.id)
+                .ok_or_else(|| {
+                    format!(
+                        "Open document session {} is unavailable for the file operation.",
+                        descriptor.id.get()
+                    )
+                })
+                .and_then(|session| match &session.load_state {
+                    DocumentLoadState::Ready { session, .. } => Ok(session),
+                    DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => Err(
+                        format!(
+                            "Wait until document session {} finishes loading before renaming or moving its path.",
+                            descriptor.id.get()
+                        ),
+                    ),
+                })?;
+            ready
+                .persistence()
+                .preflight_file_operation_retarget()
+                .map_err(|error| {
+                    format!(
+                        "Resolve saving or external-file state before renaming or moving this entry: {error}"
+                    )
+                })?;
+            if !planned_targets.insert(new_canonical_path.clone()) {
+                return Err(String::from(
+                    "The file operation would assign two open tabs the same canonical path.",
+                ));
+            }
+            if let Some(existing) = self
+                .tabs
+                .descriptor_for_canonical_path(&new_canonical_path)
+                .filter(|existing| !affected_ids.contains(&existing.id))
+            {
+                return Err(format!(
+                    "The destination is already open in document session {}.",
+                    existing.id.get()
+                ));
+            }
+            if let Some(owner) = self.save_targets.owner(&new_canonical_path)
+                && !affected_ids.contains(&owner)
+            {
+                return Err(format!(
+                    "The destination is reserved by Save As in document session {}.",
+                    owner.get()
+                ));
+            }
+            plans.push(FileOperationRetarget {
+                session_id: descriptor.id,
+                old_canonical_path,
+                new_path,
+                new_canonical_path,
+            });
+        }
+        Ok(plans)
+    }
+
+    fn reject_workspace_file_operation_preflight(
+        &mut self,
+        generation: u64,
+        affected: &[DocumentSessionId],
+        operation: &str,
+        error: umark_workspace::WorkspaceFileOperationError,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(
+            error,
+            umark_workspace::WorkspaceFileOperationError::WorkspaceRootChanged { .. }
+        ) {
+            self.fail_closed_after_uncommitted_workspace_root_change(affected, &error, window, cx);
+        } else {
+            self.record_shell_error(format!("{operation} preflight failed: {error}"), cx);
+        }
+        self.finish_file_operation(generation, affected, window, cx);
+        cx.notify();
+    }
+
+    fn spawn_workspace_file_operation(
+        &mut self,
+        generation: u64,
+        job: WorkspaceFileOperationJob,
+        plans: Vec<FileOperationRetarget>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.file_operation_is_current(generation) {
+            return;
+        }
+        let task = cx.background_executor().spawn(async move { job.run() });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            if let Err(error) = this.update_in(cx, |this, window, cx| {
+                this.accept_workspace_file_operation(generation, plans, result, window, cx);
+            }) {
+                eprintln!("Umark workspace file operation lost its window: {error}");
+            }
+        })
+        .detach();
+    }
+
+    fn accept_workspace_file_operation(
+        &mut self,
+        generation: u64,
+        plans: Vec<FileOperationRetarget>,
+        result: Result<WorkspaceFileOperationOutcome, umark_workspace::WorkspaceFileOperationError>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.file_operation_is_current(generation) {
+            eprintln!("Umark ignored stale workspace file-operation generation {generation}");
+            return;
+        }
+        let affected = plans.iter().map(|plan| plan.session_id).collect::<Vec<_>>();
+        match result {
+            Ok(outcome) => {
+                if outcome.commit_state() == WorkspaceFileOperationCommitState::PathChanged {
+                    self.fail_closed_after_committed_workspace_path_change(
+                        &affected,
+                        outcome.source(),
+                        outcome.destination(),
+                        window,
+                        cx,
+                    );
+                    self.finish_file_operation(generation, &affected, window, cx);
+                    cx.notify();
+                    return;
+                }
+                if self.workspace_ui.root() != Some(outcome.workspace_root()) {
+                    self.fail_closed_after_revalidation_error(
+                        &affected,
+                        &umark_workspace::WorkspaceFileOperationError::WorkspaceRootChanged {
+                            stage: umark_workspace::WorkspaceFileOperationStage::ResolveParent,
+                            path: outcome.workspace_root().canonical_path().to_path_buf(),
+                        },
+                        window,
+                        cx,
+                    );
+                    self.finish_file_operation(generation, &affected, window, cx);
+                    cx.notify();
+                    return;
+                }
+                let task = cx.background_executor().spawn(async move {
+                    let revalidation =
+                        umark_workspace::revalidate_committed_workspace_file_operation(&outcome);
+                    (outcome, revalidation)
+                });
+                cx.spawn_in(window, async move |this, cx| {
+                    let (outcome, revalidation) = task.await;
+                    if let Err(error) = this.update_in(cx, |this, window, cx| {
+                        this.accept_workspace_file_operation_revalidation(
+                            generation,
+                            plans,
+                            outcome,
+                            revalidation,
+                            window,
+                            cx,
+                        );
+                    }) {
+                        eprintln!(
+                            "Umark workspace completion revalidation lost its window: {error}"
+                        );
+                    }
+                })
+                .detach();
+                return;
+            }
+            Err(
+                error @ umark_workspace::WorkspaceFileOperationError::WorkspaceRootChanged {
+                    ..
+                },
+            ) => {
+                self.fail_closed_after_uncommitted_workspace_root_change(
+                    &affected, &error, window, cx,
+                );
+                self.finish_file_operation(generation, &affected, window, cx);
+                cx.notify();
+                return;
+            }
+            Err(error) => self.record_shell_error(
+                format!("Workspace file operation failed without overwriting its target: {error}"),
+                cx,
+            ),
+        }
+        self.finish_file_operation(generation, &affected, window, cx);
+        cx.notify();
+    }
+
+    fn accept_workspace_file_operation_revalidation(
+        &mut self,
+        generation: u64,
+        plans: Vec<FileOperationRetarget>,
+        outcome: WorkspaceFileOperationOutcome,
+        revalidation: Result<(), umark_workspace::WorkspaceFileOperationError>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.file_operation_is_current(generation) {
+            eprintln!(
+                "Umark ignored stale workspace completion revalidation generation {generation}"
+            );
+            return;
+        }
+        let affected = plans.iter().map(|plan| plan.session_id).collect::<Vec<_>>();
+        let revalidation = if self.workspace_ui.root() == Some(outcome.workspace_root()) {
+            revalidation
+        } else {
+            Err(
+                umark_workspace::WorkspaceFileOperationError::WorkspaceRootChanged {
+                    stage: umark_workspace::WorkspaceFileOperationStage::ResolveParent,
+                    path: outcome.workspace_root().canonical_path().to_path_buf(),
+                },
+            )
+        };
+        if let Err(error) = revalidation {
+            self.fail_closed_after_revalidation_error(&affected, &error, window, cx);
+            self.finish_file_operation(generation, &affected, window, cx);
+            cx.notify();
+            return;
+        }
+        self.apply_verified_workspace_file_operation(generation, plans, outcome, window, cx);
+    }
+
+    fn apply_verified_workspace_file_operation(
+        &mut self,
+        generation: u64,
+        plans: Vec<FileOperationRetarget>,
+        outcome: WorkspaceFileOperationOutcome,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let affected = plans.iter().map(|plan| plan.session_id).collect::<Vec<_>>();
+        let mut opened_document = None;
+        let source = outcome.source().map(Path::to_path_buf);
+        let destination = outcome.destination().to_path_buf();
+        let actual_plans = source
+            .as_deref()
+            .map(|source| {
+                self.prepare_file_operation_retargets(source, &destination)
+                    .and_then(|actual| {
+                        let expected_ids = plans
+                            .iter()
+                            .map(|plan| plan.session_id)
+                            .collect::<HashSet<_>>();
+                        let actual_ids = actual
+                            .iter()
+                            .map(|plan| plan.session_id)
+                            .collect::<HashSet<_>>();
+                        if actual_ids == expected_ids {
+                            Ok(actual)
+                        } else {
+                            Err(String::from(
+                                "Open-tab membership changed while the file operation was running; path reconciliation stopped.",
+                            ))
+                        }
+                    })
+            })
+            .transpose();
+        let apply_result = match actual_plans {
+            Ok(Some(actual)) => self.apply_file_operation_retargets(&actual, cx),
+            Ok(None) => Ok(()),
+            Err(message) => Err(message),
+        };
+        if let Err(message) = apply_result {
+            let diagnostic = format!(
+                "The filesystem operation committed, but Umark could not reconcile every affected document session atomically: {message}. The Workspace and all root-backed persistence were disabled; reopen and inspect the Workspace before continuing."
+            );
+            self.fail_closed_after_workspace_root_trust_loss(&affected, diagnostic, window, cx);
+            self.finish_file_operation(generation, &affected, window, cx);
+            cx.notify();
+            return;
+        } else {
+            if let Some(source) = source.as_deref() {
+                self.workspace_ui
+                    .retarget_paths_after_file_operation(source, &destination);
+                self.mark_workspace_expansion_changed(cx);
+                self.record_shell_notice(
+                    String::from(
+                        "Workspace path updated. Relative Markdown links and images were not rewritten automatically.",
+                    ),
+                    cx,
+                );
+            } else {
+                match outcome.kind() {
+                    WorkspaceFileOperationKind::NewMarkdownFile => {
+                        opened_document = Some(destination.clone());
+                        self.record_shell_notice(String::from("Created a new Markdown file."), cx);
+                    }
+                    WorkspaceFileOperationKind::NewFolder => {
+                        if let Some(parent) = destination.parent() {
+                            let mut expanded = self.workspace_ui.expanded_paths().clone();
+                            expanded.insert(parent.to_path_buf());
+                            if let Err(error) = self.workspace_ui.restore_expanded_paths(expanded) {
+                                self.record_shell_error(
+                                    format!(
+                                        "The new folder was created, but its parent could not be expanded: {error}"
+                                    ),
+                                    cx,
+                                );
+                            } else {
+                                self.mark_workspace_expansion_changed(cx);
+                            }
+                        }
+                        self.record_shell_notice(String::from("Created a new folder."), cx);
+                    }
+                    WorkspaceFileOperationKind::RenameFile
+                    | WorkspaceFileOperationKind::RenameDirectory
+                    | WorkspaceFileOperationKind::MoveFile
+                    | WorkspaceFileOperationKind::MoveDirectory => {}
+                }
+            }
+            self.refresh_workspace(window, cx);
+            if source.is_some() {
+                self.reconfigure_file_watching(window, cx);
+                self.mark_tab_state_changed(cx);
+                for id in &affected {
+                    self.prepare_current_recovery_write(*id, window, cx);
+                    Self::emit_document_persistence_changed(*id, cx);
+                }
+            }
+        }
+        self.finish_file_operation(generation, &affected, window, cx);
+        if let Some(path) = opened_document {
+            self.prepare_document_paths(vec![path], window, cx);
+        }
+        cx.notify();
+    }
+
+    fn fail_closed_after_revalidation_error(
+        &mut self,
+        affected: &[DocumentSessionId],
+        error: &umark_workspace::WorkspaceFileOperationError,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let diagnostic = format!(
+            "The filesystem operation committed, but its Workspace root or exact destination identity changed before Umark could reconcile the completion: {error}. Umark did not open or retarget to the replacement path. Reopen and inspect the Workspace before continuing."
+        );
+        self.fail_closed_after_workspace_root_trust_loss(affected, diagnostic, window, cx);
+    }
+
+    fn fail_closed_after_committed_workspace_path_change(
+        &mut self,
+        affected: &[DocumentSessionId],
+        source: Option<&Path>,
+        destination: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let source = source.map_or_else(
+            || String::from("a new Workspace entry"),
+            |path| path.display().to_string(),
+        );
+        let diagnostic = format!(
+            "The filesystem operation from {source} to {} committed through the original Workspace directory, but the Workspace path changed concurrently. Umark did not open or retarget to the unverified path. Reopen the Workspace and inspect the filesystem before continuing.",
+            destination.display()
+        );
+        self.fail_closed_after_workspace_root_trust_loss(affected, diagnostic, window, cx);
+    }
+
+    fn fail_closed_after_uncommitted_workspace_root_change(
+        &mut self,
+        affected: &[DocumentSessionId],
+        error: &umark_workspace::WorkspaceFileOperationError,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let diagnostic = format!(
+            "The Workspace root path changed before the filesystem operation could mutate anything: {error}. Umark closed the untrusted Workspace and disabled affected document persistence. Reopen the intended Workspace before continuing."
+        );
+        self.fail_closed_after_workspace_root_trust_loss(affected, diagnostic, window, cx);
+    }
+
+    fn fail_closed_after_workspace_root_trust_loss(
+        &mut self,
+        affected: &[DocumentSessionId],
+        diagnostic: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let workspace_session_ids = self
+            .workspace_ui
+            .root()
+            .map(|root| {
+                let mut ids = self.session_ids_at_or_below(root.canonical_path());
+                ids.extend(self.session_ids_at_or_below(root.display_path()));
+                ids.sort();
+                ids.dedup();
+                ids
+            })
+            .unwrap_or_default();
+        let mut fail_closed_ids = affected.iter().copied().collect::<HashSet<_>>();
+        fail_closed_ids.extend(workspace_session_ids);
+        let mut fail_closed_ids = fail_closed_ids.into_iter().collect::<Vec<_>>();
+        fail_closed_ids.sort();
+        let mut non_ready_ids = Vec::new();
+
+        for id in &fail_closed_ids {
+            self.persistence_identity_fail_closed_sessions.insert(*id);
+            self.file_watch_fail_closed_sessions.insert(*id);
+            self.autosave_tasks.remove(id);
+            let mark_error = self
+                .sessions
+                .get_mut(id)
+                .map(|session| &mut session.load_state)
+                .and_then(|state| match state {
+                    DocumentLoadState::Ready { session, .. } => {
+                        let result = session
+                            .persistence_mut()
+                            .mark_external_state(ExternalFileState::Inaccessible);
+                        session.set_editing_mode(
+                            RealFileEditingMode::ReadOnlyFileWatchingUnavailable,
+                            cx,
+                        );
+                        Some(result)
+                    }
+                    DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => {
+                        non_ready_ids.push(*id);
+                        None
+                    }
+                })
+                .and_then(Result::err);
+            if let Some(error) = mark_error {
+                if let Some(session) = self.sessions.get_mut(id) {
+                    session.close();
+                }
+                self.record_shell_error(
+                    format!(
+                        "A committed file operation could not mark session {} inaccessible: {error}. Its persistence coordinator was permanently closed and editing remains disabled.",
+                        id.get()
+                    ),
+                    cx,
+                );
+            }
+            self.file_watch_probes.remove(id);
+            self.file_watch_deferred_sessions.remove(id);
+            Self::emit_document_persistence_changed(*id, cx);
+        }
+
+        // Loading and Failed tabs have no accepted in-memory document bytes to
+        // preserve. Closing them invalidates their coordinator tickets and
+        // removes Retry paths into the concurrently replaced Workspace.
+        for id in non_ready_ids {
+            self.force_close_tab(id, window, cx);
+        }
+
+        self.workspace_ui.close_workspace();
+        self.workspace_scan_loading = false;
+        self.workspace_scan_error = None;
+        self.workspace_scan_diagnostic = None;
+        self.workspace_root_request_error = Some(diagnostic.clone());
+        self.mark_workspace_root_changed(cx);
+        self.record_shell_error(diagnostic, cx);
+        self.reconfigure_file_watching(window, cx);
+    }
+
+    fn apply_file_operation_retargets(
+        &mut self,
+        plans: &[FileOperationRetarget],
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        for plan in plans {
+            let ready = self
+                .sessions
+                .get(&plan.session_id)
+                .and_then(|session| match &session.load_state {
+                    DocumentLoadState::Ready { session, .. } => Some(session),
+                    DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+                })
+                .ok_or_else(|| {
+                    format!(
+                        "File operation completed, but document session {} is no longer Ready.",
+                        plan.session_id.get()
+                    )
+                })?;
+            ready
+                .persistence()
+                .preflight_file_operation_retarget()
+                .map_err(|error| {
+                    format!(
+                        "File operation completed, but its retarget invariant changed unexpectedly: {error}"
+                    )
+                })?;
+        }
+        for plan in plans {
+            self.document_view_state_touched
+                .insert(PersistedDocumentViewIdentity::file(
+                    plan.old_canonical_path.clone(),
+                ));
+            if plan.old_canonical_path != plan.new_canonical_path {
+                self.self_save_registry
+                    .remove(&plan.old_canonical_path)
+                    .map_err(|error| {
+                        format!("Old self-save evidence could not be retired: {error}")
+                    })?;
+            }
+            self.tabs
+                .retarget_file(
+                    plan.session_id,
+                    plan.new_path.clone(),
+                    plan.new_canonical_path.clone(),
+                )
+                .map_err(|error| format!("Tab path retarget failed: {error}"))?;
+            let descriptor = self
+                .tabs
+                .descriptor(plan.session_id)
+                .cloned()
+                .ok_or_else(|| String::from("Retargeted tab descriptor disappeared."))?;
+            let session = self.sessions.get_mut(&plan.session_id).ok_or_else(|| {
+                format!(
+                    "Retargeted document session {} disappeared.",
+                    plan.session_id.get()
+                )
+            })?;
+            let ready = match &mut session.load_state {
+                DocumentLoadState::Ready { session, .. } => session,
+                DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => {
+                    return Err(format!(
+                        "Retargeted document session {} stopped being Ready.",
+                        plan.session_id.get()
+                    ));
+                }
+            };
+            if plan.old_canonical_path != plan.new_canonical_path {
+                ready
+                    .persistence_mut()
+                    .retarget_after_file_operation(plan.new_canonical_path.clone())
+                    .map_err(|error| format!("Persistence path retarget failed: {error}"))?;
+            }
+            session.descriptor = descriptor;
+            self.invalidate_path_sensitive_preview_resources(plan.session_id, cx);
+            self.file_watch_probes.remove(&plan.session_id);
+            self.file_watch_deferred_sessions.insert(plan.session_id);
+            self.conflict_reload_requests.remove(&plan.session_id);
+            self.pending_relative_link_anchors.remove(&plan.session_id);
+            self.mark_document_view_state_changed(plan.session_id, cx);
+        }
+        Ok(())
+    }
+
+    fn invalidate_path_sensitive_preview_resources(
+        &mut self,
+        session_id: DocumentSessionId,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(coordinator) = self.image_load_coordinator.as_mut() {
+            coordinator.invalidate_session(session_id);
+        }
+        let preview =
+            self.sessions
+                .get(&session_id)
+                .and_then(|session| match &session.load_state {
+                    DocumentLoadState::Ready { session, .. } => Some(session.preview().clone()),
+                    DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+                });
+        if let Some(preview) = preview {
+            preview.update(cx, |preview, cx| {
+                preview.invalidate_image_resources(cx);
+            });
+        }
+    }
+
     fn reveal_in_finder_action(
         &mut self,
         _: &RevealInFinder,
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(path) = self
-            .tabs
-            .active()
-            .and_then(|id| self.tabs.descriptor(id))
-            .and_then(|tab| tab.path().map(Path::to_path_buf))
-        else {
+        let Some(id) = self.tabs.active() else {
             self.record_shell_error(String::from("No active document to reveal."), cx);
             return;
         };
-        if path.to_str().is_none() {
+        self.reveal_document_in_finder(id, cx);
+    }
+
+    fn reveal_workspace_entry_in_finder_action(
+        &mut self,
+        _: &RevealWorkspaceEntryInFinder,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(path) = self
+            .workspace_ui
+            .selected_path()
+            .map(Path::to_path_buf)
+            .or_else(|| {
+                self.workspace_ui
+                    .root()
+                    .map(|root| root.canonical_path().to_path_buf())
+            })
+        else {
+            self.record_shell_error(String::from("No Workspace entry to reveal."), cx);
+            return;
+        };
+        self.reveal_path_in_finder(&path, cx);
+    }
+
+    fn reveal_captured_workspace_root(
+        &mut self,
+        captured: Option<&WorkspaceRoot>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(captured) = captured else {
+            self.record_shell_error(String::from("No Workspace root to reveal."), cx);
+            return;
+        };
+        if self.workspace_ui.root() != Some(captured) {
             self.record_shell_error(
-                String::from("Finder reveal is unavailable for this non-UTF-8 display path."),
+                String::from(
+                    "This Workspace menu belongs to an earlier root. Reopen the menu on the current Workspace.",
+                ),
                 cx,
             );
             return;
         }
-        cx.reveal_path(&path);
-        self.clear_shell_error();
+        self.reveal_path_in_finder(captured.display_path(), cx);
+    }
+
+    fn reveal_document_in_finder(&mut self, id: DocumentSessionId, cx: &mut Context<Self>) {
+        let Some(path) = self
+            .tabs
+            .descriptor(id)
+            .and_then(|tab| tab.path().map(Path::to_path_buf))
+        else {
+            self.record_shell_error(
+                String::from("This document has no file path to reveal."),
+                cx,
+            );
+            return;
+        };
+        self.reveal_path_in_finder(&path, cx);
+    }
+
+    fn reveal_path_in_finder(&mut self, path: &Path, cx: &mut Context<Self>) {
+        match umark_macos::reveal_item_in_finder(path) {
+            Ok(umark_macos::FinderRevealOutcome::SelectedItem(_)) => {
+                self.record_shell_notice(String::from("Revealed the item in Finder."), cx);
+            }
+            Ok(umark_macos::FinderRevealOutcome::SelectedExistingParent { .. }) => {
+                self.record_shell_notice(
+                    String::from("The item is missing; Finder revealed its existing parent."),
+                    cx,
+                );
+            }
+            Err(error) => {
+                self.record_shell_error(format!("Finder reveal failed: {error}"), cx);
+            }
+        }
+    }
+
+    fn trash_active_document_action(
+        &mut self,
+        _: &MoveActiveDocumentToTrash,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(id) = self.tabs.active() else {
+            self.record_shell_error(String::from("No active document to move to Trash."), cx);
+            return;
+        };
+        self.request_trash_document(id, window, cx);
+    }
+
+    fn trash_workspace_entry_action(
+        &mut self,
+        _: &MoveWorkspaceEntryToTrash,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(path) = self.workspace_ui.selected_path().map(Path::to_path_buf) else {
+            self.record_shell_error(
+                String::from("Select a Workspace entry to move to Trash."),
+                cx,
+            );
+            return;
+        };
+        self.request_trash_path(path, window, cx);
+    }
+
+    fn trash_captured_workspace_root(
+        &mut self,
+        captured: Option<&WorkspaceRoot>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(captured) = captured else {
+            self.record_shell_error(String::from("No Workspace root to move to Trash."), cx);
+            return;
+        };
+        if self.workspace_ui.root() != Some(captured) {
+            self.record_shell_error(
+                String::from(
+                    "This Workspace menu belongs to an earlier root. The current Workspace was not moved to Trash.",
+                ),
+                cx,
+            );
+            return;
+        }
+        let (display_path, canonical_path) = workspace_root_trash_paths(captured);
+        self.request_trash_path_with_identity(display_path, canonical_path, true, window, cx);
+    }
+
+    fn request_trash_document(
+        &mut self,
+        id: DocumentSessionId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = self.sessions.get(&id) else {
+            self.record_shell_error(String::from("The active document session is missing."), cx);
+            return;
+        };
+        match &session.load_state {
+            DocumentLoadState::Loading(_) => {
+                self.record_shell_notice(
+                    String::from(
+                        "Wait for this document to finish loading before moving it to Trash.",
+                    ),
+                    cx,
+                );
+                return;
+            }
+            DocumentLoadState::Failed { .. } => {
+                self.record_shell_notice(
+                    String::from(
+                        "A document that failed to load cannot be moved to Trash from its tab.",
+                    ),
+                    cx,
+                );
+                return;
+            }
+            DocumentLoadState::Ready { session, .. }
+                if session.persistence().external_file_state() != ExternalFileState::InSync =>
+            {
+                self.record_shell_notice(
+                    String::from(
+                        "Resolve the external file conflict or use Save As before moving this document to Trash.",
+                    ),
+                    cx,
+                );
+                return;
+            }
+            DocumentLoadState::Ready { .. } => {}
+        }
+        let Some((operation_path, canonical_identity)) =
+            self.tabs.descriptor(id).and_then(document_trash_paths)
+        else {
+            self.record_shell_error(
+                String::from("Only a file-backed document can be moved to Trash."),
+                cx,
+            );
+            return;
+        };
+        self.request_trash_path_with_identity(
+            operation_path,
+            canonical_identity,
+            false,
+            window,
+            cx,
+        );
+    }
+
+    fn request_trash_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.request_trash_path_with_identity(path.clone(), path, false, window, cx);
+    }
+
+    fn request_trash_path_with_identity(
+        &mut self,
+        operation_path: PathBuf,
+        affected_identity: PathBuf,
+        trashes_workspace_root: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(generation) = self.begin_file_operation(cx) else {
+            return;
+        };
+        let affected = self.session_ids_for_trash(&operation_path, &affected_identity);
+        if affected.iter().any(|id| self.session_has_active_save(*id)) {
+            self.finish_file_operation(generation, &affected, window, cx);
+            self.record_shell_notice(
+                String::from("Wait for active saves before moving files to Trash."),
+                cx,
+            );
+            return;
+        }
+        let unresolved_external_state = affected.iter().any(|id| {
+            self.sessions.get(id).is_some_and(|session| {
+                matches!(
+                    &session.load_state,
+                    DocumentLoadState::Ready { session, .. }
+                        if session.persistence().external_file_state()
+                            != ExternalFileState::InSync
+                )
+            })
+        });
+        if unresolved_external_state {
+            self.finish_file_operation(generation, &affected, window, cx);
+            self.record_shell_notice(
+                String::from(
+                    "Resolve external file conflicts for every affected tab before moving this item to Trash.",
+                ),
+                cx,
+            );
+            return;
+        }
+        self.suspend_sessions_for_file_operation(&affected);
+        let (workspace_root, workspace_identity_path) = workspace_trash_guard(
+            self.workspace_ui.root(),
+            &operation_path,
+            &affected_identity,
+        );
+        let plan = TrashPreflightPlan {
+            operation_path,
+            affected_identity,
+            trashes_workspace_root,
+            affected,
+            workspace_root,
+            workspace_identity_path,
+        };
+        let worker_plan = plan.clone();
+        let task = cx.background_executor().spawn(async move {
+            let expected_identity = if let (Some(root), Some(identity_path)) = (
+                worker_plan.workspace_root.as_ref(),
+                worker_plan.workspace_identity_path.as_deref(),
+            ) {
+                umark_workspace::prepare_workspace_trash_identity(
+                    root,
+                    &worker_plan.operation_path,
+                    identity_path,
+                )
+                .map(workspace_identity_for_native_trash)
+                .map_err(TrashOperationFailure::WorkspaceBeforeMutation)?
+            } else {
+                umark_macos::inspect_file_system_item_identity(&worker_plan.operation_path)
+                    .map_err(TrashOperationFailure::NativeSafe)?
+            };
+            Ok(PreparedTrashRequest {
+                plan: worker_plan,
+                expected_identity,
+            })
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            if let Err(error) = this.update_in(cx, |this, window, cx| {
+                this.accept_trash_preflight(generation, plan, result, window, cx);
+            }) {
+                eprintln!("Umark Trash identity preflight lost its window: {error}");
+            }
+        })
+        .detach();
+    }
+
+    fn accept_trash_preflight(
+        &mut self,
+        generation: u64,
+        plan: TrashPreflightPlan,
+        result: Result<PreparedTrashRequest, TrashOperationFailure>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.file_operation_is_current(generation) {
+            eprintln!("Umark Trash ignored stale identity preflight generation {generation}");
+            return;
+        }
+        let prepared = match result {
+            Ok(prepared) => prepared,
+            Err(TrashOperationFailure::WorkspaceBeforeMutation(
+                error @ umark_workspace::WorkspaceFileOperationError::WorkspaceRootChanged {
+                    ..
+                },
+            )) => {
+                self.fail_closed_after_uncommitted_workspace_root_change(
+                    &plan.affected,
+                    &error,
+                    window,
+                    cx,
+                );
+                self.finish_file_operation(generation, &plan.affected, window, cx);
+                return;
+            }
+            Err(TrashOperationFailure::WorkspaceBeforeMutation(error)) => {
+                self.record_shell_error(
+                    format!("Move to Trash was cancelled before confirmation: {error}"),
+                    cx,
+                );
+                self.finish_file_operation(generation, &plan.affected, window, cx);
+                return;
+            }
+            Err(TrashOperationFailure::NativeSafe(error)) => {
+                self.record_shell_error(
+                    format!("Move to Trash was cancelled before confirmation: {error}"),
+                    cx,
+                );
+                self.finish_file_operation(generation, &plan.affected, window, cx);
+                return;
+            }
+            Err(
+                TrashOperationFailure::WorkspaceAfterNative(_)
+                | TrashOperationFailure::IdentityUncertain(_),
+            ) => {
+                self.record_shell_error(
+                    String::from("Move to Trash preflight returned an invalid completion state."),
+                    cx,
+                );
+                self.finish_file_operation(generation, &plan.affected, window, cx);
+                return;
+            }
+        };
+        let display = prepared.plan.operation_path.to_string_lossy().into_owned();
+        let prompt = window.prompt(
+            PromptLevel::Warning,
+            "Move this item to Trash?",
+            Some(&format!(
+                "{}\n\nThis uses the macOS Trash and never permanently deletes the item. Open tabs stay available; unsaved local text remains in memory and Recovery.",
+                display
+            )),
+            &["Move to Trash", "Cancel"],
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            let answer = prompt.await;
+            if let Err(error) = this.update_in(cx, |this, window, cx| match answer {
+                Ok(0) => this.spawn_trash_operation(generation, prepared, window, cx),
+                Ok(_) | Err(_) => {
+                    this.finish_file_operation(generation, &plan.affected, window, cx);
+                }
+            }) {
+                eprintln!("Umark Trash confirmation lost its window: {error}");
+            }
+        })
+        .detach();
+    }
+
+    fn spawn_trash_operation(
+        &mut self,
+        generation: u64,
+        request: PreparedTrashRequest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.file_operation_is_current(generation) {
+            return;
+        }
+        let worker_request = request.clone();
+        let task = cx
+            .background_executor()
+            .spawn(async move { run_guarded_trash_operation(&worker_request) });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            if let Err(error) = this.update_in(cx, |this, window, cx| {
+                this.accept_trash_completion(generation, request, result, window, cx);
+            }) {
+                eprintln!("Umark Trash completion lost its window: {error}");
+            }
+        })
+        .detach();
+    }
+
+    fn accept_trash_completion(
+        &mut self,
+        generation: u64,
+        request: PreparedTrashRequest,
+        result: Result<(PathBuf, umark_macos::TrashItemOutcome), TrashOperationFailure>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.file_operation_is_current(generation) {
+            eprintln!("Umark Trash ignored stale file-operation generation {generation}");
+            return;
+        }
+        let affected = request.plan.affected.clone();
+        match result {
+            Ok((_path, outcome)) => {
+                if let Err(error) = self.reconcile_successful_trash(&request, &outcome, cx) {
+                    self.fail_closed_after_ambiguous_loose_trash(&affected, error, window, cx);
+                }
+                if request.plan.trashes_workspace_root {
+                    self.workspace_ui.close_workspace();
+                    self.workspace_scan_loading = false;
+                    self.workspace_scan_error = None;
+                    self.workspace_scan_diagnostic = None;
+                    self.workspace_root_request_error = Some(String::from(
+                        "The Workspace root was moved to Trash. Open tabs remain available.",
+                    ));
+                    self.mark_workspace_root_changed(cx);
+                } else {
+                    self.refresh_workspace(window, cx);
+                }
+                let notice = if outcome.source_was_symbolic_link {
+                    "Moved the symbolic link to macOS Trash. Open tabs now use their existing canonical targets."
+                } else {
+                    "Moved the item to macOS Trash. Open tabs were retained and now reflect DeletedOnDisk."
+                };
+                self.record_shell_notice(String::from(notice), cx);
+                self.reconfigure_file_watching(window, cx);
+            }
+            Err(TrashOperationFailure::WorkspaceBeforeMutation(
+                error @ umark_workspace::WorkspaceFileOperationError::WorkspaceRootChanged {
+                    ..
+                },
+            )) => self.fail_closed_after_uncommitted_workspace_root_change(
+                &affected,
+                &error,
+                window,
+                cx,
+            ),
+            Err(TrashOperationFailure::WorkspaceBeforeMutation(error)) => {
+                self.record_shell_error(
+                    format!(
+                        "Move to Trash failed; the original item was not permanently deleted: {error}"
+                    ),
+                    cx,
+                );
+            }
+            Err(TrashOperationFailure::NativeSafe(error)) => self.record_shell_error(
+                format!(
+                    "Move to Trash failed before a committed removal; no permanent-delete fallback was used: {error}"
+                ),
+                cx,
+            ),
+            Err(TrashOperationFailure::WorkspaceAfterNative(error)) => {
+                let diagnostic = format!(
+                    "The macOS Trash operation started, but Workspace root identity was lost before its result could be reconciled: {error}. Umark closed the untrusted Workspace and disabled affected persistence."
+                );
+                self.fail_closed_after_workspace_root_trust_loss(
+                    &affected,
+                    diagnostic,
+                    window,
+                    cx,
+                );
+            }
+            Err(TrashOperationFailure::IdentityUncertain(error)) => {
+                let diagnostic = format!(
+                    "macOS could not prove whether the confirmed item reached Trash: {error}. Persistence was disabled until the file location is reopened and verified."
+                );
+                if request.plan.workspace_root.is_some() {
+                    self.fail_closed_after_workspace_root_trust_loss(
+                        &affected,
+                        diagnostic,
+                        window,
+                        cx,
+                    );
+                } else {
+                    self.fail_closed_after_ambiguous_loose_trash(
+                        &affected,
+                        diagnostic,
+                        window,
+                        cx,
+                    );
+                }
+            }
+        }
+        self.finish_file_operation(generation, &affected, window, cx);
+        cx.notify();
+    }
+
+    fn reconcile_successful_trash(
+        &mut self,
+        request: &PreparedTrashRequest,
+        outcome: &umark_macos::TrashItemOutcome,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let mut deleted = Vec::new();
+        let mut aliases = Vec::new();
+        for id in &request.plan.affected {
+            let descriptor = self.tabs.descriptor(*id).ok_or_else(|| {
+                format!(
+                    "Trash completed, but affected tab {} disappeared before reconciliation.",
+                    id.get()
+                )
+            })?;
+            let display_removed = descriptor.path().is_some_and(|path| {
+                path == request.plan.operation_path
+                    || path.starts_with(&request.plan.operation_path)
+            });
+            let canonical_removed = descriptor.canonical_path().is_some_and(|path| {
+                path == request.plan.affected_identity
+                    || path.starts_with(&request.plan.affected_identity)
+            });
+            if outcome.source_was_symbolic_link {
+                if display_removed {
+                    aliases.push(*id);
+                }
+            } else if canonical_removed {
+                deleted.push(*id);
+            } else if display_removed {
+                // A real directory may contain a symlink alias whose canonical
+                // target is outside that directory. Trash removed the alias
+                // path, not the target document.
+                aliases.push(*id);
+            } else {
+                return Err(format!(
+                    "Trash completed, but tab {} matched neither the removed canonical subtree nor its display alias.",
+                    id.get()
+                ));
+            }
+        }
+
+        for id in deleted {
+            self.mark_session_deleted_after_trash(id, cx)?;
+        }
+        self.retarget_trashed_aliases(&aliases, cx)?;
+        Ok(())
+    }
+
+    fn mark_session_deleted_after_trash(
+        &mut self,
+        id: DocumentSessionId,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let failed_before_ready = self
+            .sessions
+            .get_mut(&id)
+            .is_some_and(UiDocumentSession::fail_unready_after_trash);
+        if failed_before_ready {
+            if let Some(coordinator) = self.load_coordinator.as_mut() {
+                coordinator.close(id);
+            }
+            self.pending_relative_link_anchors.remove(&id);
+            self.file_watch_probes.remove(&id);
+            self.file_watch_deferred_sessions.remove(&id);
+            Self::emit_document_persistence_changed(id, cx);
+            return Ok(());
+        }
+        let mark_result = self
+            .sessions
+            .get_mut(&id)
+            .map(|session| &mut session.load_state)
+            .and_then(|state| match state {
+                DocumentLoadState::Ready { session, .. } => Some(
+                    session
+                        .persistence_mut()
+                        .mark_external_state(ExternalFileState::DeletedOnDisk),
+                ),
+                DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+            })
+            .ok_or_else(|| format!("Trashed document session {} is missing.", id.get()))?;
+        mark_result.map_err(|error| {
+            format!("A trashed tab could not record DeletedOnDisk safely: {error}")
+        })?;
+        // A user-confirmed Trash removes the identity Umark was authorized to
+        // persist. A same-path, same-byte replacement is still a different
+        // filesystem object and must not regain watcher or Autosave authority.
+        // Save As/Recreate commits through an explicit verified target and is
+        // the only path (besides closing the session) that clears this latch.
+        self.persistence_identity_fail_closed_sessions.insert(id);
+        self.file_watch_fail_closed_sessions.insert(id);
+        self.autosave_tasks.remove(&id);
+        self.file_watch_probes.remove(&id);
+        self.file_watch_deferred_sessions.remove(&id);
+        Self::emit_document_persistence_changed(id, cx);
+        Ok(())
+    }
+
+    fn retarget_trashed_aliases(
+        &mut self,
+        affected: &[DocumentSessionId],
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let retargets = affected
+            .iter()
+            .map(|id| {
+                self.tabs
+                    .descriptor(*id)
+                    .and_then(|descriptor| descriptor.canonical_path())
+                    .map(Path::to_path_buf)
+                    .map(|canonical_path| (*id, canonical_path))
+                    .ok_or_else(|| {
+                        format!(
+                            "The alias was moved to Trash, but tab {} has no canonical target.",
+                            id.get()
+                        )
+                    })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+
+        for (id, canonical_path) in retargets {
+            self.tabs
+                .retarget_file(id, canonical_path.clone(), canonical_path)
+                .map_err(|error| {
+                    format!(
+                        "The symbolic link was moved to Trash, but tab {} could not switch to its canonical target: {error}",
+                        id.get()
+                    )
+                })?;
+            let descriptor = self.tabs.descriptor(id).cloned().ok_or_else(|| {
+                format!(
+                    "The symbolic link was moved to Trash, but tab {} disappeared during path reconciliation.",
+                    id.get()
+                )
+            })?;
+            let session = self.sessions.get_mut(&id).ok_or_else(|| {
+                format!(
+                    "The symbolic link was moved to Trash, but session {} disappeared during path reconciliation.",
+                    id.get()
+                )
+            })?;
+            session.descriptor = descriptor;
+            self.invalidate_path_sensitive_preview_resources(id, cx);
+            self.mark_document_view_state_changed(id, cx);
+        }
+        self.mark_tab_state_changed(cx);
+        Ok(())
+    }
+
+    fn fail_closed_after_ambiguous_loose_trash(
+        &mut self,
+        affected: &[DocumentSessionId],
+        diagnostic: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut non_ready = Vec::new();
+        for id in affected {
+            self.persistence_identity_fail_closed_sessions.insert(*id);
+            self.file_watch_fail_closed_sessions.insert(*id);
+            let mut persistence_error = None;
+            match self
+                .sessions
+                .get_mut(id)
+                .map(|session| &mut session.load_state)
+            {
+                Some(DocumentLoadState::Ready { session, .. }) => {
+                    if let Err(error) = session
+                        .persistence_mut()
+                        .mark_external_state(ExternalFileState::Inaccessible)
+                    {
+                        persistence_error = Some(error.to_string());
+                    }
+                    session
+                        .set_editing_mode(RealFileEditingMode::ReadOnlyFileWatchingUnavailable, cx);
+                }
+                Some(DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. }) => {
+                    non_ready.push(*id);
+                }
+                None => {}
+            }
+            if let Some(error) = persistence_error {
+                if let Some(session) = self.sessions.get_mut(id) {
+                    session.close();
+                }
+                self.record_shell_error(
+                    format!(
+                        "Ambiguous Trash state could not mark session {} inaccessible: {error}. Its persistence coordinator was closed.",
+                        id.get()
+                    ),
+                    cx,
+                );
+            }
+            self.autosave_tasks.remove(id);
+            self.file_watch_probes.remove(id);
+            self.file_watch_deferred_sessions.remove(id);
+            Self::emit_document_persistence_changed(*id, cx);
+        }
+        for id in non_ready {
+            self.force_close_tab(id, window, cx);
+        }
+        self.record_shell_error(diagnostic, cx);
+        self.reconfigure_file_watching(window, cx);
+    }
+
+    fn begin_file_operation(&mut self, cx: &mut Context<Self>) -> Option<u64> {
+        let save_in_flight = self.sessions.values().any(|session| {
+            matches!(
+                &session.load_state,
+                DocumentLoadState::Ready { session, .. }
+                    if session.persistence().has_pending_save_work()
+            )
+        });
+        if self.file_operation_active
+            || self.save_as_interaction.is_some()
+            || !self.save_targets.is_empty()
+            || save_in_flight
+            || self.workspace_root_request_loading
+            || self.pending_close_batch.is_some()
+            || self.close_prompt_active
+            || self.close_save_waiting.is_some()
+            || self.recovery_prompt_active
+            || !self.conflict_prompt_sessions.is_empty()
+        {
+            self.record_shell_notice(
+                String::from(
+                    "Finish the current close decision, file dialog, or Workspace operation first.",
+                ),
+                cx,
+            );
+            return None;
+        }
+        if self.native_termination_review_active {
+            self.record_shell_notice(
+                String::from("File operations are blocked during application termination review."),
+                cx,
+            );
+            return None;
+        }
+        let Some(generation) = self.file_operation_generation.checked_add(1) else {
+            self.record_shell_error(String::from("File-operation generation is exhausted."), cx);
+            return None;
+        };
+        self.file_operation_generation = generation;
+        self.file_operation_active = true;
+        Some(generation)
+    }
+
+    fn file_operation_is_current(&self, generation: u64) -> bool {
+        self.file_operation_active && self.file_operation_generation == generation
+    }
+
+    fn finish_file_operation(
+        &mut self,
+        generation: u64,
+        affected: &[DocumentSessionId],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.file_operation_is_current(generation) {
+            return;
+        }
+        self.file_operation_active = false;
+        for id in affected {
+            self.file_operation_sessions.remove(id);
+            self.resume_deferred_file_watch_session(*id, window, cx);
+        }
+        let autosave_sessions = self
+            .sessions
+            .iter()
+            .filter_map(|(id, session)| match &session.load_state {
+                DocumentLoadState::Ready { session, .. }
+                    if session.is_dirty(cx)
+                        && !session.persistence().is_untitled()
+                        && !self.persistence_identity_fail_closed_sessions.contains(id)
+                        && session.persistence().target().is_some_and(|path| {
+                            file_watch_targets_cover_path(&self.file_watch_active_targets, path)
+                        }) =>
+                {
+                    Some(*id)
+                }
+                DocumentLoadState::Ready { .. }
+                | DocumentLoadState::Loading(_)
+                | DocumentLoadState::Failed { .. } => None,
+            })
+            .collect::<Vec<_>>();
+        for id in autosave_sessions {
+            self.schedule_debounced_autosave(id, window, cx);
+        }
+        self.advance_deferred_conflict_queue(window, cx);
+        cx.notify();
+    }
+
+    fn suspend_sessions_for_file_operation(&mut self, affected: &[DocumentSessionId]) {
+        for id in affected {
+            self.file_operation_sessions.insert(*id);
+            self.autosave_tasks.remove(id);
+            self.file_watch_deferred_sessions.insert(*id);
+        }
+    }
+
+    fn session_ids_at_or_below(&self, path: &Path) -> Vec<DocumentSessionId> {
+        self.tabs
+            .tabs()
+            .iter()
+            .filter(|descriptor| {
+                let contains = |candidate: &Path| candidate == path || candidate.starts_with(path);
+                descriptor.canonical_path().is_some_and(contains)
+                    || descriptor.path().is_some_and(contains)
+            })
+            .map(|descriptor| descriptor.id)
+            .collect()
+    }
+
+    fn session_ids_for_trash(
+        &self,
+        operation_path: &Path,
+        affected_identity: &Path,
+    ) -> Vec<DocumentSessionId> {
+        let mut affected = self.session_ids_at_or_below(affected_identity);
+        affected.extend(self.session_ids_at_or_below(operation_path));
+        affected.sort();
+        affected.dedup();
+        affected
+    }
+
+    fn session_has_active_save(&self, id: DocumentSessionId) -> bool {
+        self.sessions.get(&id).is_some_and(|session| {
+            matches!(
+                &session.load_state,
+                DocumentLoadState::Ready { session, .. }
+                    if matches!(session.persistence().state(), DocumentPersistenceState::Saving { .. })
+            )
+        })
     }
 
     fn tree_row_clicked(
@@ -8304,6 +11081,15 @@ impl UmarkRoot {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.file_operation_active {
+            self.record_shell_notice(
+                String::from(
+                    "Finder drops are blocked during a Workspace file operation. Drop the items again after it finishes.",
+                ),
+                cx,
+            );
+            return;
+        }
         let Some(drop_generation) = self.external_drop_generation.checked_add(1) else {
             self.record_shell_error(String::from("External drop generation is exhausted."), cx);
             return;
@@ -8392,6 +11178,15 @@ impl UmarkRoot {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.file_operation_active {
+            self.record_shell_notice(
+                String::from(
+                    "A Finder drop completed during a Workspace file operation and was rejected. Drop the items again after it finishes.",
+                ),
+                cx,
+            );
+            return;
+        }
         if let Some(folder) = classification.workspace_folder {
             if folder_drop_epoch_is_current(epoch, self.external_drop_epoch) {
                 self.note_workspace_intent(cx);
@@ -9164,6 +11959,7 @@ impl UmarkRoot {
                     title,
                     error.message().into(),
                     palette,
+                    error.is_retryable(),
                     cx.listener(move |this, _, window, cx| {
                         this.retry_document(retry_id, window, cx);
                     }),
@@ -9223,17 +12019,31 @@ impl UmarkRoot {
                     }
                     Some(DocumentLoadState::Failed { .. }) => DocumentTabVisualState::LoadFailed,
                 };
+                let operations_enabled = !self.file_operation_active
+                    && self.save_as_interaction.is_none()
+                    && self.sessions.get(&id).is_some_and(|session| {
+                        matches!(&session.load_state, DocumentLoadState::Ready { .. })
+                    });
+                let file_backed = descriptor.path().is_some();
                 let activate_weak = weak.clone();
                 let close_weak = weak.clone();
                 let menu_close_weak = weak.clone();
                 let menu_others_weak = weak.clone();
                 let menu_right_weak = weak.clone();
+                let menu_save_weak = weak.clone();
+                let menu_save_as_weak = weak.clone();
+                let menu_reveal_weak = weak.clone();
+                let menu_trash_weak = weak.clone();
                 render_document_tab(
                     format!("document-tab-{}", id.get()).into(),
                     title,
                     full_path,
-                    self.tabs.active() == Some(id),
-                    visual_state,
+                    DocumentTabState {
+                        active: self.tabs.active() == Some(id),
+                        visual: visual_state,
+                        operations_enabled,
+                        file_backed,
+                    },
                     palette,
                     DocumentTabHandlers {
                         activate: Rc::new(move |_, window, cx| {
@@ -9262,6 +12072,34 @@ impl UmarkRoot {
                             if let Some(shell) = menu_right_weak.upgrade() {
                                 shell.update(cx, |this, cx| {
                                     this.close_tabs_to_right(id, window, cx);
+                                });
+                            }
+                        }),
+                        save: Rc::new(move |window, cx| {
+                            if let Some(shell) = menu_save_weak.upgrade() {
+                                shell.update(cx, |this, cx| {
+                                    this.save_document_by_id(id, window, cx);
+                                });
+                            }
+                        }),
+                        save_as: Rc::new(move |window, cx| {
+                            if let Some(shell) = menu_save_as_weak.upgrade() {
+                                shell.update(cx, |this, cx| {
+                                    this.save_document_as_by_id(id, window, cx);
+                                });
+                            }
+                        }),
+                        reveal: Rc::new(move |_, cx| {
+                            if let Some(shell) = menu_reveal_weak.upgrade() {
+                                shell.update(cx, |this, cx| {
+                                    this.reveal_document_in_finder(id, cx);
+                                });
+                            }
+                        }),
+                        trash: Rc::new(move |window, cx| {
+                            if let Some(shell) = menu_trash_weak.upgrade() {
+                                shell.update(cx, |this, cx| {
+                                    this.request_trash_document(id, window, cx);
                                 });
                             }
                         }),
@@ -9395,8 +12233,10 @@ impl UmarkRoot {
         cx: &mut Context<Self>,
     ) -> Option<gpui::AnyElement> {
         let node = self.workspace_ui.node(id)?;
+        let root = self.workspace_ui.root()?.clone();
         let kind = node.kind;
         let depth = node.depth;
+        let path = node.path.clone();
         let label: SharedString = node.display_name.to_string_lossy().into_owned().into();
         let tooltip: SharedString = node.path.to_string_lossy().into_owned().into();
         let selected = self.workspace_ui.selected_id() == Some(id);
@@ -9415,6 +12255,9 @@ impl UmarkRoot {
             | WorkspaceEntryKind::SymlinkDirectory => palette.text_muted,
             _ => palette.text_primary,
         };
+        let operations_enabled = !self.file_operation_active && self.save_as_interaction.is_none();
+        let context_weak = cx.weak_entity();
+        let context_identity = WorkspaceTreeContextIdentity { root, path, kind };
 
         Some(
             h_flex()
@@ -9435,6 +12278,157 @@ impl UmarkRoot {
                 .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                     this.tree_row_clicked(id, event.click_count(), window, cx);
                 }))
+                .context_menu(move |menu, _, cx| {
+                    if let Some(shell) = context_weak.upgrade() {
+                        let opened_identity = context_identity.clone();
+                        shell.update(cx, |this, cx| {
+                            let _ =
+                                this.select_workspace_tree_context_identity(&opened_identity, cx);
+                        });
+                    }
+                    let new_file_weak = context_weak.clone();
+                    let new_folder_weak = context_weak.clone();
+                    let rename_weak = context_weak.clone();
+                    let move_weak = context_weak.clone();
+                    let reveal_weak = context_weak.clone();
+                    let trash_weak = context_weak.clone();
+                    let refresh_weak = context_weak.clone();
+                    let new_file_identity = context_identity.clone();
+                    let new_folder_identity = context_identity.clone();
+                    let rename_identity = context_identity.clone();
+                    let move_identity = context_identity.clone();
+                    let reveal_identity = context_identity.clone();
+                    let trash_identity = context_identity.clone();
+                    menu.item(
+                        PopupMenuItem::new("New Markdown File…")
+                            .disabled(!operations_enabled)
+                            .on_click(move |_, window, cx| {
+                                if let Some(shell) = new_file_weak.upgrade() {
+                                    shell.update(cx, |this, cx| {
+                                        if this.select_workspace_tree_context_identity(
+                                            &new_file_identity,
+                                            cx,
+                                        ) {
+                                            this.new_workspace_markdown_file_action(
+                                                &NewWorkspaceMarkdownFile,
+                                                window,
+                                                cx,
+                                            );
+                                        }
+                                    });
+                                }
+                            }),
+                    )
+                    .item(
+                        PopupMenuItem::new("New Folder…")
+                            .disabled(!operations_enabled)
+                            .on_click(move |_, window, cx| {
+                                if let Some(shell) = new_folder_weak.upgrade() {
+                                    shell.update(cx, |this, cx| {
+                                        if this.select_workspace_tree_context_identity(
+                                            &new_folder_identity,
+                                            cx,
+                                        ) {
+                                            this.new_workspace_folder_action(
+                                                &NewWorkspaceFolder,
+                                                window,
+                                                cx,
+                                            );
+                                        }
+                                    });
+                                }
+                            }),
+                    )
+                    .item(PopupMenuItem::separator())
+                    .item(
+                        PopupMenuItem::new("Rename…")
+                            .disabled(!operations_enabled)
+                            .on_click(move |_, window, cx| {
+                                if let Some(shell) = rename_weak.upgrade() {
+                                    shell.update(cx, |this, cx| {
+                                        if this.select_workspace_tree_context_identity(
+                                            &rename_identity,
+                                            cx,
+                                        ) {
+                                            this.rename_workspace_entry_action(
+                                                &RenameWorkspaceEntry,
+                                                window,
+                                                cx,
+                                            );
+                                        }
+                                    });
+                                }
+                            }),
+                    )
+                    .item(
+                        PopupMenuItem::new("Move…")
+                            .disabled(!operations_enabled)
+                            .on_click(move |_, window, cx| {
+                                if let Some(shell) = move_weak.upgrade() {
+                                    shell.update(cx, |this, cx| {
+                                        if this.select_workspace_tree_context_identity(
+                                            &move_identity,
+                                            cx,
+                                        ) {
+                                            this.move_workspace_entry_action(
+                                                &MoveWorkspaceEntry,
+                                                window,
+                                                cx,
+                                            );
+                                        }
+                                    });
+                                }
+                            }),
+                    )
+                    .item(
+                        PopupMenuItem::new("Reveal in Finder").on_click(move |_, window, cx| {
+                            if let Some(shell) = reveal_weak.upgrade() {
+                                shell.update(cx, |this, cx| {
+                                    if this.select_workspace_tree_context_identity(
+                                        &reveal_identity,
+                                        cx,
+                                    ) {
+                                        this.reveal_workspace_entry_in_finder_action(
+                                            &RevealWorkspaceEntryInFinder,
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                });
+                            }
+                        }),
+                    )
+                    .item(
+                        PopupMenuItem::new("Move to Trash…")
+                            .disabled(!operations_enabled)
+                            .on_click(move |_, window, cx| {
+                                if let Some(shell) = trash_weak.upgrade() {
+                                    shell.update(cx, |this, cx| {
+                                        if this.select_workspace_tree_context_identity(
+                                            &trash_identity,
+                                            cx,
+                                        ) {
+                                            this.trash_workspace_entry_action(
+                                                &MoveWorkspaceEntryToTrash,
+                                                window,
+                                                cx,
+                                            );
+                                        }
+                                    });
+                                }
+                            }),
+                    )
+                    .item(PopupMenuItem::separator())
+                    .item(
+                        PopupMenuItem::new("Refresh Workspace").on_click(move |_, window, cx| {
+                            if let Some(shell) = refresh_weak.upgrade() {
+                                shell.update(cx, |this, cx| {
+                                    this.refresh_workspace(window, cx);
+                                });
+                            }
+                        }),
+                    )
+                })
                 .child(
                     div()
                         .id(format!("workspace-tree-disclosure-{}", id.get()))
@@ -9471,6 +12465,7 @@ impl UmarkRoot {
 
 impl Render for UmarkRoot {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.start_pending_relative_link_navigation(window, cx);
         let palette = ShellPalette::from_theme(&self.state.resolved_theme);
         let typography = ShellTypography::from_theme(&self.state.resolved_theme);
         let layout = ShellLayout::resolve(
@@ -9503,6 +12498,8 @@ impl Render for UmarkRoot {
                 .into_owned()
                 .into()
         });
+        let reveal_root_identity = self.workspace_ui.root().cloned();
+        let trash_root_identity = reveal_root_identity.clone();
         let mode_state = self.mode_switcher_state(cx);
         let source_mode_weak = cx.weak_entity();
         let preview_mode_weak = source_mode_weak.clone();
@@ -9592,6 +12589,8 @@ impl Render for UmarkRoot {
             .on_action(cx.listener(Self::cycle_theme_action))
             .on_action(cx.listener(Self::open_file_action))
             .on_action(cx.listener(Self::new_document_action))
+            .on_action(cx.listener(Self::new_workspace_markdown_file_action))
+            .on_action(cx.listener(Self::new_workspace_folder_action))
             .on_action(cx.listener(Self::open_folder_action))
             .on_action(cx.listener(Self::save_document_action))
             .on_action(cx.listener(Self::save_document_as_action))
@@ -9602,6 +12601,11 @@ impl Render for UmarkRoot {
             .on_action(cx.listener(Self::previous_tab_action))
             .on_action(cx.listener(Self::refresh_workspace_action))
             .on_action(cx.listener(Self::reveal_in_finder_action))
+            .on_action(cx.listener(Self::reveal_workspace_entry_in_finder_action))
+            .on_action(cx.listener(Self::rename_workspace_entry_action))
+            .on_action(cx.listener(Self::move_workspace_entry_action))
+            .on_action(cx.listener(Self::trash_workspace_entry_action))
+            .on_action(cx.listener(Self::trash_active_document_action))
             .on_action(cx.listener(Self::open_selected_workspace_entry_action))
             .on_action(cx.listener(Self::quit_action))
             .when(cfg!(debug_assertions), |root| {
@@ -9629,9 +12633,27 @@ impl Render for UmarkRoot {
                             &palette,
                             root_name,
                             workspace_tree,
-                            cx.listener(Self::open_folder_click),
-                            cx.listener(Self::refresh_workspace_click),
-                            cx.listener(Self::toggle_left_click),
+                            WorkspaceSidebarHandlers {
+                                open_folder: Rc::new(cx.listener(Self::open_folder_click)),
+                                refresh: Rc::new(cx.listener(Self::refresh_workspace_click)),
+                                reveal_root: {
+                                    let captured = reveal_root_identity.clone();
+                                    Rc::new(cx.listener(move |this, _, _, cx| {
+                                        this.reveal_captured_workspace_root(captured.as_ref(), cx);
+                                    }))
+                                },
+                                trash_root: {
+                                    let captured = trash_root_identity.clone();
+                                    Rc::new(cx.listener(move |this, _, window, cx| {
+                                        this.trash_captured_workspace_root(
+                                            captured.as_ref(),
+                                            window,
+                                            cx,
+                                        );
+                                    }))
+                                },
+                                collapse: Rc::new(cx.listener(Self::toggle_left_click)),
+                            },
                         );
                         h_flex()
                             .h_full()
@@ -9716,6 +12738,7 @@ impl Render for UmarkRoot {
 fn collect_file_watch_targets(
     workspace_root: Option<&WorkspaceRoot>,
     tabs: &TabModel,
+    excluded_sessions: &HashSet<DocumentSessionId>,
 ) -> Vec<FileWatchTarget> {
     let mut targets = Vec::new();
     if let Some(root) = workspace_root {
@@ -9724,6 +12747,9 @@ fn collect_file_watch_targets(
         ));
     }
     for descriptor in tabs.tabs() {
+        if excluded_sessions.contains(&descriptor.id) {
+            continue;
+        }
         let Some(path) = descriptor.canonical_path() else {
             continue;
         };
@@ -10724,6 +13750,33 @@ const fn surface_label(surface: ShellSurface) -> &'static str {
     }
 }
 
+fn retarget_path_prefix(path: &Path, source: &Path, destination: &Path) -> Option<PathBuf> {
+    if path == source {
+        return Some(destination.to_path_buf());
+    }
+    path.strip_prefix(source)
+        .ok()
+        .map(|suffix| destination.join(suffix))
+}
+
+fn lossless_rename_prompt_default(source: &Path) -> Option<String> {
+    source.file_name()?.to_str().map(str::to_owned)
+}
+
+fn workspace_root_trash_paths(root: &WorkspaceRoot) -> (PathBuf, PathBuf) {
+    (
+        root.display_path().to_path_buf(),
+        root.canonical_path().to_path_buf(),
+    )
+}
+
+fn document_trash_paths(descriptor: &umark_workspace::TabDescriptor) -> Option<(PathBuf, PathBuf)> {
+    Some((
+        descriptor.path()?.to_path_buf(),
+        descriptor.canonical_path()?.to_path_buf(),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use std::any::TypeId;
@@ -10763,7 +13816,7 @@ mod tests {
         tabs.open_or_focus(loose.clone(), loose.clone())?;
         tabs.open_or_focus(loose.clone(), loose.clone())?;
 
-        let targets = collect_file_watch_targets(Some(&root), &tabs);
+        let targets = collect_file_watch_targets(Some(&root), &tabs, &HashSet::new());
         assert_eq!(targets.len(), 2);
         assert!(targets.contains(&FileWatchTarget::workspace_root(
             root.canonical_path().to_path_buf()
@@ -10772,6 +13825,28 @@ mod tests {
 
         std::fs::remove_dir_all(root_path)?;
         std::fs::remove_dir_all(loose_root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn deleted_tabs_do_not_poison_watcher_targets_after_one_tab_save_as()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut tabs = TabModel::new();
+        let first_path = PathBuf::from("/missing/trashed-workspace/first.md");
+        let second_path = PathBuf::from("/missing/trashed-workspace/second.md");
+        let first = tabs.open_or_focus(first_path.clone(), first_path)?.id;
+        let second = tabs.open_or_focus(second_path.clone(), second_path)?.id;
+        let mut excluded = HashSet::from([first, second]);
+
+        assert!(collect_file_watch_targets(None, &tabs, &excluded).is_empty());
+
+        let saved_as = PathBuf::from("/existing/new-location/first.md");
+        tabs.retarget_file(first, saved_as.clone(), saved_as.clone())?;
+        excluded.remove(&first);
+        assert_eq!(
+            collect_file_watch_targets(None, &tabs, &excluded),
+            vec![FileWatchTarget::loose_file(saved_as)]
+        );
         Ok(())
     }
 
@@ -10878,6 +13953,1838 @@ mod tests {
             &newer
         ));
         Ok(())
+    }
+
+    #[test]
+    fn path_retarget_is_prefix_exact_and_does_not_touch_siblings() {
+        let source = Path::new("/workspace/notes");
+        let destination = Path::new("/workspace/archive/notes");
+        assert_eq!(
+            retarget_path_prefix(
+                Path::new("/workspace/notes/中文 😀.md"),
+                source,
+                destination
+            ),
+            Some(PathBuf::from("/workspace/archive/notes/中文 😀.md"))
+        );
+        assert_eq!(
+            retarget_path_prefix(source, source, destination),
+            Some(destination.to_path_buf())
+        );
+        assert_eq!(
+            retarget_path_prefix(
+                Path::new("/workspace/notes-other/a.md"),
+                source,
+                destination
+            ),
+            None
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rename_prompt_never_roundtrips_a_non_utf8_filename_through_lossy_text() {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+
+        let raw_name = OsString::from_vec(vec![b'n', b'o', b't', b'e', 0xff, b'.', b'm', b'd']);
+        let source = PathBuf::from("/workspace").join(&raw_name);
+        assert!(lossless_rename_prompt_default(&source).is_none());
+        assert_eq!(
+            source
+                .file_name()
+                .unwrap_or_else(|| panic!("non-UTF-8 source lost its filename"))
+                .as_bytes(),
+            raw_name.as_os_str().as_bytes(),
+            "a displayed replacement character must never become a rename default"
+        );
+    }
+
+    #[gpui::test]
+    fn stale_tree_context_path_never_falls_back_to_prior_selection_or_starts_an_operation(
+        cx: &mut TestAppContext,
+    ) {
+        let scratch = scratch_directory("stale-tree-context");
+        let workspace = scratch.join("workspace");
+        std::fs::create_dir_all(&workspace)
+            .unwrap_or_else(|error| panic!("failed to create stale-tree Workspace: {error}"));
+        let prior = workspace.join("prior.md");
+        let stale = workspace.join("stale.md");
+        std::fs::write(&prior, b"prior")
+            .unwrap_or_else(|error| panic!("failed to write prior row: {error}"));
+        std::fs::write(&stale, b"stale")
+            .unwrap_or_else(|error| panic!("failed to write stale row: {error}"));
+        let prior = std::fs::canonicalize(&prior)
+            .unwrap_or_else(|error| panic!("failed to canonicalize prior row: {error}"));
+        let stale = std::fs::canonicalize(&stale)
+            .unwrap_or_else(|error| panic!("failed to canonicalize stale row: {error}"));
+        let root = WorkspaceRoot::from_path_blocking(&workspace)
+            .unwrap_or_else(|error| panic!("failed to resolve stale-tree Workspace: {error}"));
+        let initial_tree = scan_test_workspace(&root);
+        let stale_kind = initial_tree
+            .node_for_path(&stale)
+            .map(|node| node.kind)
+            .unwrap_or_else(|| panic!("initial tree omitted stale row"));
+        let identity = WorkspaceTreeContextIdentity {
+            root: root.clone(),
+            path: stale.clone(),
+            kind: stale_kind,
+        };
+        std::fs::remove_file(&stale)
+            .unwrap_or_else(|error| panic!("failed to remove stale row: {error}"));
+        let refreshed_tree = scan_test_workspace(&root);
+
+        let (_shell, _cx) = cx.add_window_view(move |window, cx| {
+            let mut shell = UmarkRoot::new(window, cx);
+            shell.workspace_ui.set_root(root);
+            shell
+                .workspace_ui
+                .apply_tree(initial_tree)
+                .unwrap_or_else(|error| panic!("failed to apply initial tree: {error}"));
+            shell
+                .workspace_ui
+                .select_path(&prior)
+                .unwrap_or_else(|error| panic!("failed to select prior row: {error}"));
+            shell
+                .workspace_ui
+                .apply_tree(refreshed_tree)
+                .unwrap_or_else(|error| panic!("failed to apply refreshed tree: {error}"));
+
+            assert!(!shell.select_workspace_tree_context_identity(&identity, cx));
+            assert_eq!(shell.workspace_ui.selected_path(), Some(prior.as_path()));
+            assert!(!shell.file_operation_active);
+            assert!(prior.exists());
+            assert!(!stale.exists());
+            assert!(
+                shell
+                    .last_shell_error
+                    .as_deref()
+                    .is_some_and(|error| error.contains("file-tree menu is stale"))
+            );
+            shell
+        });
+        std::fs::remove_dir_all(scratch)
+            .unwrap_or_else(|error| panic!("failed to clean stale-tree fixture: {error}"));
+    }
+
+    #[gpui::test]
+    fn stale_workspace_root_menu_never_targets_the_replacement_root(cx: &mut TestAppContext) {
+        let scratch = scratch_directory("stale-root-context");
+        let old_path = scratch.join("old-root");
+        let current_path = scratch.join("current-root");
+        std::fs::create_dir_all(&old_path)
+            .unwrap_or_else(|error| panic!("failed to create old root: {error}"));
+        std::fs::create_dir_all(&current_path)
+            .unwrap_or_else(|error| panic!("failed to create current root: {error}"));
+        let old_root = WorkspaceRoot::from_path_blocking(&old_path)
+            .unwrap_or_else(|error| panic!("failed to resolve old root: {error}"));
+        let current_root = WorkspaceRoot::from_path_blocking(&current_path)
+            .unwrap_or_else(|error| panic!("failed to resolve current root: {error}"));
+        let current_for_window = current_root.clone();
+
+        let (_shell, _cx) = cx.add_window_view(move |window, cx| {
+            let mut shell = UmarkRoot::new(window, cx);
+            shell.workspace_ui.set_root(current_for_window.clone());
+            shell.trash_captured_workspace_root(Some(&old_root), window, cx);
+            assert_eq!(shell.workspace_ui.root(), Some(&current_for_window));
+            assert!(!shell.file_operation_active);
+            assert!(old_path.is_dir());
+            assert!(current_path.is_dir());
+            shell
+        });
+        std::fs::remove_dir_all(scratch)
+            .unwrap_or_else(|error| panic!("failed to clean stale-root fixture: {error}"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_workspace_root_trash_targets_selected_link_not_canonical_directory()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let scratch = scratch_directory("symlink-root-trash-identity");
+        let target = scratch.join("real-workspace");
+        let selected_link = scratch.join("selected-workspace");
+        std::fs::create_dir_all(&target)?;
+        std::os::unix::fs::symlink(&target, &selected_link)?;
+        let root = WorkspaceRoot::from_path_blocking(&selected_link)?;
+
+        let (operation_path, affected_identity) = workspace_root_trash_paths(&root);
+        assert_eq!(operation_path, selected_link);
+        assert_eq!(affected_identity, std::fs::canonicalize(&target)?);
+        assert_ne!(operation_path, affected_identity);
+        assert!(target.is_dir());
+        let (guard, identity_path) =
+            workspace_trash_guard(Some(&root), &operation_path, &affected_identity);
+        assert_eq!(guard, Some(root.clone()));
+        assert_eq!(
+            identity_path,
+            Some(root.canonical_path().to_path_buf()),
+            "core preflight must bind the selected root symlink and its canonical target"
+        );
+
+        let file_target = target.join("note.md");
+        let selected_file_link = scratch.join("selected-note.md");
+        std::fs::write(&file_target, b"target")?;
+        std::os::unix::fs::symlink(&file_target, &selected_file_link)?;
+        let mut tabs = TabModel::new();
+        let opened = tabs.open_or_focus(
+            selected_file_link.clone(),
+            std::fs::canonicalize(&file_target)?,
+        )?;
+        let (document_operation, document_identity) = tabs
+            .descriptor(opened.id)
+            .and_then(document_trash_paths)
+            .ok_or("file-backed descriptor expected")?;
+        assert_eq!(document_operation, selected_file_link);
+        assert_eq!(document_identity, std::fs::canonicalize(&file_target)?);
+
+        let in_root_alias = root.canonical_path().join("alias.md");
+        std::os::unix::fs::symlink(Path::new("note.md"), &in_root_alias)?;
+        let (_, identity_path) = workspace_trash_guard(Some(&root), &in_root_alias, &file_target);
+        assert_eq!(identity_path, Some(in_root_alias.clone()));
+
+        std::fs::remove_file(operation_path)?;
+        std::fs::remove_dir_all(scratch)?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn renaming_symlink_file_retargets_display_alias_without_moving_target(
+        cx: &mut TestAppContext,
+    ) {
+        let scratch = scratch_directory("rename-symlink-file");
+        let workspace = scratch.join("workspace");
+        std::fs::create_dir_all(&workspace)
+            .unwrap_or_else(|error| panic!("failed to create symlink Workspace: {error}"));
+        let target = workspace.join("target.md");
+        let alias = workspace.join("alias.md");
+        let renamed_alias = workspace.join("renamed-alias.md");
+        std::fs::write(&target, b"# target\n")
+            .unwrap_or_else(|error| panic!("failed to write symlink target: {error}"));
+        std::os::unix::fs::symlink(Path::new("target.md"), &alias)
+            .unwrap_or_else(|error| panic!("failed to create Markdown symlink: {error}"));
+        let workspace_root = WorkspaceRoot::from_path_blocking(&workspace)
+            .unwrap_or_else(|error| panic!("failed to open symlink Workspace: {error}"));
+        let canonical_target = std::fs::canonicalize(&target)
+            .unwrap_or_else(|error| panic!("failed to canonicalize symlink target: {error}"));
+        let loaded = load_utf8_file_blocking(&canonical_target)
+            .unwrap_or_else(|error| panic!("failed to load symlink target: {error}"));
+
+        let (_root, _cx) = cx.add_window_view(move |window, cx| {
+            let mut shell = UmarkRoot::new(window, cx);
+            shell.workspace_ui.set_root(workspace_root.clone());
+            let id = install_ready_test_document(
+                &mut shell,
+                alias.clone(),
+                canonical_target.clone(),
+                loaded,
+                true,
+                window,
+                cx,
+            );
+            let plans = shell
+                .prepare_file_operation_retargets(&alias, &renamed_alias)
+                .unwrap_or_else(|error| panic!("symlink rename preflight failed: {error}"));
+            assert_eq!(plans.len(), 1);
+            assert_eq!(plans[0].new_path, renamed_alias);
+            assert_eq!(plans[0].new_canonical_path, canonical_target);
+
+            let authorization = WorkspaceSourcePreflightJob::new(workspace_root, alias.clone())
+                .run()
+                .unwrap_or_else(|error| panic!("symlink authorization failed: {error}"));
+            let outcome = WorkspaceFileOperationJob::rename(authorization, "renamed-alias.md")
+                .run()
+                .unwrap_or_else(|error| panic!("symlink rename failed: {error}"));
+            let actual_destination = outcome.destination().to_path_buf();
+            let exact_plans = shell
+                .prepare_file_operation_retargets(&alias, &actual_destination)
+                .unwrap_or_else(|error| panic!("symlink reconciliation failed: {error}"));
+            shell
+                .apply_file_operation_retargets(&exact_plans, cx)
+                .unwrap_or_else(|error| panic!("symlink retarget failed: {error}"));
+
+            let descriptor = shell
+                .tabs
+                .descriptor(id)
+                .unwrap_or_else(|| panic!("symlink tab disappeared"));
+            assert_eq!(descriptor.path(), Some(actual_destination.as_path()));
+            assert_eq!(
+                descriptor.canonical_path(),
+                Some(canonical_target.as_path())
+            );
+            let ready = shell
+                .sessions
+                .get(&id)
+                .and_then(|session| match &session.load_state {
+                    DocumentLoadState::Ready { session, .. } => Some(session),
+                    DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+                })
+                .unwrap_or_else(|| panic!("symlink Ready session disappeared"));
+            assert_eq!(
+                ready.persistence().target(),
+                Some(canonical_target.as_path())
+            );
+            assert!(target.is_file());
+            assert!(!alias.exists());
+            assert!(actual_destination.is_symlink());
+            shell
+        });
+        std::fs::remove_dir_all(scratch)
+            .unwrap_or_else(|error| panic!("failed to clean symlink rename fixture: {error}"));
+    }
+
+    #[gpui::test]
+    fn ten_mib_rename_and_move_preserve_document_editor_preview_and_undo_entities(
+        cx: &mut TestAppContext,
+    ) {
+        const TEN_MIB: usize = 10 * 1024 * 1024;
+        let scratch = scratch_directory("file-operation-10-mib");
+        let workspace = scratch.join("workspace");
+        let notes = workspace.join("notes");
+        let archive = workspace.join("archive");
+        std::fs::create_dir_all(&notes)
+            .unwrap_or_else(|error| panic!("failed to create notes fixture: {error}"));
+        std::fs::create_dir_all(&archive)
+            .unwrap_or_else(|error| panic!("failed to create archive fixture: {error}"));
+        let source = notes.join("large.md");
+        std::fs::write(&source, vec![b'a'; TEN_MIB])
+            .unwrap_or_else(|error| panic!("failed to write 10 MiB fixture: {error}"));
+        let root_identity = WorkspaceRoot::from_path_blocking(&workspace)
+            .unwrap_or_else(|error| panic!("failed to create Workspace root: {error}"));
+        let source = std::fs::canonicalize(source)
+            .unwrap_or_else(|error| panic!("failed to canonicalize 10 MiB fixture: {error}"));
+        let loaded = load_utf8_file_blocking(&source)
+            .unwrap_or_else(|error| panic!("failed to load 10 MiB fixture: {error}"));
+        let renamed = notes.join("renamed-large.md");
+        let moved = archive.join("renamed-large.md");
+
+        let (_root, _cx) = cx.add_window_view(move |window, cx| {
+            let mut shell = UmarkRoot::new(window, cx);
+            shell.workspace_ui.set_root(root_identity.clone());
+            let id = install_ready_test_document(
+                &mut shell,
+                source.clone(),
+                source.clone(),
+                loaded,
+                true,
+                window,
+                cx,
+            );
+            let identities = shell
+                .sessions
+                .get(&id)
+                .and_then(|session| match &session.load_state {
+                    DocumentLoadState::Ready { session, .. } => Some((
+                        session.document().entity_id(),
+                        session.source_editor().entity_id(),
+                        session.preview().entity_id(),
+                    )),
+                    DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+                })
+                .unwrap_or_else(|| panic!("10 MiB Ready session missing"));
+            let preview_generation = shell
+                .sessions
+                .get(&id)
+                .map(UiDocumentSession::preview_generation)
+                .unwrap_or_else(|| panic!("10 MiB Preview generation missing"));
+            let old_path_image_ticket = match shell
+                .image_load_coordinator
+                .as_mut()
+                .unwrap_or_else(|| panic!("10 MiB image coordinator missing"))
+                .prepare(id, preview_generation, 10_000)
+                .unwrap_or_else(|error| panic!("image request preparation failed: {error}"))
+            {
+                LocalImageLoadPreparation::Spawn(ticket) => ticket,
+                LocalImageLoadPreparation::Coalesced(_) => {
+                    panic!("first 10 MiB image request unexpectedly coalesced")
+                }
+            };
+            let _rename_preflight = shell
+                .prepare_file_operation_retargets(&source, &renamed)
+                .unwrap_or_else(|error| panic!("rename preflight failed: {error}"));
+            let rename_authorization =
+                WorkspaceSourcePreflightJob::new(root_identity.clone(), source.clone())
+                    .run()
+                    .unwrap_or_else(|error| panic!("10 MiB rename authorization failed: {error}"));
+            let rename =
+                WorkspaceFileOperationJob::rename(rename_authorization, "renamed-large.md")
+                    .run()
+                    .unwrap_or_else(|error| panic!("10 MiB rename failed: {error}"));
+            let actual_renamed = rename.destination().to_path_buf();
+            let rename_plans = shell
+                .prepare_file_operation_retargets(&source, &actual_renamed)
+                .unwrap_or_else(|error| panic!("exact rename reconciliation failed: {error}"));
+            shell
+                .apply_file_operation_retargets(&rename_plans, cx)
+                .unwrap_or_else(|error| panic!("rename reconciliation failed: {error}"));
+            assert_eq!(
+                shell
+                    .image_load_coordinator
+                    .as_mut()
+                    .unwrap_or_else(|| panic!("10 MiB image coordinator missing after rename"))
+                    .accept(&old_path_image_ticket, Some(preview_generation)),
+                LocalImageLoadAcceptance::StaleGeneration
+            );
+            let renamed_path_image_ticket = match shell
+                .image_load_coordinator
+                .as_mut()
+                .unwrap_or_else(|| panic!("10 MiB image coordinator missing after invalidation"))
+                .prepare(id, preview_generation, 10_000)
+                .unwrap_or_else(|error| panic!("renamed image request failed: {error}"))
+            {
+                LocalImageLoadPreparation::Spawn(ticket) => ticket,
+                LocalImageLoadPreparation::Coalesced(_) => {
+                    panic!("renamed path image request unexpectedly coalesced")
+                }
+            };
+            assert!(actual_renamed.ends_with(Path::new("notes/renamed-large.md")));
+
+            let _move_preflight = shell
+                .prepare_file_operation_retargets(&actual_renamed, &moved)
+                .unwrap_or_else(|error| panic!("move preflight failed: {error}"));
+            let move_source =
+                WorkspaceSourcePreflightJob::new(root_identity.clone(), actual_renamed.clone())
+                    .run()
+                    .unwrap_or_else(|error| {
+                        panic!("10 MiB move source authorization failed: {error}")
+                    });
+            let move_destination = WorkspaceDirectoryPreflightJob::new(root_identity, archive)
+                .run()
+                .unwrap_or_else(|error| {
+                    panic!("10 MiB move destination authorization failed: {error}")
+                });
+            let moved_outcome =
+                WorkspaceFileOperationJob::move_to_directory(move_source, move_destination)
+                    .unwrap_or_else(|error| panic!("10 MiB move authorization failed: {error}"))
+                    .run()
+                    .unwrap_or_else(|error| panic!("10 MiB move failed: {error}"));
+            let actual_moved = moved_outcome.destination().to_path_buf();
+            let move_plans = shell
+                .prepare_file_operation_retargets(&actual_renamed, &actual_moved)
+                .unwrap_or_else(|error| panic!("exact move reconciliation failed: {error}"));
+            shell
+                .apply_file_operation_retargets(&move_plans, cx)
+                .unwrap_or_else(|error| panic!("move reconciliation failed: {error}"));
+            assert_eq!(
+                shell
+                    .image_load_coordinator
+                    .as_mut()
+                    .unwrap_or_else(|| panic!("10 MiB image coordinator missing after move"))
+                    .accept(&renamed_path_image_ticket, Some(preview_generation)),
+                LocalImageLoadAcceptance::StaleGeneration
+            );
+            assert!(actual_moved.ends_with(Path::new("archive/renamed-large.md")));
+
+            let ready = shell
+                .sessions
+                .get(&id)
+                .and_then(|session| match &session.load_state {
+                    DocumentLoadState::Ready { session, .. } => Some(session),
+                    DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+                })
+                .unwrap_or_else(|| panic!("retargeted 10 MiB Ready session missing"));
+            assert_eq!(
+                identities,
+                (
+                    ready.document().entity_id(),
+                    ready.source_editor().entity_id(),
+                    ready.preview().entity_id(),
+                )
+            );
+            assert!(ready.document().read(cx).can_undo());
+            assert_eq!(
+                ready.document().read(cx).len_bytes(),
+                TEN_MIB + " dirty".len()
+            );
+            assert_eq!(ready.persistence().target(), Some(actual_moved.as_path()));
+            assert_eq!(
+                shell
+                    .tabs
+                    .descriptor(id)
+                    .and_then(|tab| tab.canonical_path()),
+                Some(actual_moved.as_path())
+            );
+            let persisted = shell.persistence_snapshot(cx);
+            assert_eq!(persisted.workspace.open_tabs, vec![actual_moved.clone()]);
+            assert_eq!(persisted.workspace.active_tab, Some(actual_moved.clone()));
+            let watcher_targets =
+                collect_file_watch_targets(shell.workspace_ui.root(), &shell.tabs, &HashSet::new());
+            assert_eq!(
+                watcher_targets,
+                vec![FileWatchTarget::workspace_root(
+                    shell
+                        .workspace_ui
+                        .root()
+                        .unwrap_or_else(|| panic!("Workspace root disappeared"))
+                        .canonical_path()
+                        .to_path_buf()
+                )]
+            );
+            assert_eq!(
+                std::fs::metadata(&actual_moved)
+                    .unwrap_or_else(|error| panic!("moved file missing: {error}"))
+                    .len(),
+                TEN_MIB as u64
+            );
+            shell
+        });
+        std::fs::remove_dir_all(scratch)
+            .unwrap_or_else(|error| panic!("failed to clean 10 MiB fixture: {error}"));
+    }
+
+    #[gpui::test]
+    fn relative_link_fragment_reveals_heading_and_missing_anchor_keeps_document_open(
+        cx: &mut TestAppContext,
+    ) {
+        let scratch = scratch_directory("relative-link-anchor");
+        std::fs::create_dir_all(&scratch)
+            .unwrap_or_else(|error| panic!("failed to create link fixture: {error}"));
+        let path = scratch.join("linked.md");
+        std::fs::write(&path, b"# Target Heading\n\nBody")
+            .unwrap_or_else(|error| panic!("failed to write link fixture: {error}"));
+        let canonical = std::fs::canonicalize(&path)
+            .unwrap_or_else(|error| panic!("failed to canonicalize link fixture: {error}"));
+        let loaded = load_utf8_file_blocking(&canonical)
+            .unwrap_or_else(|error| panic!("failed to load link fixture: {error}"));
+
+        let (_root, _cx) = cx.add_window_view(move |window, cx| {
+            let mut shell = UmarkRoot::new(window, cx);
+            let id = install_ready_test_document(
+                &mut shell,
+                canonical.clone(),
+                canonical,
+                loaded,
+                false,
+                window,
+                cx,
+            );
+            let snapshot = shell
+                .sessions
+                .get(&id)
+                .and_then(|session| match &session.load_state {
+                    DocumentLoadState::Ready { session, .. } => {
+                        Some(session.document().read(cx).snapshot())
+                    }
+                    DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+                })
+                .unwrap_or_else(|| panic!("relative-link Ready session missing"));
+            let completion = shell
+                .sessions
+                .get_mut(&id)
+                .unwrap_or_else(|| panic!("relative-link UI session missing"))
+                .analysis_mut()
+                .prepare_default(snapshot)
+                .unwrap_or_else(|error| panic!("relative-link parse preparation failed: {error}"))
+                .into_job()
+                .unwrap_or_else(|| panic!("relative-link first parse unexpectedly coalesced"))
+                .run();
+            let acceptance = shell
+                .sessions
+                .get_mut(&id)
+                .unwrap_or_else(|| panic!("relative-link UI session missing for acceptance"))
+                .analysis_mut()
+                .accept_classified(completion);
+            assert_eq!(acceptance, AnalysisCompletionAcceptance::Accepted);
+            let (render_document, preview) = shell
+                .sessions
+                .get(&id)
+                .and_then(|session| {
+                    let document = session.analysis().current_render_document()?;
+                    let preview = match &session.load_state {
+                        DocumentLoadState::Ready { session, .. } => session.preview().clone(),
+                        DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => {
+                            return None;
+                        }
+                    };
+                    Some((document, preview))
+                })
+                .unwrap_or_else(|| panic!("relative-link accepted render document missing"));
+            preview.update(cx, |preview, cx| preview.set_document(render_document, cx));
+
+            shell
+                .pending_relative_link_anchors
+                .insert(id, String::from("target-heading"));
+            shell.reveal_pending_relative_link_anchor(id, cx);
+            assert!(!shell.pending_relative_link_anchors.contains_key(&id));
+            let selection = shell
+                .sessions
+                .get(&id)
+                .and_then(|session| match &session.load_state {
+                    DocumentLoadState::Ready { session, .. } => {
+                        Some(session.source_editor().read(cx).selection())
+                    }
+                    DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+                })
+                .unwrap_or_else(|| panic!("relative-link editor missing"));
+            assert_eq!(selection.head.offset, Utf8Offset::new(0));
+
+            shell
+                .pending_relative_link_anchors
+                .insert(id, String::from("missing-heading"));
+            shell.reveal_pending_relative_link_anchor(id, cx);
+            assert!(!shell.pending_relative_link_anchors.contains_key(&id));
+            assert!(shell.last_shell_notice.as_deref().is_some_and(|notice| {
+                notice.contains("heading #missing-heading was not found")
+            }));
+            shell
+        });
+        std::fs::remove_dir_all(scratch)
+            .unwrap_or_else(|error| panic!("failed to clean link fixture: {error}"));
+    }
+
+    #[gpui::test]
+    fn late_relative_link_completion_is_rejected_after_source_path_moves(cx: &mut TestAppContext) {
+        let scratch = scratch_directory("relative-link-source-move");
+        let old_parent = scratch.join("old");
+        let new_parent = scratch.join("new");
+        std::fs::create_dir_all(&old_parent)
+            .unwrap_or_else(|error| panic!("failed to create old parent: {error}"));
+        std::fs::create_dir_all(&new_parent)
+            .unwrap_or_else(|error| panic!("failed to create new parent: {error}"));
+        let source = old_parent.join("document.md");
+        let old_target = old_parent.join("other.md");
+        let new_target = new_parent.join("other.md");
+        std::fs::write(&source, b"[Other](other.md)")
+            .unwrap_or_else(|error| panic!("failed to write source: {error}"));
+        std::fs::write(&old_target, b"# Old target")
+            .unwrap_or_else(|error| panic!("failed to write old target: {error}"));
+        std::fs::write(&new_target, b"# New target")
+            .unwrap_or_else(|error| panic!("failed to write new target: {error}"));
+        let workspace = WorkspaceRoot::from_path_blocking(&scratch)
+            .unwrap_or_else(|error| panic!("failed to resolve Workspace: {error}"));
+        let canonical_source = std::fs::canonicalize(&source)
+            .unwrap_or_else(|error| panic!("failed to canonicalize source: {error}"));
+        let loaded = load_utf8_file_blocking(&canonical_source)
+            .unwrap_or_else(|error| panic!("failed to load source: {error}"));
+        let old_resolution = RelativeMarkdownLink::try_new("other.md")
+            .unwrap_or_else(|error| panic!("failed to parse relative link: {error}"))
+            .resolve_blocking(&workspace, &canonical_source)
+            .unwrap_or_else(|error| panic!("failed to resolve old relative link: {error}"));
+
+        let (_root, _cx) = cx.add_window_view(move |window, cx| {
+            let mut shell = UmarkRoot::new(window, cx);
+            shell.workspace_ui.set_root(workspace.clone());
+            let id = install_ready_test_document(
+                &mut shell,
+                canonical_source.clone(),
+                canonical_source.clone(),
+                loaded,
+                true,
+                window,
+                cx,
+            );
+            let request = PendingRelativeLinkNavigation {
+                source_session_id: id,
+                source_preview_generation: shell
+                    .sessions
+                    .get(&id)
+                    .map(UiDocumentSession::preview_generation)
+                    .unwrap_or_else(|| panic!("source Preview generation missing")),
+                source_canonical_path: canonical_source.clone(),
+                destination: String::from("other.md"),
+            };
+            let move_source =
+                WorkspaceSourcePreflightJob::new(workspace.clone(), canonical_source.clone())
+                    .run()
+                    .unwrap_or_else(|error| panic!("failed to authorize source move: {error}"));
+            let move_destination = WorkspaceDirectoryPreflightJob::new(workspace, new_parent)
+                .run()
+                .unwrap_or_else(|error| panic!("failed to authorize move destination: {error}"));
+            let outcome =
+                WorkspaceFileOperationJob::move_to_directory(move_source, move_destination)
+                    .unwrap_or_else(|error| panic!("failed to prepare source move: {error}"))
+                    .run()
+                    .unwrap_or_else(|error| panic!("failed to move source: {error}"));
+            let moved_source = outcome.destination().to_path_buf();
+            let plans = shell
+                .prepare_file_operation_retargets(&canonical_source, &moved_source)
+                .unwrap_or_else(|error| panic!("failed to prepare move reconciliation: {error}"));
+            shell
+                .apply_file_operation_retargets(&plans, cx)
+                .unwrap_or_else(|error| panic!("failed to reconcile source move: {error}"));
+
+            shell.accept_relative_link_navigation(request, Ok(old_resolution), window, cx);
+            assert_eq!(shell.tabs.tabs().len(), 1);
+            assert_eq!(
+                shell
+                    .tabs
+                    .descriptor(id)
+                    .and_then(|descriptor| descriptor.canonical_path()),
+                Some(moved_source.as_path())
+            );
+            assert!(shell.last_shell_notice.as_deref().is_some_and(|notice| {
+                notice.contains("cancelled because the source document moved")
+            }));
+            shell
+        });
+        std::fs::remove_dir_all(scratch)
+            .unwrap_or_else(|error| panic!("failed to clean relative-link race fixture: {error}"));
+    }
+
+    #[gpui::test]
+    fn confirmed_trash_identity_latch_survives_same_byte_watcher_activation(
+        cx: &mut TestAppContext,
+    ) {
+        let scratch = scratch_directory("trash-same-byte-replacement");
+        let workspace = scratch.join("workspace");
+        std::fs::create_dir_all(&workspace)
+            .unwrap_or_else(|error| panic!("failed to create Trash replacement fixture: {error}"));
+        let file = workspace.join("note.md");
+        let trashed = scratch.join("trashed-note.md");
+        std::fs::write(&file, b"baseline")
+            .unwrap_or_else(|error| panic!("failed to write Trash replacement fixture: {error}"));
+        let canonical = std::fs::canonicalize(&file)
+            .unwrap_or_else(|error| panic!("failed to canonicalize Trash fixture: {error}"));
+        let loaded = load_utf8_file_blocking(&canonical)
+            .unwrap_or_else(|error| panic!("failed to load Trash replacement fixture: {error}"));
+        let workspace_for_window = workspace.clone();
+
+        let (_root, _cx) = cx.add_window_view(move |window, cx| {
+            let mut shell = UmarkRoot::new(window, cx);
+            let id = install_ready_test_document(
+                &mut shell,
+                file.clone(),
+                canonical,
+                loaded,
+                true,
+                window,
+                cx,
+            );
+            let revision = shell
+                .ready_document_revision(id, cx)
+                .unwrap_or_else(|| panic!("dirty Trash replacement revision missing"));
+            let delayed_autosave = shell
+                .durability
+                .prepare_debounced_autosave(id, revision)
+                .unwrap_or_else(|error| panic!("failed to prepare delayed Autosave: {error}"))
+                .unwrap_or_else(|| panic!("delayed Autosave unexpectedly disabled"));
+
+            std::fs::rename(&file, &trashed)
+                .unwrap_or_else(|error| panic!("failed to stage confirmed Trash: {error}"));
+            shell
+                .mark_session_deleted_after_trash(id, cx)
+                .unwrap_or_else(|error| panic!("failed to record confirmed Trash: {error}"));
+            std::fs::write(&file, b"baseline").unwrap_or_else(|error| {
+                panic!("failed to create same-byte path replacement: {error}")
+            });
+
+            let mut coordinator = FileWatchCoordinator::new()
+                .unwrap_or_else(|error| panic!("failed to create watch coordinator: {error}"));
+            let configuration = coordinator
+                .prepare_targets([FileWatchTarget::workspace_root(workspace_for_window)])
+                .unwrap_or_else(|error| panic!("failed to prepare watch activation: {error}"));
+            let token = configuration.token();
+            shell.file_watch_desired_targets = configuration.targets().to_vec();
+            shell.file_watch_submitted_configuration = Some(configuration);
+            shell.file_watch_coordinator = Some(coordinator);
+            shell.accept_file_watch_status(
+                FileWatchServiceStatus::Reconfigured { token },
+                window,
+                cx,
+            );
+
+            assert!(
+                shell
+                    .persistence_identity_fail_closed_sessions
+                    .contains(&id)
+            );
+            assert!(shell.file_watch_fail_closed_sessions.contains(&id));
+            assert!(!shell.file_watch_probes.contains_key(&id));
+            let ready = shell
+                .sessions
+                .get(&id)
+                .and_then(|session| match &session.load_state {
+                    DocumentLoadState::Ready { session, .. } => Some(session),
+                    DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+                })
+                .unwrap_or_else(|| panic!("confirmed-Trash Ready session missing"));
+            assert_eq!(
+                ready.persistence().external_file_state(),
+                ExternalFileState::DeletedOnDisk
+            );
+            assert!(ready.source_editor().read(cx).is_read_only());
+
+            shell.evaluate_autosave_intent(delayed_autosave, window, cx);
+            assert!(shell.autosave_tasks.is_empty());
+            assert!(
+                !shell.start_document_save(id, None, DocumentSaveOrigin::Autosave, window, cx,)
+            );
+            assert_eq!(
+                std::fs::read_to_string(&file)
+                    .unwrap_or_else(|error| panic!("failed to read replacement file: {error}")),
+                "baseline"
+            );
+            shell
+        });
+        std::fs::remove_dir_all(scratch)
+            .unwrap_or_else(|error| panic!("failed to clean Trash replacement fixture: {error}"));
+    }
+
+    #[gpui::test]
+    fn trash_directory_and_workspace_root_keep_dirty_tabs_and_mark_deleted_on_disk(
+        cx: &mut TestAppContext,
+    ) {
+        let scratch = scratch_directory("trash-reconciliation");
+        let workspace = scratch.join("workspace");
+        let notes = workspace.join("notes");
+        std::fs::create_dir_all(&notes)
+            .unwrap_or_else(|error| panic!("failed to create Trash fixture: {error}"));
+        let first = notes.join("first.md");
+        let second = notes.join("second.md");
+        let delayed = notes.join("delayed.md");
+        std::fs::write(&first, b"first")
+            .unwrap_or_else(|error| panic!("failed to write first Trash fixture: {error}"));
+        std::fs::write(&second, b"second")
+            .unwrap_or_else(|error| panic!("failed to write second Trash fixture: {error}"));
+        std::fs::write(&delayed, b"delayed")
+            .unwrap_or_else(|error| panic!("failed to write delayed Trash fixture: {error}"));
+        let workspace_root = WorkspaceRoot::from_path_blocking(&workspace)
+            .unwrap_or_else(|error| panic!("failed to resolve Trash Workspace: {error}"));
+        let canonical_workspace = workspace_root.canonical_path().to_path_buf();
+        let canonical_notes = canonical_workspace.join("notes");
+        let canonical_first = canonical_notes.join("first.md");
+        let canonical_second = canonical_notes.join("second.md");
+        let canonical_delayed = canonical_notes.join("delayed.md");
+        let first_loaded = load_utf8_file_blocking(&canonical_first)
+            .unwrap_or_else(|error| panic!("failed to load first Trash fixture: {error}"));
+        let second_loaded = load_utf8_file_blocking(&canonical_second)
+            .unwrap_or_else(|error| panic!("failed to load second Trash fixture: {error}"));
+        let late_loaded = load_utf8_file_blocking(&canonical_delayed)
+            .unwrap_or_else(|error| panic!("failed to load delayed Trash fixture: {error}"));
+        let trashed_notes = scratch.join("trashed-notes");
+        let trashed_workspace = scratch.join("trashed-workspace");
+
+        let (_root, _cx) = cx.add_window_view(move |window, cx| {
+            let mut shell = UmarkRoot::new(window, cx);
+            shell.workspace_ui.set_root(workspace_root);
+            shell.scan_coordinator = None;
+            let first_id = install_ready_test_document(
+                &mut shell,
+                canonical_first.clone(),
+                canonical_first,
+                first_loaded,
+                true,
+                window,
+                cx,
+            );
+            let second_id = install_ready_test_document(
+                &mut shell,
+                canonical_second.clone(),
+                canonical_second,
+                second_loaded,
+                false,
+                window,
+                cx,
+            );
+            let (delayed_id, delayed_ticket) = prepare_loading_test_document(
+                &mut shell,
+                canonical_delayed.clone(),
+                canonical_delayed,
+            );
+            let affected = shell.session_ids_at_or_below(&canonical_notes);
+            assert_eq!(affected.len(), 3);
+            let generation = shell
+                .begin_file_operation(cx)
+                .unwrap_or_else(|| panic!("Trash directory operation should start"));
+            shell.suspend_sessions_for_file_operation(&affected);
+            std::fs::rename(&canonical_notes, &trashed_notes)
+                .unwrap_or_else(|error| panic!("failed to stage directory Trash: {error}"));
+            let trash_request = prepared_test_trash_request(
+                canonical_notes.clone(),
+                canonical_notes.clone(),
+                false,
+                affected.clone(),
+                umark_macos::FileSystemItemKind::Directory,
+            );
+            shell.accept_trash_completion(
+                generation,
+                trash_request,
+                Ok((
+                    canonical_notes.clone(),
+                    umark_macos::TrashItemOutcome {
+                        source_path: canonical_notes,
+                        source_was_symbolic_link: false,
+                        trashed_path: Some(trashed_notes),
+                    },
+                )),
+                window,
+                cx,
+            );
+            for id in [first_id, second_id] {
+                let ready = shell
+                    .sessions
+                    .get(&id)
+                    .and_then(|session| match &session.load_state {
+                        DocumentLoadState::Ready { session, .. } => Some(session),
+                        DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+                    })
+                    .unwrap_or_else(|| panic!("trashed Ready session missing"));
+                assert_eq!(
+                    ready.persistence().external_file_state(),
+                    ExternalFileState::DeletedOnDisk
+                );
+            }
+            let first_ready = shell
+                .sessions
+                .get(&first_id)
+                .and_then(|session| match &session.load_state {
+                    DocumentLoadState::Ready { session, .. } => Some(session),
+                    DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+                })
+                .unwrap_or_else(|| panic!("dirty trashed Ready session missing"));
+            assert!(first_ready.is_dirty(cx));
+            assert!(first_ready.document().read(cx).can_undo());
+            let delayed_error = shell
+                .sessions
+                .get(&delayed_id)
+                .and_then(|session| match &session.load_state {
+                    DocumentLoadState::Failed { error, .. } => Some(error),
+                    DocumentLoadState::Loading(_) | DocumentLoadState::Ready { .. } => None,
+                })
+                .unwrap_or_else(|| panic!("trashed loading session did not become Failed"));
+            assert_eq!(delayed_error.kind(), DocumentOpenErrorKind::MovedToTrash);
+            assert!(!delayed_error.is_retryable());
+            shell.accept_document_load(delayed_ticket, Ok(late_loaded), window, cx);
+            assert!(matches!(
+                shell
+                    .sessions
+                    .get(&delayed_id)
+                    .map(|session| &session.load_state),
+                Some(DocumentLoadState::Failed { error, .. })
+                    if error.kind() == DocumentOpenErrorKind::MovedToTrash
+            ));
+
+            let root_affected = shell.session_ids_at_or_below(&canonical_workspace);
+            let root_generation = shell
+                .begin_file_operation(cx)
+                .unwrap_or_else(|| panic!("Trash Workspace operation should start"));
+            shell.suspend_sessions_for_file_operation(&root_affected);
+            std::fs::rename(&canonical_workspace, &trashed_workspace)
+                .unwrap_or_else(|error| panic!("failed to stage Workspace Trash: {error}"));
+            let root_trash_request = prepared_test_trash_request(
+                canonical_workspace.clone(),
+                canonical_workspace.clone(),
+                true,
+                root_affected,
+                umark_macos::FileSystemItemKind::Directory,
+            );
+            shell.accept_trash_completion(
+                root_generation,
+                root_trash_request,
+                Ok((
+                    canonical_workspace.clone(),
+                    umark_macos::TrashItemOutcome {
+                        source_path: canonical_workspace,
+                        source_was_symbolic_link: false,
+                        trashed_path: Some(trashed_workspace),
+                    },
+                )),
+                window,
+                cx,
+            );
+            assert!(shell.workspace_ui.root().is_none());
+            assert_eq!(shell.sessions.len(), 3);
+            shell
+        });
+        std::fs::remove_dir_all(scratch)
+            .unwrap_or_else(|error| panic!("failed to clean Trash fixture: {error}"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn workspace_alias_to_outside_target_keeps_root_guard_for_trash() {
+        use std::os::unix::fs::symlink;
+
+        let scratch = scratch_directory("trash-alias-root-guard");
+        let workspace = scratch.join("workspace");
+        let outside = scratch.join("outside.md");
+        std::fs::create_dir_all(&workspace)
+            .unwrap_or_else(|error| panic!("failed to create alias Workspace: {error}"));
+        std::fs::write(&outside, b"outside")
+            .unwrap_or_else(|error| panic!("failed to create alias target: {error}"));
+        let alias = workspace.join("alias.md");
+        symlink(&outside, &alias)
+            .unwrap_or_else(|error| panic!("failed to create file alias: {error}"));
+        let root = WorkspaceRoot::from_path_blocking(&workspace)
+            .unwrap_or_else(|error| panic!("failed to resolve alias Workspace: {error}"));
+        let canonical = std::fs::canonicalize(&alias)
+            .unwrap_or_else(|error| panic!("failed to resolve alias target: {error}"));
+
+        let (guard, identity_path) = workspace_trash_guard(Some(&root), &alias, &canonical);
+        let expected_identity_path = root.canonical_path().join("alias.md");
+        assert_eq!(guard, Some(root));
+        assert_eq!(identity_path, Some(expected_identity_path));
+        std::fs::remove_dir_all(scratch)
+            .unwrap_or_else(|error| panic!("failed to clean alias guard fixture: {error}"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn guarded_worker_trashes_symlink_root_and_revalidates_canonical_target() {
+        use std::os::unix::fs::symlink;
+
+        let scratch = scratch_directory("trash-symlink-root-worker");
+        let target = scratch.join("real-workspace");
+        let selected = scratch.join("selected-workspace");
+        std::fs::create_dir_all(&target)
+            .unwrap_or_else(|error| panic!("failed to create worker target: {error}"));
+        symlink(&target, &selected)
+            .unwrap_or_else(|error| panic!("failed to create worker root link: {error}"));
+        let root = WorkspaceRoot::from_path_blocking(&selected)
+            .unwrap_or_else(|error| panic!("failed to resolve worker root: {error}"));
+        let expected = umark_macos::inspect_file_system_item_identity(&selected)
+            .unwrap_or_else(|error| panic!("failed to inspect worker root link: {error}"));
+        let request = PreparedTrashRequest {
+            plan: TrashPreflightPlan {
+                operation_path: selected.clone(),
+                affected_identity: root.canonical_path().to_path_buf(),
+                trashes_workspace_root: true,
+                affected: Vec::new(),
+                workspace_identity_path: Some(root.canonical_path().to_path_buf()),
+                workspace_root: Some(root),
+            },
+            expected_identity: expected,
+        };
+        let (_, outcome) = run_guarded_trash_operation(&request).unwrap_or_else(|error| {
+            panic!("guarded worker rejected symlink-root Trash: {error:?}")
+        });
+        assert!(outcome.source_was_symbolic_link);
+        assert!(target.is_dir(), "canonical target must survive link Trash");
+        let trashed_path = outcome
+            .trashed_path
+            .unwrap_or_else(|| panic!("macOS did not return a recoverable Trash path"));
+        std::fs::rename(trashed_path, &selected)
+            .unwrap_or_else(|error| panic!("failed to restore worker root link: {error}"));
+        std::fs::remove_file(selected)
+            .unwrap_or_else(|error| panic!("failed to remove restored root link: {error}"));
+        std::fs::remove_dir_all(scratch)
+            .unwrap_or_else(|error| panic!("failed to clean worker root fixture: {error}"));
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn trashing_real_directory_retargets_alias_only_tab_instead_of_marking_deleted(
+        cx: &mut TestAppContext,
+    ) {
+        use std::os::unix::fs::symlink;
+
+        let scratch = scratch_directory("trash-directory-alias-only");
+        let workspace = scratch.join("workspace");
+        let removed_directory = workspace.join("aliases");
+        let outside = scratch.join("outside");
+        std::fs::create_dir_all(&removed_directory)
+            .unwrap_or_else(|error| panic!("failed to create alias directory: {error}"));
+        std::fs::create_dir_all(&outside)
+            .unwrap_or_else(|error| panic!("failed to create outside directory: {error}"));
+        let canonical_file = outside.join("note.md");
+        std::fs::write(&canonical_file, b"outside target")
+            .unwrap_or_else(|error| panic!("failed to create outside document: {error}"));
+        symlink(&outside, removed_directory.join("outside-link"))
+            .unwrap_or_else(|error| panic!("failed to create directory alias: {error}"));
+        let display_file = removed_directory.join("outside-link/note.md");
+        let canonical_file = std::fs::canonicalize(&canonical_file)
+            .unwrap_or_else(|error| panic!("failed to canonicalize outside document: {error}"));
+        let loaded = load_utf8_file_blocking(&canonical_file)
+            .unwrap_or_else(|error| panic!("failed to load outside document: {error}"));
+        let workspace_root = WorkspaceRoot::from_path_blocking(&workspace)
+            .unwrap_or_else(|error| panic!("failed to resolve Workspace: {error}"));
+        let staged_trash = scratch.join("trashed-alias-directory");
+
+        let (_root, _cx) = cx.add_window_view(move |window, cx| {
+            let mut shell = UmarkRoot::new(window, cx);
+            shell.workspace_ui.set_root(workspace_root);
+            shell.scan_coordinator = None;
+            let id = install_ready_test_document(
+                &mut shell,
+                display_file,
+                canonical_file.clone(),
+                loaded,
+                true,
+                window,
+                cx,
+            );
+            let affected = shell.session_ids_at_or_below(&removed_directory);
+            assert_eq!(affected, vec![id]);
+            let generation = shell
+                .begin_file_operation(cx)
+                .unwrap_or_else(|| panic!("alias directory Trash should start"));
+            shell.suspend_sessions_for_file_operation(&affected);
+            std::fs::rename(&removed_directory, &staged_trash)
+                .unwrap_or_else(|error| panic!("failed to stage alias directory Trash: {error}"));
+            let request = prepared_test_trash_request(
+                removed_directory.clone(),
+                removed_directory.clone(),
+                false,
+                affected,
+                umark_macos::FileSystemItemKind::Directory,
+            );
+            shell.accept_trash_completion(
+                generation,
+                request,
+                Ok((
+                    removed_directory.clone(),
+                    umark_macos::TrashItemOutcome {
+                        source_path: removed_directory,
+                        source_was_symbolic_link: false,
+                        trashed_path: Some(staged_trash),
+                    },
+                )),
+                window,
+                cx,
+            );
+            let ready = shell
+                .sessions
+                .get(&id)
+                .and_then(|session| match &session.load_state {
+                    DocumentLoadState::Ready { session, .. } => Some(session),
+                    DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+                })
+                .unwrap_or_else(|| panic!("alias-only Ready session missing"));
+            assert_eq!(
+                ready.persistence().external_file_state(),
+                ExternalFileState::InSync
+            );
+            assert!(ready.persistence().target().is_some_and(Path::exists));
+            assert_eq!(
+                shell
+                    .tabs
+                    .descriptor(id)
+                    .and_then(|descriptor| descriptor.path()),
+                Some(canonical_file.as_path())
+            );
+            shell
+        });
+        std::fs::remove_dir_all(scratch)
+            .unwrap_or_else(|error| panic!("failed to clean alias-only fixture: {error}"));
+    }
+
+    #[gpui::test]
+    fn trash_completion_root_loss_after_prompt_closes_workspace_and_freezes_sessions(
+        cx: &mut TestAppContext,
+    ) {
+        let scratch = scratch_directory("trash-prompt-root-loss");
+        let workspace = scratch.join("workspace");
+        let displaced = scratch.join("workspace-displaced");
+        std::fs::create_dir_all(&workspace)
+            .unwrap_or_else(|error| panic!("failed to create Workspace: {error}"));
+        let file = workspace.join("note.md");
+        std::fs::write(&file, b"retained")
+            .unwrap_or_else(|error| panic!("failed to write document: {error}"));
+        let workspace_root = WorkspaceRoot::from_path_blocking(&workspace)
+            .unwrap_or_else(|error| panic!("failed to resolve Workspace: {error}"));
+        let canonical_file = std::fs::canonicalize(&file)
+            .unwrap_or_else(|error| panic!("failed to canonicalize document: {error}"));
+        let loaded = load_utf8_file_blocking(&canonical_file)
+            .unwrap_or_else(|error| panic!("failed to load document: {error}"));
+
+        let (_root, _cx) = cx.add_window_view(move |window, cx| {
+            let mut shell = UmarkRoot::new(window, cx);
+            shell.workspace_ui.set_root(workspace_root.clone());
+            let id = install_ready_test_document(
+                &mut shell,
+                canonical_file.clone(),
+                canonical_file.clone(),
+                loaded,
+                true,
+                window,
+                cx,
+            );
+            let affected = vec![id];
+            let generation = shell
+                .begin_file_operation(cx)
+                .unwrap_or_else(|| panic!("Trash operation should start"));
+            shell.suspend_sessions_for_file_operation(&affected);
+            std::fs::rename(&workspace, &displaced)
+                .unwrap_or_else(|error| panic!("failed to displace Workspace: {error}"));
+            std::fs::create_dir(&workspace)
+                .unwrap_or_else(|error| panic!("failed to install replacement Workspace: {error}"));
+            let request = PreparedTrashRequest {
+                plan: TrashPreflightPlan {
+                    operation_path: canonical_file.clone(),
+                    affected_identity: canonical_file,
+                    trashes_workspace_root: false,
+                    affected,
+                    workspace_root: Some(workspace_root),
+                    workspace_identity_path: Some(file),
+                },
+                expected_identity: umark_macos::FileSystemItemIdentity::new(
+                    1,
+                    1,
+                    umark_macos::FileSystemItemKind::RegularFile,
+                ),
+            };
+            shell.accept_trash_completion(
+                generation,
+                request,
+                Err(TrashOperationFailure::WorkspaceBeforeMutation(
+                    umark_workspace::WorkspaceFileOperationError::WorkspaceRootChanged {
+                        stage: umark_workspace::WorkspaceFileOperationStage::ResolveSource,
+                        path: workspace,
+                    },
+                )),
+                window,
+                cx,
+            );
+            assert!(shell.workspace_ui.root().is_none());
+            assert!(!shell.file_operation_active);
+            let ready = shell
+                .sessions
+                .get(&id)
+                .and_then(|session| match &session.load_state {
+                    DocumentLoadState::Ready { session, .. } => Some(session),
+                    DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+                })
+                .unwrap_or_else(|| panic!("root-loss Ready session missing"));
+            assert_eq!(
+                ready.persistence().external_file_state(),
+                ExternalFileState::Inaccessible
+            );
+            shell
+        });
+        std::fs::remove_dir_all(scratch)
+            .unwrap_or_else(|error| panic!("failed to clean root-loss fixture: {error}"));
+    }
+
+    #[gpui::test]
+    fn committed_but_path_changed_operation_never_applies_unverified_destination(
+        cx: &mut TestAppContext,
+    ) {
+        let scratch = scratch_directory("committed-path-changed");
+        let workspace = scratch.join("workspace");
+        std::fs::create_dir_all(&workspace)
+            .unwrap_or_else(|error| panic!("failed to create changed-path Workspace: {error}"));
+        let source = workspace.join("source.md");
+        let sibling = workspace.join("sibling.md");
+        let loading = workspace.join("loading.md");
+        let failed = workspace.join("failed.md");
+        std::fs::write(&source, b"# retained\n")
+            .unwrap_or_else(|error| panic!("failed to write changed-path fixture: {error}"));
+        std::fs::write(&sibling, b"# sibling\n")
+            .unwrap_or_else(|error| panic!("failed to write changed-path sibling: {error}"));
+        std::fs::write(&loading, b"# delayed\n")
+            .unwrap_or_else(|error| panic!("failed to write changed-path loading file: {error}"));
+        std::fs::write(&failed, b"# failed\n")
+            .unwrap_or_else(|error| panic!("failed to write changed-path failed file: {error}"));
+        let workspace_root = WorkspaceRoot::from_path_blocking(&workspace)
+            .unwrap_or_else(|error| panic!("failed to resolve changed-path Workspace: {error}"));
+        let canonical_source = std::fs::canonicalize(&source)
+            .unwrap_or_else(|error| panic!("failed to canonicalize changed-path source: {error}"));
+        let loaded = load_utf8_file_blocking(&canonical_source)
+            .unwrap_or_else(|error| panic!("failed to load changed-path source: {error}"));
+        let canonical_sibling = std::fs::canonicalize(&sibling)
+            .unwrap_or_else(|error| panic!("failed to canonicalize changed-path sibling: {error}"));
+        let sibling_loaded = load_utf8_file_blocking(&canonical_sibling)
+            .unwrap_or_else(|error| panic!("failed to load changed-path sibling: {error}"));
+        let canonical_loading = std::fs::canonicalize(&loading)
+            .unwrap_or_else(|error| panic!("failed to canonicalize loading file: {error}"));
+        let late_loaded = load_utf8_file_blocking(&canonical_loading)
+            .unwrap_or_else(|error| panic!("failed to load delayed fixture: {error}"));
+        let canonical_failed = std::fs::canonicalize(&failed)
+            .unwrap_or_else(|error| panic!("failed to canonicalize failed file: {error}"));
+        let destination = workspace.join("renamed.md");
+
+        let (_root, _cx) = cx.add_window_view(move |window, cx| {
+            let mut shell = UmarkRoot::new(window, cx);
+            shell.workspace_ui.set_root(workspace_root);
+            let id = install_ready_test_document(
+                &mut shell,
+                source.clone(),
+                canonical_source.clone(),
+                loaded,
+                true,
+                window,
+                cx,
+            );
+            let sibling_id = install_ready_test_document(
+                &mut shell,
+                sibling.clone(),
+                canonical_sibling,
+                sibling_loaded,
+                false,
+                window,
+                cx,
+            );
+            let (loading_id, loading_ticket) =
+                prepare_loading_test_document(&mut shell, loading.clone(), canonical_loading);
+            let (failed_id, failed_ticket) =
+                prepare_loading_test_document(&mut shell, failed.clone(), canonical_failed);
+            let failed_generation = failed_ticket.generation();
+            assert_eq!(
+                shell
+                    .load_coordinator
+                    .as_mut()
+                    .map(|coordinator| coordinator.accept(&failed_ticket)),
+                Some(DocumentLoadAcceptance::Accepted(failed_id))
+            );
+            assert_eq!(
+                shell
+                    .sessions
+                    .get_mut(&failed_id)
+                    .map(|session| session.apply_failed(
+                        failed_generation,
+                        DocumentOpenErrorView::new(
+                            DocumentOpenErrorKind::Unexpected,
+                            Some(failed.clone()),
+                        ),
+                    )),
+                Some(SessionTransition::Applied)
+            );
+            let document_entity = shell
+                .sessions
+                .get(&id)
+                .and_then(|session| match &session.load_state {
+                    DocumentLoadState::Ready { session, .. } => {
+                        Some(session.document().entity_id())
+                    }
+                    DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+                })
+                .unwrap_or_else(|| panic!("changed-path Ready session missing"));
+            let sibling_document_entity = shell
+                .sessions
+                .get(&sibling_id)
+                .and_then(|session| match &session.load_state {
+                    DocumentLoadState::Ready { session, .. } => {
+                        Some(session.document().entity_id())
+                    }
+                    DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+                })
+                .unwrap_or_else(|| panic!("changed-path sibling session missing"));
+
+            shell.fail_closed_after_committed_workspace_path_change(
+                &[id],
+                Some(&source),
+                &destination,
+                window,
+                cx,
+            );
+
+            assert!(shell.workspace_ui.root().is_none());
+            assert!(shell.file_watch_desired_targets.is_empty());
+            assert_eq!(
+                shell
+                    .tabs
+                    .descriptor(id)
+                    .and_then(|descriptor| descriptor.path()),
+                Some(source.as_path()),
+                "unverified destination must not retarget the tab"
+            );
+            let ready = shell
+                .sessions
+                .get(&id)
+                .and_then(|session| match &session.load_state {
+                    DocumentLoadState::Ready { session, .. } => Some(session),
+                    DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+                })
+                .unwrap_or_else(|| panic!("changed-path session disappeared"));
+            assert_eq!(ready.document().entity_id(), document_entity);
+            assert_eq!(
+                ready.persistence().external_file_state(),
+                ExternalFileState::Inaccessible
+            );
+            let sibling_ready = shell
+                .sessions
+                .get(&sibling_id)
+                .and_then(|session| match &session.load_state {
+                    DocumentLoadState::Ready { session, .. } => Some(session),
+                    DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+                })
+                .unwrap_or_else(|| panic!("changed-path sibling disappeared"));
+            assert_eq!(
+                sibling_ready.document().entity_id(),
+                sibling_document_entity
+            );
+            assert_eq!(
+                sibling_ready.persistence().external_file_state(),
+                ExternalFileState::Inaccessible,
+                "every tab under the untrusted Workspace root must fail closed"
+            );
+            assert_eq!(
+                shell
+                    .tabs
+                    .descriptor(sibling_id)
+                    .and_then(|descriptor| descriptor.path()),
+                Some(sibling.as_path())
+            );
+            assert!(shell.tabs.descriptor(loading_id).is_none());
+            assert!(!shell.sessions.contains_key(&loading_id));
+            assert!(shell.tabs.descriptor(failed_id).is_none());
+            assert!(!shell.sessions.contains_key(&failed_id));
+
+            shell.accept_document_load(loading_ticket, Ok(late_loaded), window, cx);
+            assert!(shell.tabs.descriptor(loading_id).is_none());
+            assert!(!shell.sessions.contains_key(&loading_id));
+            assert!(shell.last_shell_error.as_deref().is_some_and(|error| {
+                error.contains("committed") && error.contains("did not open or retarget")
+            }));
+            shell
+        });
+        std::fs::remove_dir_all(scratch)
+            .unwrap_or_else(|error| panic!("failed to clean changed-path fixture: {error}"));
+    }
+
+    #[gpui::test]
+    fn completion_revalidates_exact_destination_before_retargeting_same_byte_replacement(
+        cx: &mut TestAppContext,
+    ) {
+        let scratch = scratch_directory("completion-destination-revalidation");
+        let workspace = scratch.join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap_or_else(|error| {
+            panic!("failed to create completion revalidation Workspace: {error}")
+        });
+        let source = workspace.join("source.md");
+        let destination = workspace.join("renamed.md");
+        let displaced_commit = scratch.join("committed-original.md");
+        std::fs::write(&source, b"same bytes").unwrap_or_else(|error| {
+            panic!("failed to write completion revalidation source: {error}")
+        });
+        let workspace_root = WorkspaceRoot::from_path_blocking(&workspace)
+            .unwrap_or_else(|error| panic!("failed to resolve completion Workspace: {error}"));
+        let canonical_source = std::fs::canonicalize(&source)
+            .unwrap_or_else(|error| panic!("failed to canonicalize completion source: {error}"));
+        let loaded = load_utf8_file_blocking(&canonical_source)
+            .unwrap_or_else(|error| panic!("failed to load completion source: {error}"));
+        let operation_root = workspace_root.clone();
+        let original_entity = Rc::new(RefCell::new(None));
+        let original_entity_for_window = Rc::clone(&original_entity);
+        let source_for_assertion = source.clone();
+        let destination_for_assertion = destination.clone();
+
+        let (root, cx) = cx.add_window_view(move |window, cx| {
+            let mut shell = UmarkRoot::new(window, cx);
+            shell.workspace_ui.set_root(workspace_root);
+            let id = install_ready_test_document(
+                &mut shell,
+                source.clone(),
+                canonical_source,
+                loaded,
+                true,
+                window,
+                cx,
+            );
+            let entity = shell
+                .sessions
+                .get(&id)
+                .and_then(|session| match &session.load_state {
+                    DocumentLoadState::Ready { session, .. } => {
+                        Some(session.document().entity_id())
+                    }
+                    DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+                })
+                .unwrap_or_else(|| panic!("completion Ready session missing"));
+            *original_entity_for_window.borrow_mut() = Some(entity);
+            let plans = shell
+                .prepare_file_operation_retargets(&source, &destination)
+                .unwrap_or_else(|error| panic!("failed to prepare completion retarget: {error}"));
+            let affected = plans.iter().map(|plan| plan.session_id).collect::<Vec<_>>();
+            let generation = shell
+                .begin_file_operation(cx)
+                .unwrap_or_else(|| panic!("completion operation should start"));
+            shell.suspend_sessions_for_file_operation(&affected);
+            let authorization = WorkspaceSourcePreflightJob::new(operation_root, source.clone())
+                .run()
+                .unwrap_or_else(|error| panic!("completion authorization failed: {error}"));
+            let outcome =
+                WorkspaceFileOperationJob::rename(authorization, OsString::from("renamed.md"))
+                    .run()
+                    .unwrap_or_else(|error| panic!("completion rename failed: {error}"));
+            assert_eq!(
+                outcome.commit_state(),
+                WorkspaceFileOperationCommitState::PathVerified
+            );
+
+            std::fs::rename(&destination, &displaced_commit).unwrap_or_else(|error| {
+                panic!("failed to displace committed destination: {error}")
+            });
+            std::fs::write(&destination, b"same bytes").unwrap_or_else(|error| {
+                panic!("failed to create same-byte destination replacement: {error}")
+            });
+            shell.accept_workspace_file_operation(generation, plans, Ok(outcome), window, cx);
+            assert!(shell.file_operation_active);
+            shell
+        });
+        cx.run_until_parked();
+        root.read_with(cx, |shell, cx| {
+            let id = shell
+                .tabs
+                .active()
+                .unwrap_or_else(|| panic!("completion tab disappeared"));
+            assert!(shell.workspace_ui.root().is_none());
+            assert!(!shell.file_operation_active);
+            assert!(
+                shell
+                    .persistence_identity_fail_closed_sessions
+                    .contains(&id)
+            );
+            assert_eq!(
+                shell.tabs.descriptor(id).and_then(|tab| tab.path()),
+                Some(source_for_assertion.as_path()),
+                "same-byte replacement must never become the persistence target"
+            );
+            let ready = shell
+                .sessions
+                .get(&id)
+                .and_then(|session| match &session.load_state {
+                    DocumentLoadState::Ready { session, .. } => Some(session),
+                    DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+                })
+                .unwrap_or_else(|| panic!("completion session disappeared"));
+            assert_eq!(
+                Some(ready.document().entity_id()),
+                *original_entity.borrow()
+            );
+            assert_eq!(
+                ready.persistence().external_file_state(),
+                ExternalFileState::Inaccessible
+            );
+            assert!(ready.source_editor().read(cx).is_read_only());
+        });
+        assert_eq!(
+            std::fs::read_to_string(&destination_for_assertion).unwrap_or_else(|error| {
+                panic!("failed to read same-byte destination replacement: {error}")
+            }),
+            "same bytes"
+        );
+        std::fs::remove_dir_all(scratch).unwrap_or_else(|error| {
+            panic!("failed to clean completion revalidation fixture: {error}")
+        });
+    }
+
+    #[gpui::test]
+    fn uncommitted_workspace_root_change_closes_root_and_freezes_sessions(cx: &mut TestAppContext) {
+        let scratch = scratch_directory("uncommitted-root-change");
+        let workspace = scratch.join("workspace");
+        let displaced = scratch.join("workspace-displaced");
+        std::fs::create_dir_all(&workspace)
+            .unwrap_or_else(|error| panic!("failed to create root-change Workspace: {error}"));
+        let file = workspace.join("note.md");
+        std::fs::write(&file, b"# retained\n")
+            .unwrap_or_else(|error| panic!("failed to write root-change fixture: {error}"));
+        let workspace_root = WorkspaceRoot::from_path_blocking(&workspace)
+            .unwrap_or_else(|error| panic!("failed to resolve root-change Workspace: {error}"));
+        let canonical = std::fs::canonicalize(&file)
+            .unwrap_or_else(|error| panic!("failed to canonicalize root-change file: {error}"));
+        let loaded = load_utf8_file_blocking(&canonical)
+            .unwrap_or_else(|error| panic!("failed to load root-change file: {error}"));
+
+        let workspace_for_window = workspace.clone();
+        let (_root, _cx) = cx.add_window_view(move |window, cx| {
+            let mut shell = UmarkRoot::new(window, cx);
+            shell.workspace_ui.set_root(workspace_root);
+            let id =
+                install_ready_test_document(&mut shell, file, canonical, loaded, true, window, cx);
+            let revision = shell
+                .ready_document_revision(id, cx)
+                .unwrap_or_else(|| panic!("dirty root-change revision missing"));
+            let delayed_autosave = shell
+                .durability
+                .prepare_debounced_autosave(id, revision)
+                .unwrap_or_else(|error| panic!("failed to prepare delayed autosave: {error}"))
+                .unwrap_or_else(|| panic!("delayed autosave unexpectedly disabled"));
+            let expected_file_revision = shell
+                .sessions
+                .get(&id)
+                .and_then(|session| match &session.load_state {
+                    DocumentLoadState::Ready { session, .. } => {
+                        session.persistence().file_revision()
+                    }
+                    DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+                })
+                .unwrap_or_else(|| panic!("root-change file revision missing"));
+            std::fs::rename(&workspace_for_window, &displaced).unwrap_or_else(|error| {
+                panic!("failed to displace root-change Workspace: {error}")
+            });
+            std::fs::create_dir(&workspace_for_window)
+                .unwrap_or_else(|error| panic!("failed to create replacement Workspace: {error}"));
+            std::fs::write(workspace_for_window.join("note.md"), b"# retained\n")
+                .unwrap_or_else(|error| panic!("failed to write same-byte replacement: {error}"));
+            let generation = shell
+                .begin_file_operation(cx)
+                .unwrap_or_else(|| panic!("root-change operation should start"));
+            shell.accept_workspace_file_operation(
+                generation,
+                Vec::new(),
+                Err(
+                    umark_workspace::WorkspaceFileOperationError::WorkspaceRootChanged {
+                        stage: umark_workspace::WorkspaceFileOperationStage::ResolveParent,
+                        path: workspace_for_window.clone(),
+                    },
+                ),
+                window,
+                cx,
+            );
+
+            assert!(!shell.file_operation_active);
+            assert!(shell.workspace_ui.root().is_none());
+            assert!(shell.file_watch_desired_targets.is_empty());
+            assert!(
+                shell
+                    .persistence_identity_fail_closed_sessions
+                    .contains(&id)
+            );
+            assert!(shell.file_watch_fail_closed_sessions.contains(&id));
+            let ready = shell
+                .sessions
+                .get(&id)
+                .and_then(|session| match &session.load_state {
+                    DocumentLoadState::Ready { session, .. } => Some(session),
+                    DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+                })
+                .unwrap_or_else(|| panic!("root-change Ready session missing"));
+            assert_eq!(
+                ready.persistence().external_file_state(),
+                ExternalFileState::Inaccessible
+            );
+            assert!(ready.source_editor().read(cx).is_read_only());
+            shell.refresh_file_watch_editing_gate(cx);
+            assert!(
+                shell
+                    .persistence_identity_fail_closed_sessions
+                    .contains(&id)
+            );
+            assert!(shell.file_watch_fail_closed_sessions.contains(&id));
+            shell.apply_confirmed_file_watch_state(
+                id,
+                expected_file_revision,
+                ConfirmedFileWatchState::InSync,
+                None,
+                window,
+                cx,
+            );
+            assert!(shell.sessions.get(&id).is_some_and(|session| {
+                matches!(
+                    &session.load_state,
+                    DocumentLoadState::Ready { session, .. }
+                        if session.persistence().external_file_state()
+                            == ExternalFileState::Inaccessible
+                )
+            }));
+            shell.evaluate_autosave_intent(delayed_autosave, window, cx);
+            assert!(shell.autosave_tasks.is_empty());
+            assert!(
+                !shell.start_document_save(id, None, DocumentSaveOrigin::Autosave, window, cx,)
+            );
+            assert_eq!(
+                std::fs::read_to_string(workspace_for_window.join("note.md"))
+                    .unwrap_or_else(|error| panic!("failed to read replacement file: {error}")),
+                "# retained\n"
+            );
+            assert!(shell.last_shell_error.as_deref().is_some_and(|error| {
+                error.contains("before the filesystem operation could mutate anything")
+                    && error.contains("closed the untrusted Workspace")
+            }));
+            shell
+        });
+        std::fs::remove_dir_all(scratch)
+            .unwrap_or_else(|error| panic!("failed to clean root-change fixture: {error}"));
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn trashing_symlink_workspace_root_keeps_target_sessions_in_sync(cx: &mut TestAppContext) {
+        let scratch = scratch_directory("trash-symlink-workspace-root");
+        let target = scratch.join("real-workspace");
+        let selected_link = scratch.join("selected-workspace");
+        let staged_trash = scratch.join("trashed-selected-link");
+        std::fs::create_dir_all(&target)
+            .unwrap_or_else(|error| panic!("failed to create real Workspace: {error}"));
+        let file = target.join("note.md");
+        std::fs::write(&file, b"# keep\n")
+            .unwrap_or_else(|error| panic!("failed to write target document: {error}"));
+        std::os::unix::fs::symlink(&target, &selected_link)
+            .unwrap_or_else(|error| panic!("failed to create Workspace link: {error}"));
+        let workspace = WorkspaceRoot::from_path_blocking(&selected_link)
+            .unwrap_or_else(|error| panic!("failed to resolve linked Workspace: {error}"));
+        let canonical_file = std::fs::canonicalize(&file)
+            .unwrap_or_else(|error| panic!("failed to canonicalize target file: {error}"));
+        let display_file = selected_link.join("note.md");
+        let loaded = load_utf8_file_blocking(&canonical_file)
+            .unwrap_or_else(|error| panic!("failed to load target file: {error}"));
+        let selected_link_for_window = selected_link.clone();
+        let staged_trash_for_window = staged_trash.clone();
+        let canonical_file_for_window = canonical_file.clone();
+
+        let (_root, _cx) = cx.add_window_view(move |window, cx| {
+            let mut shell = UmarkRoot::new(window, cx);
+            let canonical_root = workspace.canonical_path().to_path_buf();
+            shell.workspace_ui.set_root(workspace);
+            let id = install_ready_test_document(
+                &mut shell,
+                display_file,
+                canonical_file_for_window.clone(),
+                loaded,
+                true,
+                window,
+                cx,
+            );
+            assert_eq!(
+                shell.session_ids_at_or_below(&selected_link_for_window),
+                vec![id],
+                "tree-path operations must include tabs opened through the alias"
+            );
+            let affected = shell.session_ids_at_or_below(&canonical_root);
+            assert_eq!(affected, vec![id]);
+            let generation = shell
+                .begin_file_operation(cx)
+                .unwrap_or_else(|| panic!("linked Workspace Trash should start"));
+            shell.suspend_sessions_for_file_operation(&affected);
+            std::fs::rename(&selected_link_for_window, &staged_trash_for_window)
+                .unwrap_or_else(|error| panic!("failed to stage linked root Trash: {error}"));
+            let trash_request = prepared_test_trash_request(
+                selected_link_for_window.clone(),
+                canonical_root,
+                true,
+                affected,
+                umark_macos::FileSystemItemKind::SymbolicLink,
+            );
+            shell.accept_trash_completion(
+                generation,
+                trash_request,
+                Ok((
+                    selected_link_for_window.clone(),
+                    umark_macos::TrashItemOutcome {
+                        source_path: selected_link_for_window.clone(),
+                        source_was_symbolic_link: true,
+                        trashed_path: Some(staged_trash_for_window.clone()),
+                    },
+                )),
+                window,
+                cx,
+            );
+            assert!(shell.workspace_ui.root().is_none());
+            let ready = shell
+                .sessions
+                .get(&id)
+                .and_then(|session| match &session.load_state {
+                    DocumentLoadState::Ready { session, .. } => Some(session),
+                    DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+                })
+                .unwrap_or_else(|| panic!("target-backed session disappeared"));
+            assert_eq!(
+                ready.persistence().external_file_state(),
+                ExternalFileState::InSync
+            );
+            assert!(ready.persistence().target().is_some_and(Path::exists));
+            assert!(ready.is_dirty(cx));
+            assert_eq!(
+                shell
+                    .tabs
+                    .descriptor(id)
+                    .and_then(|descriptor| descriptor.path()),
+                Some(canonical_file_for_window.as_path())
+            );
+            shell
+        });
+        std::fs::rename(staged_trash, selected_link)
+            .unwrap_or_else(|error| panic!("failed to restore linked root fixture: {error}"));
+        std::fs::remove_dir_all(scratch)
+            .unwrap_or_else(|error| panic!("failed to clean linked-root Trash fixture: {error}"));
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn trashing_symlink_workspace_root_retargets_nested_alias_to_outside_target(
+        cx: &mut TestAppContext,
+    ) {
+        use std::os::unix::fs::symlink;
+
+        let scratch = scratch_directory("trash-nested-root-alias");
+        let real_root = scratch.join("real-workspace");
+        let selected_root = scratch.join("selected-workspace");
+        let outside = scratch.join("outside");
+        let staged_trash = scratch.join("trashed-selected-workspace");
+        std::fs::create_dir_all(&real_root)
+            .unwrap_or_else(|error| panic!("failed to create real Workspace: {error}"));
+        std::fs::create_dir_all(&outside)
+            .unwrap_or_else(|error| panic!("failed to create outside directory: {error}"));
+        let outside_file = outside.join("outside.md");
+        std::fs::write(&outside_file, b"outside")
+            .unwrap_or_else(|error| panic!("failed to create outside file: {error}"));
+        symlink(&outside, real_root.join("outside-link"))
+            .unwrap_or_else(|error| panic!("failed to create nested alias: {error}"));
+        symlink(&real_root, &selected_root)
+            .unwrap_or_else(|error| panic!("failed to create root alias: {error}"));
+        let workspace = WorkspaceRoot::from_path_blocking(&selected_root)
+            .unwrap_or_else(|error| panic!("failed to resolve linked Workspace: {error}"));
+        let canonical_outside = std::fs::canonicalize(&outside_file)
+            .unwrap_or_else(|error| panic!("failed to canonicalize outside file: {error}"));
+        let display_file = selected_root.join("outside-link/outside.md");
+        let loaded = load_utf8_file_blocking(&canonical_outside)
+            .unwrap_or_else(|error| panic!("failed to load outside file: {error}"));
+        let selected_root_for_window = selected_root.clone();
+        let staged_trash_for_window = staged_trash.clone();
+        let canonical_outside_for_window = canonical_outside.clone();
+
+        let (_root, _cx) = cx.add_window_view(move |window, cx| {
+            let mut shell = UmarkRoot::new(window, cx);
+            let canonical_root = workspace.canonical_path().to_path_buf();
+            shell.workspace_ui.set_root(workspace);
+            let id = install_ready_test_document(
+                &mut shell,
+                display_file,
+                canonical_outside_for_window.clone(),
+                loaded,
+                true,
+                window,
+                cx,
+            );
+            assert!(shell.session_ids_at_or_below(&canonical_root).is_empty());
+            let affected = shell.session_ids_for_trash(&selected_root_for_window, &canonical_root);
+            assert_eq!(affected, vec![id]);
+            let generation = shell
+                .begin_file_operation(cx)
+                .unwrap_or_else(|| panic!("linked root Trash should start"));
+            shell.suspend_sessions_for_file_operation(&affected);
+            std::fs::rename(&selected_root_for_window, &staged_trash_for_window)
+                .unwrap_or_else(|error| panic!("failed to stage linked root Trash: {error}"));
+            let request = prepared_test_trash_request(
+                selected_root_for_window.clone(),
+                canonical_root,
+                true,
+                affected,
+                umark_macos::FileSystemItemKind::SymbolicLink,
+            );
+            shell.accept_trash_completion(
+                generation,
+                request,
+                Ok((
+                    selected_root_for_window.clone(),
+                    umark_macos::TrashItemOutcome {
+                        source_path: selected_root_for_window,
+                        source_was_symbolic_link: true,
+                        trashed_path: Some(staged_trash_for_window),
+                    },
+                )),
+                window,
+                cx,
+            );
+            let descriptor_path = shell
+                .tabs
+                .descriptor(id)
+                .and_then(|descriptor| descriptor.path())
+                .map(Path::to_path_buf);
+            assert_eq!(descriptor_path, Some(canonical_outside_for_window.clone()));
+            let ready = shell
+                .sessions
+                .get(&id)
+                .and_then(|session| match &session.load_state {
+                    DocumentLoadState::Ready { session, .. } => Some(session),
+                    DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+                })
+                .unwrap_or_else(|| panic!("nested alias Ready session missing"));
+            assert_eq!(
+                ready.persistence().external_file_state(),
+                ExternalFileState::InSync
+            );
+            let state = shell.persistence_snapshot(cx);
+            assert_eq!(
+                state.workspace.open_tabs,
+                vec![canonical_outside_for_window]
+            );
+            shell
+        });
+        std::fs::rename(staged_trash, selected_root)
+            .unwrap_or_else(|error| panic!("failed to restore root link fixture: {error}"));
+        std::fs::remove_dir_all(scratch)
+            .unwrap_or_else(|error| panic!("failed to clean nested alias fixture: {error}"));
     }
 
     #[test]
@@ -11202,7 +16109,9 @@ mod tests {
     }
 
     #[gpui::test]
-    fn deleted_dirty_document_close_uses_the_normal_dirty_guard(cx: &mut TestAppContext) {
+    fn dirty_close_prompt_blocks_file_operation_and_defensively_preserves_tab(
+        cx: &mut TestAppContext,
+    ) {
         let root_path = scratch_directory("deleted-dirty-close-guard");
         std::fs::create_dir_all(&root_path)
             .unwrap_or_else(|error| panic!("failed to create test directory: {error}"));
@@ -11240,6 +16149,14 @@ mod tests {
                     .and_then(|batch| batch.sessions.front().copied()),
                 Some(id)
             );
+            assert!(root.begin_file_operation(cx).is_none());
+            assert!(!root.file_operation_active);
+
+            root.file_operation_sessions.insert(id);
+            root.approve_current_close_session(id, window, cx);
+            assert!(root.sessions.contains_key(&id));
+            assert!(root.tabs.descriptor(id).is_some());
+            assert!(root.pending_close_batch.is_none());
             root
         });
         assert_eq!(root.read_with(cx, |root, _| root.sessions.len()), 1);
@@ -11378,6 +16295,26 @@ mod tests {
                 .unwrap_or_else(|error| panic!("failed to create loading test session: {error}")),
         );
         (outcome.id, ticket)
+    }
+
+    fn prepared_test_trash_request(
+        operation_path: PathBuf,
+        affected_identity: PathBuf,
+        trashes_workspace_root: bool,
+        affected: Vec<DocumentSessionId>,
+        kind: umark_macos::FileSystemItemKind,
+    ) -> PreparedTrashRequest {
+        PreparedTrashRequest {
+            plan: TrashPreflightPlan {
+                operation_path,
+                affected_identity,
+                trashes_workspace_root,
+                affected,
+                workspace_root: None,
+                workspace_identity_path: None,
+            },
+            expected_identity: umark_macos::FileSystemItemIdentity::new(1, 1, kind),
+        }
     }
 
     fn install_ready_test_document(
@@ -12202,6 +17139,55 @@ mod tests {
     }
 
     #[gpui::test]
+    fn cancelled_file_operation_rearms_globally_deferred_autosave(cx: &mut TestAppContext) {
+        let root_path = scratch_directory("file-operation-autosave-rearm");
+        std::fs::create_dir_all(&root_path)
+            .unwrap_or_else(|error| panic!("failed to create test directory: {error}"));
+        let file = root_path.join("dirty.md");
+        std::fs::write(&file, b"# dirty\n")
+            .unwrap_or_else(|error| panic!("failed to write test file: {error}"));
+        let canonical = std::fs::canonicalize(&file)
+            .unwrap_or_else(|error| panic!("failed to canonicalize test file: {error}"));
+        let loaded = load_utf8_file_blocking(&canonical)
+            .unwrap_or_else(|error| panic!("failed to load test file: {error}"));
+        let (root, cx) = cx.add_window_view(move |window, cx| {
+            let mut root = UmarkRoot::new(window, cx);
+            let id =
+                install_ready_test_document(&mut root, file, canonical, loaded, true, window, cx);
+            let revision = root
+                .ready_document_revision(id, cx)
+                .unwrap_or_else(|| panic!("dirty document revision missing"));
+            let intent = root
+                .durability
+                .prepare_debounced_autosave(id, revision)
+                .unwrap_or_else(|error| panic!("failed to prepare autosave intent: {error}"))
+                .unwrap_or_else(|| panic!("autosave intent unexpectedly disabled"));
+            root.autosave_tasks.clear();
+            let generation = root
+                .begin_file_operation(cx)
+                .unwrap_or_else(|| panic!("file operation should start"));
+
+            root.evaluate_autosave_intent(intent, window, cx);
+            assert!(!root.autosave_tasks.contains_key(&id));
+            assert!(root.sessions.get(&id).is_some_and(|session| {
+                matches!(
+                    &session.load_state,
+                    DocumentLoadState::Ready { session, .. } if session.is_dirty(cx)
+                )
+            }));
+
+            // Models cancelling a New/Rename/Move system dialog before any
+            // filesystem job or affected-session list exists.
+            root.finish_file_operation(generation, &[], window, cx);
+            assert!(root.autosave_tasks.contains_key(&id));
+            root
+        });
+        assert!(root.read_with(cx, |root, _| !root.file_operation_active));
+        std::fs::remove_dir_all(root_path)
+            .unwrap_or_else(|error| panic!("failed to remove test directory: {error}"));
+    }
+
+    #[gpui::test]
     fn restored_and_toggled_autosave_preferences_rearm_dirty_file_sessions(
         cx: &mut TestAppContext,
     ) {
@@ -12422,6 +17408,23 @@ mod tests {
             let id = root
                 .install_pathless_document(recovery_id, DocumentBuffer::new(), None, window, cx)
                 .unwrap_or_else(|| panic!("failed to install Untitled session"));
+            let preview_generation = root
+                .sessions
+                .get(&id)
+                .map(UiDocumentSession::preview_generation)
+                .unwrap_or_else(|| panic!("Untitled Preview generation missing"));
+            let old_path_image_ticket = match root
+                .image_load_coordinator
+                .as_mut()
+                .unwrap_or_else(|| panic!("image coordinator missing"))
+                .prepare(id, preview_generation, 700)
+                .unwrap_or_else(|error| panic!("image request preparation failed: {error}"))
+            {
+                LocalImageLoadPreparation::Spawn(ticket) => ticket,
+                LocalImageLoadPreparation::Coalesced(_) => {
+                    panic!("first path-sensitive image request unexpectedly coalesced")
+                }
+            };
             let document = root
                 .sessions
                 .get(&id)
@@ -12490,6 +17493,21 @@ mod tests {
                     .unwrap_or_else(|error| panic!("failed to apply newer edit: {error}"));
             });
             root.accept_save_completion(save_job.run(), window, cx);
+            assert_eq!(
+                root.image_load_coordinator
+                    .as_mut()
+                    .unwrap_or_else(|| panic!("image coordinator missing after Save As"))
+                    .accept(&old_path_image_ticket, Some(preview_generation)),
+                LocalImageLoadAcceptance::StaleGeneration
+            );
+            assert!(matches!(
+                root.image_load_coordinator
+                    .as_mut()
+                    .unwrap_or_else(|| panic!("image coordinator missing after invalidation"))
+                    .prepare(id, preview_generation, 700)
+                    .unwrap_or_else(|error| panic!("fresh image request failed: {error}")),
+                LocalImageLoadPreparation::Spawn(_)
+            ));
             let descriptor = root
                 .tabs
                 .descriptor(id)
@@ -13384,6 +18402,8 @@ mod tests {
             root.show_save_conflict_prompt(first, window, cx);
             assert_eq!(root.conflict_prompt_sessions.len(), 1);
             assert!(root.conflict_prompt_sessions.contains(&first));
+            assert!(root.begin_file_operation(cx).is_none());
+            assert!(!root.file_operation_active);
 
             root.show_save_conflict_prompt(second, window, cx);
             assert_eq!(root.conflict_prompt_sessions.len(), 1);
@@ -13397,6 +18417,110 @@ mod tests {
             assert_eq!(root.conflict_prompt_sessions.len(), 1);
             assert_eq!(root.deferred_conflict_sessions.len(), 1);
         });
+        std::fs::remove_dir_all(root_path)
+            .unwrap_or_else(|error| panic!("failed to remove test directory: {error}"));
+    }
+
+    #[gpui::test]
+    fn conflict_arriving_during_file_operation_is_deferred_until_completion(
+        cx: &mut TestAppContext,
+    ) {
+        let root_path = scratch_directory("file-operation-defers-conflict");
+        std::fs::create_dir_all(&root_path)
+            .unwrap_or_else(|error| panic!("failed to create test directory: {error}"));
+        let file = root_path.join("note.md");
+        std::fs::write(&file, b"# note\n")
+            .unwrap_or_else(|error| panic!("failed to create test document: {error}"));
+        let canonical = std::fs::canonicalize(&file)
+            .unwrap_or_else(|error| panic!("failed to canonicalize test document: {error}"));
+        let loaded = load_utf8_file_blocking(&canonical)
+            .unwrap_or_else(|error| panic!("failed to load test document: {error}"));
+        let (root, cx) = cx.add_window_view(move |window, cx| {
+            let mut root = UmarkRoot::new(window, cx);
+            let id =
+                install_ready_test_document(&mut root, file, canonical, loaded, true, window, cx);
+            let generation = root
+                .begin_file_operation(cx)
+                .unwrap_or_else(|| panic!("file operation should start"));
+
+            root.show_save_conflict_prompt(id, window, cx);
+            assert!(root.conflict_prompt_sessions.is_empty());
+            assert!(root.deferred_conflict_sessions.contains(&id));
+            assert_eq!(
+                root.present_next_deferred_conflict(window, cx)
+                    .unwrap_or_else(|error| panic!("deferred conflict check failed: {error}")),
+                None
+            );
+
+            root.finish_file_operation(generation, &[], window, cx);
+            assert!(!root.file_operation_active);
+            assert!(root.conflict_prompt_sessions.contains(&id));
+            assert!(!root.deferred_conflict_sessions.contains(&id));
+            root
+        });
+        assert_eq!(
+            root.read_with(cx, |root, _| root.conflict_prompt_sessions.len()),
+            1
+        );
+        std::fs::remove_dir_all(root_path)
+            .unwrap_or_else(|error| panic!("failed to remove test directory: {error}"));
+    }
+
+    #[gpui::test]
+    fn workspace_file_operation_waits_for_every_active_document_save(cx: &mut TestAppContext) {
+        let root_path = scratch_directory("file-operation-active-save");
+        std::fs::create_dir_all(&root_path)
+            .unwrap_or_else(|error| panic!("failed to create test directory: {error}"));
+        let file = root_path.join("saving.md");
+        std::fs::write(&file, b"# saving\n")
+            .unwrap_or_else(|error| panic!("failed to create saving fixture: {error}"));
+        let workspace_root = WorkspaceRoot::from_path_blocking(&root_path)
+            .unwrap_or_else(|error| panic!("failed to resolve Workspace: {error}"));
+        let canonical = std::fs::canonicalize(&file)
+            .unwrap_or_else(|error| panic!("failed to canonicalize saving fixture: {error}"));
+        let loaded = load_utf8_file_blocking(&canonical)
+            .unwrap_or_else(|error| panic!("failed to load saving fixture: {error}"));
+
+        let (root, cx) = cx.add_window_view(move |window, cx| {
+            let mut root = UmarkRoot::new(window, cx);
+            root.workspace_ui.set_root(workspace_root);
+            let id =
+                install_ready_test_document(&mut root, file, canonical, loaded, true, window, cx);
+            let document = root
+                .sessions
+                .get(&id)
+                .and_then(|session| match &session.load_state {
+                    DocumentLoadState::Ready { session, .. } => Some(session.document().clone()),
+                    DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+                })
+                .unwrap_or_else(|| panic!("saving document missing"));
+            let (snapshot, save_point) = document
+                .update(cx, |document, _| document.snapshot_for_save())
+                .unwrap_or_else(|error| panic!("failed to capture save candidate: {error}"));
+            let ready = root
+                .sessions
+                .get_mut(&id)
+                .and_then(|session| match &mut session.load_state {
+                    DocumentLoadState::Ready { session, .. } => Some(session),
+                    DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+                })
+                .unwrap_or_else(|| panic!("saving persistence missing"));
+            let _save_job = match ready
+                .persistence_mut()
+                .prepare_save(snapshot, save_point)
+                .unwrap_or_else(|error| panic!("failed to prepare active save: {error}"))
+            {
+                SavePreparation::Spawn(job) => job,
+                SavePreparation::PendingLatest { .. } => {
+                    panic!("first save unexpectedly became pending")
+                }
+            };
+            assert!(ready.persistence().has_pending_save_work());
+            assert!(root.begin_file_operation(cx).is_none());
+            assert!(!root.file_operation_active);
+            root
+        });
+        assert!(root.read_with(cx, |root, _| !root.file_operation_active));
         std::fs::remove_dir_all(root_path)
             .unwrap_or_else(|error| panic!("failed to remove test directory: {error}"));
     }
@@ -14119,6 +19243,24 @@ mod tests {
         ))
     }
 
+    fn scan_test_workspace(root: &WorkspaceRoot) -> umark_workspace::WorkspaceTree {
+        let mut coordinator = WorkspaceScanCoordinator::new()
+            .unwrap_or_else(|error| panic!("failed to create test scan coordinator: {error}"));
+        let job = match coordinator
+            .prepare(root.clone(), ScanOptions::default())
+            .unwrap_or_else(|error| panic!("failed to prepare test Workspace scan: {error}"))
+        {
+            ScanPreparation::Spawn(job) => job,
+            ScanPreparation::Coalesced(_) => {
+                panic!("first test Workspace scan unexpectedly coalesced")
+            }
+        };
+        match coordinator.accept(job.run()) {
+            ScanAcceptance::Accepted(Ok(tree)) => tree,
+            other => panic!("test Workspace scan was not accepted: {other:?}"),
+        }
+    }
+
     #[test]
     fn markdown_path_preparation_preserves_display_and_canonical_identity()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -14236,10 +19378,41 @@ mod tests {
         );
         assert_eq!(registry.reserve(second, second_target), Err(first));
         assert!(registry.staged(second).is_none());
+        assert!(!registry.is_empty());
 
         registry.release(first);
         assert_eq!(registry.owner(&canonical_path), None);
+        assert!(registry.is_empty());
         Ok(())
+    }
+
+    #[gpui::test]
+    fn pathless_save_as_reservation_blocks_rename_move_and_trash_lane(cx: &mut TestAppContext) {
+        let (root, cx) = cx.add_window_view(|window, cx| {
+            let mut root = UmarkRoot::new(window, cx);
+            let id = DocumentSessionId::try_new(701)
+                .unwrap_or_else(|error| panic!("valid test session required: {error}"));
+            root.save_targets
+                .reserve(
+                    id,
+                    PreparedSaveAsTarget {
+                        display_path: PathBuf::from("/workspace/note.md"),
+                        canonical_path: PathBuf::from("/workspace/note.md"),
+                        precondition: SavePrecondition::Missing,
+                    },
+                )
+                .unwrap_or_else(|owner| panic!("unexpected Save As owner: {owner:?}"));
+
+            assert!(root.begin_file_operation(cx).is_none());
+            assert!(!root.file_operation_active);
+            root.release_save_target_reservation(id);
+            let generation = root
+                .begin_file_operation(cx)
+                .unwrap_or_else(|| panic!("file operation should start after reservation release"));
+            root.finish_file_operation(generation, &[], window, cx);
+            root
+        });
+        assert!(root.read_with(cx, |root, _| !root.file_operation_active));
     }
 
     #[test]
@@ -14345,6 +19518,42 @@ mod tests {
             PathBuf::from("second.md")
         );
         Ok(())
+    }
+
+    #[gpui::test]
+    fn finder_folder_drop_cannot_replace_workspace_during_file_operation(cx: &mut TestAppContext) {
+        let (_root, _cx) = cx.add_window_view(|window, cx| {
+            let mut root = UmarkRoot::new(window, cx);
+            let generation = root
+                .begin_file_operation(cx)
+                .unwrap_or_else(|| panic!("test file operation should start"));
+            let request_generation = root.workspace_root_request_generation;
+            root.accept_dropped_paths(
+                root.external_drop_epoch,
+                1,
+                DroppedPathClassification {
+                    workspace_folder: Some(PathBuf::from("/tmp/rejected-drop-workspace")),
+                    ..DroppedPathClassification::default()
+                },
+                window,
+                cx,
+            );
+            assert_eq!(
+                root.workspace_root_request_generation, request_generation,
+                "drop completion must not start a root request inside the file-operation lane"
+            );
+            assert!(!root.workspace_root_request_loading);
+            assert!(root.workspace_ui.root().is_none());
+            root.finish_file_operation(generation, &[], window, cx);
+
+            root.workspace_root_request_loading = true;
+            assert!(
+                root.begin_file_operation(cx).is_none(),
+                "a pending root request must exclude physical file operations"
+            );
+            root.workspace_root_request_loading = false;
+            root
+        });
     }
 
     #[test]

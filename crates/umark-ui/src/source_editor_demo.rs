@@ -556,6 +556,11 @@ impl SourceEditorDemo {
                     );
                 }
             }
+            PreviewEvent::ImageRevealRequested { .. } => {
+                self.status = String::from(
+                    "The development-only Preview has no backing image path to reveal",
+                );
+            }
             PreviewEvent::ScrollPositionChanged => {}
         }
         cx.notify();
