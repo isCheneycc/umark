@@ -118,6 +118,70 @@ fn collapsed(offset: usize) -> Selection {
     Selection::collapsed_at(Utf8Offset::new(offset), AnchorBias::After)
 }
 
+#[test]
+fn source_scroll_restore_is_finite_clamped_layout_safe_and_observable() {
+    assert!(crate::editor::normalize_restored_vertical_scroll_offset(f32::NAN).is_none());
+    assert!(crate::editor::normalize_restored_vertical_scroll_offset(f32::INFINITY).is_none());
+    assert_eq!(
+        crate::editor::normalize_restored_vertical_scroll_offset(-50.0),
+        Some(px(0.0))
+    );
+    assert_eq!(
+        crate::editor::normalize_restored_vertical_scroll_offset(125.5),
+        Some(px(125.5))
+    );
+    assert!(crate::editor::normalize_restored_horizontal_scroll_offset(f32::NAN).is_none());
+    assert_eq!(
+        crate::editor::normalize_restored_horizontal_scroll_offset(-20.0),
+        Some(px(0.0))
+    );
+    assert_eq!(
+        crate::editor::normalize_restored_horizontal_scroll_offset(88.25),
+        Some(px(88.25))
+    );
+
+    let editor = read_source("editor.rs");
+    let restore = source_section(
+        &editor,
+        "pub fn restore_vertical_scroll_offset",
+        "    /// Moves focus into the editor.",
+    );
+    assert!(restore.contains("normalize_restored_vertical_scroll_offset"));
+    assert!(restore.contains("crate::layout::clamp_scroll"));
+    assert!(restore.contains("set_vertical_scroll_offset"));
+    let setter = source_section(
+        &editor,
+        "fn set_vertical_scroll_offset",
+        "    /// Scrolls the selection into the visible viewport.",
+    );
+    assert!(setter.contains("SourceEditorEvent::ScrollPositionChanged"));
+    let horizontal_restore = source_section(
+        &editor,
+        "pub fn restore_horizontal_scroll_offset",
+        "    /// Moves focus into the editor.",
+    );
+    assert!(horizontal_restore.contains("normalize_restored_horizontal_scroll_offset"));
+    assert!(horizontal_restore.contains("set_horizontal_scroll_offset"));
+    let horizontal_setter = source_section(
+        &editor,
+        "fn set_horizontal_scroll_offset",
+        "    pub(crate) fn reclamp_horizontal_scroll",
+    );
+    assert!(horizontal_setter.contains("SourceEditorEvent::ScrollPositionChanged"));
+    let wheel = source_section(
+        &editor,
+        "fn scroll_horizontally_by",
+        "    pub(crate) fn on_undo_action",
+    );
+    assert!(wheel.contains("set_horizontal_scroll_offset"));
+
+    let element = read_source("element.rs");
+    let prepaint = source_section(&element, "fn prepaint", "    fn paint(");
+    assert!(prepaint.contains("reclamp_vertical_scroll_to_viewport"));
+    assert!(prepaint.contains("reclamp_horizontal_scroll"));
+    assert!(prepaint.contains("bounds.size.height"));
+}
+
 fn snapshot(buffer: &DocumentBuffer) -> DocumentSnapshot {
     match buffer.committed_snapshot() {
         Ok(snapshot) => snapshot,

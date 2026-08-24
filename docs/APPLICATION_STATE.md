@@ -1,8 +1,9 @@
 # Application State
 
 Umark persists only the structural information needed to reconstruct the
-Shell and Workspace session plus bounded application preferences. The state
-format deliberately excludes document and interaction payloads.
+Shell and Workspace session plus bounded application and presentation
+preferences. The state format deliberately excludes document content and
+derived runtime payloads.
 
 ## Storage boundary and path
 
@@ -20,12 +21,12 @@ ordered writes, corrupt-file backup, debounce, and shutdown handling.
 All persistence filesystem work is blocking by nature and is scheduled on a
 background worker. It is never performed during GPUI render.
 
-## Version 2 schema and Version 1 migration
+## Version 3 schema and Version 1/2 migration
 
-The current outer schema is `PersistedApplicationStateV2`:
+The current outer schema is `PersistedApplicationStateV3`:
 
 ```text
-version: 2
+version: 3
 shell:
   theme_preference
   left_sidebar_visible
@@ -41,17 +42,42 @@ workspace:
   expanded_directories
   open_tabs
   active_tab
+document_views[]:
+  identity:
+    kind: file | recovery
+    path | recovery_id
+  mode
+  split_focus
+  split_ratio
+  source_scroll
+  preview_scroll
+  selection
+  outline_heading_utf8_offset
 ```
 
 Autosave defaults to enabled with an 800 ms delay. The delay is validated in
 the inclusive range 200 through 5,000 ms; invalid persisted values fail
 explicitly rather than being clamped.
 
-The Version 1 payload remains a historical read type. A valid Version 1 file
-is deliberately migrated in memory to Version 2 by supplying the default
-Autosave preference. The next accepted structural-state write persists the
-Version 2 form. Unknown future versions are rejected and quarantined; the
+Version 1 and Version 2 remain historical read types. A valid Version 1 file
+is deliberately migrated in memory by supplying the default Autosave
+preference and an empty `document_views` vector. Version 2 preserves its
+Autosave preference and likewise receives an empty view vector. Restored tabs
+from either older format consequently start in Source mode with a 50/50 ratio
+and default positions. The next accepted structural-state write persists the
+Version 3 form. Unknown future versions are rejected and quarantined; the
 reader does not guess their meaning.
+
+Every Version 3 view record is keyed either by one path already present in
+`workspace.open_tabs` or by the stable Recovery ID of an Untitled/recovered
+tab. It stores Source/Preview/Split mode, the last authoritative Split pane, a
+finite Source share clamped to 0.25–0.75, independent Source and Preview scroll
+positions, a directional Source selection with both anchor biases, and the
+current Outline heading as a Source UTF-8 offset. Preview scroll is semantic:
+a top-level render-item index plus an offset within that item, not an unstable
+raw list pixel or `RenderNodeId`. Source and Outline offsets use checked `u64`
+values and are projected to valid boundaries in the loaded current document
+before use.
 
 The workspace value is the path-only `WorkspaceRestoreStateV1` from Step 8A.
 It persists no `WorkspaceId`, `TreeNodeId`, `DocumentSessionId`, open file
@@ -61,11 +87,13 @@ Settings-open state, focus, responsive auto-collapse, and the editable
 development document are also transient.
 
 The format is strict: unknown fields, unknown outer/workspace versions,
-invalid sidebar widths or Autosave delay, malformed JSON, and exceeded limits
-are typed errors.
+invalid sidebar widths, Autosave delay, non-finite presentation coordinates,
+duplicate view identities, file identities outside the open-tab set,
+malformed Recovery IDs, malformed JSON, and exceeded limits are typed errors.
 The application restores at most 100 tabs. Workspace Restore retains its
-10,000-expanded-directory and path-state bounds. Both the UI schema and
-storage layer apply byte bounds; disk reads are capped at 4 MiB.
+10,000-expanded-directory and path-state bounds. Version 3 accepts at most 100
+document-view records. Both the UI schema and storage layer apply byte bounds;
+disk reads are capped at 4 MiB.
 
 Serde's V1 `PathBuf` representation cannot encode an arbitrary non-UTF-8 Unix
 path. Such a state fails explicitly instead of writing a lossy substitute.
@@ -73,11 +101,13 @@ Operational in-process path identity remains lossless.
 
 ## Write protocol
 
-Structural changes emit one persistence event. Theme choice, manual sidebar
-visibility/width, Autosave preference, Workspace root, expanded directories,
-file-backed tab order, and active file-backed tab are structural. Render
-frames, selection, scroll, search, document input, Untitled content, and
-Recovery progress are not.
+Structural and restorable presentation changes emit one persistence event.
+Theme choice, manual sidebar visibility/width, Autosave preference, Workspace
+root, expanded directories, file-backed tab order, active file-backed tab,
+per-tab mode/ratio, Source selection/scroll, Preview semantic scroll, and
+current Outline heading are persisted. Render frames, search results,
+document input, Untitled content, parsed/rendered payloads, and Recovery
+progress are not.
 
 Normal writes are debounced for 400 ms. The app snapshots DTO bytes on the
 main context and sends a prepared job to the background executor. Each job:
@@ -117,18 +147,29 @@ path work starts. Each user-owned scope has explicit precedence: changed
 theme/sidebar preferences replace saved Shell preferences, an Autosave toggle
 made during the read independently replaces saved Autosave preferences, a
 successfully installed user Workspace replaces the saved root, and any user
-tab-set mutation makes the current tab set authoritative. A checked
-tab-interaction generation
+tab-set mutation makes the current tab set authoritative. Document-view
+precedence is tracked independently per stable file/Recovery identity: an
+explicitly changed current view replaces that identity's saved view, untouched
+saved views remain eligible while validation is in flight, and records for
+closed/discarded tabs are removed. A checked tab-interaction generation
 rejects prepared saved tabs when that set changes again during path
 validation. Transient Welcome, Settings, and Developer surfaces are preserved,
 and late document loads cannot steal their focus.
+
+Recovery-keyed presentation records remain in every durable snapshot while
+the launch Recovery prompt is pending or explicitly deferred with Later. A
+Restore consumes the record into the Ready session; Discard removes it; and a
+successful Recovery scan removes identities for which no durable candidate
+exists. This prevents the RestoreFinished write from erasing Split/scroll state
+before the Recovery review begins, without persisting Recovery text in
+`state.json`.
 
 While the initial state read is in flight, structural user changes are
 captured but their disk write is deferred until the read/corrupt-quarantine
 decision completes. This prevents the reader from quarantining a concurrently
 written valid state file. If the app closes while reading, the existing file
-is left untouched. After decoding, the UI emits a complete path-only merged
-fallback before background path validation begins. Further structural changes
+is left untouched. After decoding, the UI emits a complete content-free merged
+fallback before background path/Recovery validation begins. Further structural changes
 refresh that complete in-memory fallback during Applying, but do not schedule
 an intermediate disk write. `RestoreFinished` captures the accepted Shell and
 schedules the first durable write; `RestoreFailed` preserves the existing
@@ -163,6 +204,11 @@ Restore is best-effort per path:
 - a valid root schedules a fresh background scan;
 - accepted scan data remaps persisted expanded directory paths;
 - existing Markdown tabs load independently;
+- a prepared Version 3 view record follows its canonicalized tab identity;
+- accepted Ready load restores mode, last Split focus, ratio, checked Source selection/scroll,
+  and a generation-qualified Preview scroll request;
+- an accepted analysis result restores the current Outline heading only when
+  its Source offset still maps to the current document;
 - a saved active path is reactivated if it survived normalization;
 - missing roots/files and other recoverable path diagnostics do not block
   unrelated tabs;
@@ -216,10 +262,13 @@ user-manual because the Mac was locked during UI control.
 
 ## Security and privacy properties
 
-- The state file contains paths and Shell preferences only.
+- The state file contains paths plus bounded Shell, Autosave, and document-view
+  preferences only.
 - Autosave contributes only its enabled flag and bounded delay.
+- Document views contribute only mode, bounded geometry, scroll coordinates,
+  directional selection, and one Source heading offset.
 - It never contains Markdown text, unsaved input, Undo, Recovery contents, or
-  clipboard data.
+  clipboard, parse-tree, Render Document, search-result, or image data.
 - Reads and writes are size-bounded.
 - Symlink state files and non-regular targets are rejected.
 - An old job cannot replace a newer committed generation.
@@ -227,5 +276,5 @@ user-manual because the Mac was locked during UI control.
 - All file-I/O failures are observable and recoverable at launch.
 
 Future document-lifecycle schema changes must use a new version and must not
-repurpose Version 1 or Version 2 fields. Untitled content remains Recovery-only
-and is intentionally absent from application state.
+repurpose Version 1, Version 2, or Version 3 fields. Untitled content remains
+Recovery-only and is intentionally absent from application state.

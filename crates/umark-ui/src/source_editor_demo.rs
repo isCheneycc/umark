@@ -160,6 +160,11 @@ impl SourceEditorDemo {
 
     /// Switches the demo surface without recreating either entity.
     pub fn set_view_mode(&mut self, mode: DocumentViewMode, cx: &mut Context<Self>) -> bool {
+        // The formal product session owns Split layout and persistence. The
+        // development demo remains an explicit single-surface diagnostic.
+        if mode == DocumentViewMode::Split {
+            return false;
+        }
         if self.view_mode == mode {
             return false;
         }
@@ -176,10 +181,11 @@ impl SourceEditorDemo {
 
     /// Current heading for the currently visible demo surface.
     #[must_use]
-    pub const fn current_heading(&self) -> Option<PreviewRevealRequest> {
+    pub fn current_heading(&self) -> Option<PreviewRevealRequest> {
         match self.view_mode {
             DocumentViewMode::Source => self.source_heading,
             DocumentViewMode::Preview => self.preview_heading,
+            DocumentViewMode::Split => self.source_heading.or(self.preview_heading),
         }
     }
 
@@ -289,6 +295,7 @@ impl SourceEditorDemo {
                 }
             }
             umark_source_editor::SourceEditorEvent::FocusChanged { .. } => {}
+            umark_source_editor::SourceEditorEvent::ScrollPositionChanged => {}
             umark_source_editor::SourceEditorEvent::RequestRevealSelection => {
                 self.editor
                     .update(cx, |editor, cx| editor.reveal_selection(cx));
@@ -483,6 +490,7 @@ impl SourceEditorDemo {
             return;
         }
         match event {
+            PreviewEvent::FocusChanged { .. } => {}
             PreviewEvent::VisibleHeadingChanged(heading) => {
                 self.preview_heading =
                     heading.and_then(|id| self.analysis.preview_reveal_request(id));
@@ -548,6 +556,7 @@ impl SourceEditorDemo {
                     );
                 }
             }
+            PreviewEvent::ScrollPositionChanged => {}
         }
         cx.notify();
     }
@@ -563,6 +572,7 @@ impl SourceEditorDemo {
         match self.view_mode {
             DocumentViewMode::Source => self.focus_editor(window, cx),
             DocumentViewMode::Preview => cx.focus_view(&self.preview, window),
+            DocumentViewMode::Split => self.focus_editor(window, cx),
         }
     }
 

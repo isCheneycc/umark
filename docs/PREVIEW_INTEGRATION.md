@@ -1,8 +1,9 @@
 # Preview Integration
 
-Step 9C connects the native renderer from Step 9A and the analysis owner from
-Step 9B to the formal application Shell. The integration does not create a
-second Markdown parser, document buffer, or preview-specific source model.
+Step 9C connected the native renderer from Step 9A and the analysis owner from
+Step 9B to the formal application Shell. Step 10D adds Source / Preview Split
+presentation without creating a second Markdown parser, document buffer,
+Source Editor, Preview entity, or preview-specific source model.
 
 ## Authoritative data flow
 
@@ -53,21 +54,25 @@ Every Ready product tab has one logical UI session. That session retains:
 - the one Source Editor created over that same entity;
 - one renderer-neutral `DocumentAnalysisSession`;
 - one persistent `NativePreview` entity;
-- the tab-local Source or Preview mode;
+- the tab-local Source, Preview, or Split mode and checked Split ratio;
 - a checked latest parse-intent sequence;
 - the accepted parse/preview generation used to qualify events; and
-- transient preview scroll and visible-heading state.
+- independently restorable Source/Preview scroll, Source selection, and
+  visible-heading state.
 
 The Preview entity is created once for the UI session and updated with
-`set_document`. Tab activation, mode changes, theme changes, and accepted
-reparses do not recreate the document, Source Editor, or Preview entity.
+`set_document`. Tab activation, Source/Preview/Split mode changes, responsive
+narrow-window fallback, divider movement, theme changes, and accepted reparses
+do not recreate the document, Source Editor, or Preview entity.
 Preview holds the shared immutable Render Document, not a
 `DocumentBuffer`. The UI session does not retain a second complete Markdown
 `String`.
 
-## Initial parsing for real files
+## Parsing for real files
 
-A real file stays read-only. Once its background load becomes Ready, the UI:
+A real file remains read-only until the safe-termination, Recovery, and active
+watch-coverage gates accept editing. Parsing is independent of that mutation
+gate. Once its background load becomes Ready, the UI:
 
 1. obtains a committed snapshot from the session's sole document entity;
 2. asks its analysis session to prepare or coalesce the parse;
@@ -78,9 +83,10 @@ A real file stays read-only. Once its background load becomes Ready, the UI:
 7. updates Preview and Outline only after an accepted success.
 
 Foreign, duplicate, closed, stale-revision, and stale-generation completions
-do not update either consumer. Because Step 9C does not enable real-file
-editing, the ordinary real-file path parses once after load and again only
-after an explicit retry or future lifecycle action.
+do not update either consumer. The accepted Step 10 lifecycle now schedules
+the same committed-snapshot analysis path after Source edits and same-entity
+external reloads. Source input never waits for parsing; pending analysis keeps
+the last accepted Preview and Outline available.
 
 ## Development-demo debounce and composition gate
 
@@ -121,23 +127,38 @@ User-facing errors never expose a Comrak debug dump or document contents.
 The same last-good policy applies to Outline while the accepted error remains
 observable.
 
-## Source and Preview modes
+## Source, Preview, and Split modes
 
-Step 9C exposes truthful temporary document chrome:
+Step 10D exposes truthful document chrome:
 
 ```text
 Source | Preview | Split
 ```
 
 Source is enabled for a Ready document. Preview is enabled when the session
-has a usable accepted render model. Split remains genuinely disabled with the
-tooltip `Split source and preview will be enabled in Step 10.` The future
-WYSIWYG Edit mode is not shown as a working feature.
+has a usable accepted render model. Split presents the existing Source Editor
+on the left and the existing Native Preview on the right. The future WYSIWYG
+Edit mode is not shown as a working feature.
 
-Mode is retained in memory per tab. Switching modes preserves Source
-selection and Preview scroll, does not recreate an entity, and does not
-modify the document. Step 9C does not add mode fields to `state.json`;
-restored tabs therefore start in Source mode.
+Mode and Source-share ratio are retained independently per tab. Split defaults
+to 50/50; persisted ratios are clamped to 0.25–0.75, with a 240 px logical
+minimum per pane. A narrow center temporarily presents the last focused pane
+(Source initially) without changing the requested Split mode or stored ratio,
+so Split returns when the window is widened. Switching modes, dragging the
+divider, and responsive fallback do not modify the document or recreate an
+entity.
+
+Application-state Version 3 stores bounded presentation state keyed by an open
+file path or stable Recovery ID: mode, last authoritative Split pane, ratio,
+Source horizontal/vertical and semantic Preview scroll, directional Source
+selection with bias, and current heading as a canonical Source UTF-8 offset.
+V1/V2 migration supplies no
+records, so old state still restores Source defaults. No Markdown or renderer
+payload is persisted. See `SPLIT_MODE.md` and `APPLICATION_STATE.md`.
+
+Step 10D deliberately provides no bidirectional scroll synchronization.
+Source and Preview coordinates remain independent because semantic Markdown
+blocks do not have a stable proportional relationship to source pixels.
 
 ## Preview events and generation safety
 
@@ -146,13 +167,18 @@ with the accepted preview generation that installed its Render Document.
 `RenderNodeId` is meaningful only inside that generation; a numerically equal
 ID from an older parse is rejected.
 
-- `VisibleHeadingChanged` updates only the active Preview-mode heading for the
-  same accepted generation.
+- `VisibleHeadingChanged` updates only the matching accepted generation. It is
+  authoritative in Preview mode and in Split while Source is not focused;
+  focused Split Source selection remains primary.
 - `LinkActivated` is classified and routed by the UI/system boundary.
 - `CopyCodeRequested` records only lightweight success feedback; the literal
   was already placed on GPUI's clipboard by Preview and is never logged.
 - `ImageResourceRequested` is treated as an untrusted relative resource
   request and never as authorization for network access.
+
+In Split, Outline activation reveals the same accepted heading in both
+existing surfaces, projects its Source span to the editor selection, and
+focuses Source. The operation verifies that `DocumentRevision` is unchanged.
 
 ## Link policy
 
@@ -228,18 +254,19 @@ written to logs or application state. Copy does not create a document edit or
 advance the revision. Giant-code fallback intentionally directs the user to
 Source instead of cloning the complete oversized literal.
 
-## Read-only and persistence boundaries
+## Editing and persistence boundaries
 
-Real Source Editors retain the Step 8B mutation guard. Source selection,
-Find, Copy, scrolling, mode switching, Outline reveal, Preview link handling,
-and code copy are permitted. Typing, IME mutation, Cut, Paste, Replace, Undo,
-Redo, and every document transaction remain disabled. Preview and Outline are
-inherently read-only and cannot construct a transaction.
+Real Source Editors become editable only after the accepted Step 10 compound
+durability gate. Source selection, Find, Copy, scrolling, mode switching,
+Outline reveal, Preview link handling, and code copy remain available while a
+file is fail-closed read-only. Once enabled, typing, IME mutation, Cut, Paste,
+Replace, Undo, and Redo continue through the same formal editor and document
+transaction history. Preview and Outline are inherently read-only and cannot
+construct a transaction.
 
-Step 9C does not serialize `ParsedDocument`, `RenderDocument`, diagnostics,
-Preview scroll, current heading, parse generations, source selection, or
-code/image contents. Existing Shell, Workspace, tab-path, and sidebar state
-remain the only persisted product state.
+Step 10D serializes only the bounded presentation coordinates described above.
+It still does not serialize `ParsedDocument`, `RenderDocument`, diagnostics,
+parse generations, source text, code/image contents, or entity identity.
 
 ## Large-document behavior
 
@@ -263,9 +290,10 @@ applied or hidden behind a fallback.
 
 ## Step boundary
 
-Step 9C integrates Source/Preview, real Outline data, parsing, and safe event
-routing. It does not implement Split, WYSIWYG Edit, editable real files,
-save, autosave, watcher, external-change conflicts, full relative-document
-navigation, or a complete attachment lifecycle. PNG, JPEG, and static WebP
-have bounded local decode; additional formats and attachment management remain
-Step 12 work.
+Step 10D integrates Source/Preview/Split while retaining the established
+analysis, real Outline, safe event routing, save/Recovery, and watcher lanes.
+It does not implement WYSIWYG Edit, bidirectional scroll synchronization,
+Workspace file operations, full relative-document navigation, or a complete
+attachment lifecycle. Step 10E owns controlled file operations and relative
+Markdown navigation. PNG, JPEG, and static WebP retain their bounded local
+decode; additional formats and attachment management remain Step 12 work.

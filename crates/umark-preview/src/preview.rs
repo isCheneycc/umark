@@ -27,9 +27,43 @@ const CONTENT_MAX_WIDTH: f32 = 820.0;
 const CONTENT_HORIZONTAL_PADDING: f32 = 48.0;
 const LIST_OVERDRAW: f32 = 480.0;
 
+/// Renderer-neutral preview position used for presentation persistence.
+///
+/// The index identifies the top-level render block at the viewport top. The
+/// offset is measured downward from that block's start in logical pixels.
+/// [`NativePreview::restore_scroll_position`] validates and clamps values at
+/// the renderer boundary, so this type does not expose GPUI geometry.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PreviewScrollPosition {
+    /// Top-level block at the viewport top.
+    pub top_level_index: usize,
+    /// Non-negative logical-pixel offset into the top-level block.
+    pub offset_within_block: f32,
+}
+
+impl PreviewScrollPosition {
+    /// Creates a renderer-neutral preview position.
+    ///
+    /// Validation is intentionally performed when the position is restored,
+    /// because public persistence DTOs may contain untrusted floating-point
+    /// values.
+    #[must_use]
+    pub const fn new(top_level_index: usize, offset_within_block: f32) -> Self {
+        Self {
+            top_level_index,
+            offset_within_block,
+        }
+    }
+}
+
 /// Events emitted by the native preview without performing external effects.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PreviewEvent {
+    /// Keyboard focus entered or left the native preview.
+    FocusChanged {
+        /// Whether the preview currently owns keyboard focus.
+        focused: bool,
+    },
     /// The heading nearest the visible top changed.
     VisibleHeadingChanged(Option<RenderNodeId>),
     /// A classified link was activated; the application decides what to do.
@@ -43,6 +77,11 @@ pub enum PreviewEvent {
         /// Unresolved destination from the render model.
         destination: String,
     },
+    /// The renderer-neutral preview scroll position changed.
+    ///
+    /// The event carries no geometry. Consumers can capture the current value
+    /// through [`NativePreview::capture_scroll_position`].
+    ScrollPositionChanged,
 }
 
 /// Indexed, renderer-owned metadata around an immutable render document.
@@ -150,6 +189,8 @@ pub struct NativePreview {
     theme: UmarkTheme,
     viewport: PreviewViewport,
     visible_heading: Option<RenderNodeId>,
+    pending_scroll_restore: Option<PreviewScrollPosition>,
+    last_reported_scroll_position: PreviewScrollPosition,
     pending_reveal: Option<RenderNodeId>,
     pending_reveal_frames: u8,
     heading_geometry_refresh_pending: bool,
@@ -161,6 +202,7 @@ pub struct NativePreview {
     list_state: ListState,
     heading_layouts: HeadingLayoutRegistry,
     focus_handle: FocusHandle,
+    focus_observed: bool,
 }
 
 impl EventEmitter<PreviewEvent> for NativePreview {}
@@ -187,6 +229,8 @@ impl NativePreview {
             theme,
             viewport,
             visible_heading: None,
+            pending_scroll_restore: None,
+            last_reported_scroll_position: PreviewScrollPosition::default(),
             pending_reveal: None,
             pending_reveal_frames: 0,
             heading_geometry_refresh_pending: true,
@@ -198,6 +242,7 @@ impl NativePreview {
             list_state,
             heading_layouts: HeadingLayoutRegistry::default(),
             focus_handle: cx.focus_handle().tab_stop(true),
+            focus_observed: false,
         }
     }
 
@@ -223,6 +268,64 @@ impl NativePreview {
     #[must_use]
     pub const fn visible_heading(&self) -> Option<RenderNodeId> {
         self.visible_heading
+    }
+
+    /// Captures the current renderer-neutral preview position without
+    /// materializing Markdown or exposing the GPUI list state.
+    ///
+    /// When a position was restored while the accepted document was empty,
+    /// the pending value is returned until a non-empty document can apply it.
+    #[must_use]
+    pub fn capture_scroll_position(&self) -> PreviewScrollPosition {
+        if let Some(pending) = self.pending_scroll_restore {
+            return pending;
+        }
+        let logical = self.list_state.logical_scroll_top();
+        self.normalize_scroll_position(PreviewScrollPosition::new(
+            logical.item_ix,
+            f32::from(logical.offset_in_item),
+        ))
+        .unwrap_or_default()
+    }
+
+    /// Restores a renderer-neutral preview position without moving focus.
+    ///
+    /// Non-finite offsets are rejected without mutation. Finite offsets are
+    /// made non-negative and the block index is clamped to the accepted render
+    /// document. If that document is empty, the normalized request remains
+    /// pending and is applied to the next non-empty accepted document.
+    ///
+    /// Returns `true` only when the effective or pending position changed.
+    pub fn restore_scroll_position(
+        &mut self,
+        position: PreviewScrollPosition,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(position) = self.normalize_scroll_position(position) else {
+            return false;
+        };
+        if self.capture_scroll_position() == position {
+            return false;
+        }
+        if self.document.blocks.is_empty() {
+            self.pending_scroll_restore = Some(position);
+            self.publish_scroll_position_if_changed(cx);
+            cx.notify();
+            return true;
+        }
+
+        self.pending_scroll_restore = Some(position);
+        self.list_state.scroll_to(ListOffset {
+            item_ix: position.top_level_index,
+            offset_in_item: px(0.0),
+        });
+        self.try_apply_pending_scroll_restore();
+        self.sync_viewport_from_list();
+        self.mark_heading_geometry_dirty();
+        self.publish_scroll_position_if_changed(cx);
+        self.refresh_visible_heading_at(position.top_level_index, cx);
+        cx.notify();
+        true
     }
 
     /// Replaces the immutable render snapshot without reconstructing this entity.
@@ -253,16 +356,26 @@ impl NativePreview {
         self.heading_geometry_refresh_frames = 0;
         self.heading_layouts.clear();
         self.list_state.reset(self.document.blocks.len());
-        let target_index = ((self.document.blocks.len() as f64 * previous_fraction).floor()
+        let pending_restore = self
+            .pending_scroll_restore
+            .and_then(|position| self.normalize_scroll_position(position));
+        self.pending_scroll_restore = pending_restore;
+        let fallback_index = ((self.document.blocks.len() as f64 * previous_fraction).floor()
             as usize)
-            .min(self.document.blocks.len());
+            .min(self.document.blocks.len().saturating_sub(1));
+        let target =
+            pending_restore.unwrap_or_else(|| PreviewScrollPosition::new(fallback_index, 0.0));
         self.list_state.scroll_to(ListOffset {
-            item_ix: target_index,
+            item_ix: target.top_level_index,
             offset_in_item: px(0.0),
         });
-        let new_visible_heading = self.document_state.visible_heading_at(target_index);
+        self.try_apply_pending_scroll_restore();
+        let new_visible_heading = self
+            .document_state
+            .visible_heading_at(target.top_level_index);
         self.visible_heading = new_visible_heading;
         cx.emit(PreviewEvent::VisibleHeadingChanged(new_visible_heading));
+        self.publish_scroll_position_if_changed(cx);
         cx.notify();
         true
     }
@@ -285,6 +398,7 @@ impl NativePreview {
         let Some(top_level_index) = self.document_state.top_level_index_for_node(node_id) else {
             return false;
         };
+        self.pending_scroll_restore = None;
         if self.document_state.is_heading(node_id) {
             self.pending_reveal = Some(node_id);
             self.pending_reveal_frames = 0;
@@ -297,16 +411,19 @@ impl NativePreview {
         }
         self.mark_heading_geometry_dirty();
         self.refresh_visible_heading_at(top_level_index, cx);
+        self.publish_scroll_position_if_changed(cx);
         cx.notify();
         true
     }
 
     /// Scrolls to the document start without stealing focus.
     pub fn scroll_to_top(&mut self, cx: &mut Context<Self>) {
+        self.pending_scroll_restore = None;
         self.list_state.scroll_to(ListOffset::default());
         self.viewport.scroll_y = 0.0;
         self.mark_heading_geometry_dirty();
         self.refresh_visible_heading_at(0, cx);
+        self.publish_scroll_position_if_changed(cx);
         cx.notify();
     }
 
@@ -521,10 +638,86 @@ impl NativePreview {
     }
 
     fn scroll_by(&mut self, delta: f32, cx: &mut Context<Self>) {
+        if !delta.is_finite() {
+            return;
+        }
+        self.pending_scroll_restore = None;
         self.list_state.scroll_by(px(delta));
         self.sync_viewport_from_list();
         self.mark_heading_geometry_dirty();
+        self.publish_scroll_position_if_changed(cx);
         cx.notify();
+    }
+
+    fn normalize_scroll_position(
+        &self,
+        position: PreviewScrollPosition,
+    ) -> Option<PreviewScrollPosition> {
+        if !position.offset_within_block.is_finite() {
+            return None;
+        }
+        let top_level_index = if self.document.blocks.is_empty() {
+            position.top_level_index
+        } else {
+            position
+                .top_level_index
+                .min(self.document.blocks.len().saturating_sub(1))
+        };
+        Some(PreviewScrollPosition::new(
+            top_level_index,
+            position.offset_within_block.max(0.0),
+        ))
+    }
+
+    fn try_apply_pending_scroll_restore(&mut self) -> bool {
+        let Some(position) = self.pending_scroll_restore else {
+            return false;
+        };
+        if self.document.blocks.is_empty() {
+            return false;
+        }
+        let Some(position) = self.normalize_scroll_position(position) else {
+            self.pending_scroll_restore = None;
+            return false;
+        };
+        if position.offset_within_block == 0.0 {
+            self.list_state.scroll_to(ListOffset {
+                item_ix: position.top_level_index,
+                offset_in_item: px(0.0),
+            });
+            self.pending_scroll_restore = None;
+            return true;
+        }
+        let Some(item_bounds) = self.list_state.bounds_for_item(position.top_level_index) else {
+            return false;
+        };
+        let offset_within_block = position
+            .offset_within_block
+            .min(f32::from(item_bounds.size.height).max(0.0));
+        self.list_state.scroll_to(ListOffset {
+            item_ix: position.top_level_index,
+            offset_in_item: px(offset_within_block),
+        });
+        self.pending_scroll_restore = None;
+        true
+    }
+
+    fn publish_scroll_position_if_changed(&mut self, cx: &mut Context<Self>) -> bool {
+        let position = self.capture_scroll_position();
+        if position == self.last_reported_scroll_position {
+            return false;
+        }
+        self.last_reported_scroll_position = position;
+        cx.emit(PreviewEvent::ScrollPositionChanged);
+        true
+    }
+
+    fn publish_focus_if_changed(&mut self, focused: bool, cx: &mut Context<Self>) {
+        if focused == self.focus_observed {
+            return;
+        }
+        self.focus_observed = focused;
+        cx.emit(PreviewEvent::FocusChanged { focused });
     }
 
     fn mark_heading_geometry_dirty(&mut self) {
@@ -607,6 +800,7 @@ impl NativePreview {
     fn handle_list_scroll(&mut self, event: &ListScrollEvent, cx: &mut Context<Self>) {
         self.sync_viewport_from_list();
         self.refresh_visible_heading_at(event.visible_range.start, cx);
+        self.publish_scroll_position_if_changed(cx);
         if event.is_scrolled {
             self.mark_heading_geometry_dirty();
             cx.notify();
@@ -637,9 +831,11 @@ impl NativePreview {
                 true
             }
             "end" => {
+                self.pending_scroll_restore = None;
                 self.list_state.scroll_to_end();
                 self.sync_viewport_from_list();
                 self.mark_heading_geometry_dirty();
+                self.publish_scroll_position_if_changed(cx);
                 cx.notify();
                 true
             }
@@ -685,14 +881,24 @@ impl NativePreview {
 }
 
 impl Render for NativePreview {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let focused = self.focus_handle.is_focused(window);
+        self.publish_focus_if_changed(focused, cx);
         self.sync_viewport_from_list();
+        if self.try_apply_pending_scroll_restore() {
+            self.sync_viewport_from_list();
+            self.mark_heading_geometry_dirty();
+        }
         if self.pending_reveal.is_some() && !self.finish_pending_reveal() {
             self.pending_reveal_frames = self.pending_reveal_frames.saturating_add(1);
             if self.pending_reveal_frames > 2 {
                 self.pending_reveal = None;
                 self.pending_reveal_frames = 0;
             }
+        }
+        self.publish_scroll_position_if_changed(cx);
+        if self.pending_scroll_restore.is_some() && !self.document.blocks.is_empty() {
+            window.request_animation_frame();
         }
         if self.heading_geometry_refresh_pending {
             if self.heading_geometry_refresh_frames > 0 {
@@ -706,8 +912,9 @@ impl Render for NativePreview {
             self.refresh_runtime_visible_heading(cx);
         }
         let layout_frame = self.heading_layouts.begin_frame();
-        let request_next_frame =
-            self.pending_reveal.is_some() || self.heading_geometry_refresh_pending;
+        let request_next_frame = self.pending_reveal.is_some()
+            || self.pending_scroll_restore.is_some()
+            || self.heading_geometry_refresh_pending;
         let content = list(
             self.list_state.clone(),
             cx.processor(move |preview, index, window, cx| {
@@ -987,6 +1194,88 @@ mod tests {
         ))
     }
 
+    fn paragraph_document(block_count: usize) -> Arc<RenderDocument> {
+        let blocks = (0..block_count)
+            .map(|index| RenderBlock {
+                id: id(1 + index as u64 * 2),
+                kind: RenderBlockKind::Paragraph(ParagraphBlock {
+                    inlines: vec![text(2 + index as u64 * 2, "paragraph")],
+                }),
+            })
+            .collect();
+        Arc::new(RenderDocument::new(
+            RenderDocumentMetadata::default(),
+            blocks,
+        ))
+    }
+
+    #[gpui::test]
+    fn scroll_position_restore_is_finite_clamped_pending_and_observable(cx: &mut TestAppContext) {
+        let preview = cx.new(|cx| NativePreview::new(paragraph_document(0), umark_light(), cx));
+        let scroll_events = Rc::new(RefCell::new(0_usize));
+        preview.update(cx, {
+            let scroll_events = Rc::clone(&scroll_events);
+            |_, cx| {
+                cx.subscribe(&cx.entity(), move |_, _, event: &PreviewEvent, _| {
+                    if matches!(event, PreviewEvent::ScrollPositionChanged) {
+                        *scroll_events.borrow_mut() += 1;
+                    }
+                })
+                .detach();
+            }
+        });
+
+        preview.update(cx, |preview, cx| {
+            assert!(preview.restore_scroll_position(PreviewScrollPosition::new(99, -20.0), cx,));
+            assert_eq!(
+                preview.capture_scroll_position(),
+                PreviewScrollPosition::new(99, 0.0)
+            );
+            assert!(!preview.restore_scroll_position(PreviewScrollPosition::new(1, f32::NAN), cx,));
+            assert_eq!(
+                preview.capture_scroll_position(),
+                PreviewScrollPosition::new(99, 0.0)
+            );
+            assert!(preview.set_document(paragraph_document(3), cx));
+            assert_eq!(
+                preview.capture_scroll_position(),
+                PreviewScrollPosition::new(2, 0.0)
+            );
+            assert!(preview.restore_scroll_position(PreviewScrollPosition::new(1, 12.5), cx,));
+            assert_eq!(
+                preview.capture_scroll_position(),
+                PreviewScrollPosition::new(1, 12.5)
+            );
+            assert!(!preview.restore_scroll_position(PreviewScrollPosition::new(1, 12.5), cx,));
+            preview.scroll_to_top(cx);
+            assert_eq!(
+                preview.capture_scroll_position(),
+                PreviewScrollPosition::default()
+            );
+        });
+
+        assert_eq!(*scroll_events.borrow(), 4);
+    }
+
+    #[gpui::test]
+    fn scroll_restore_clamps_offset_after_the_target_block_is_measured(cx: &mut TestAppContext) {
+        let (preview, cx) = cx.add_window_view(|_, cx| {
+            let mut preview = NativePreview::new(paragraph_document(100), umark_light(), cx);
+            assert!(
+                preview.restore_scroll_position(PreviewScrollPosition::new(50, 1_000_000.0), cx,)
+            );
+            preview
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        let position = preview.read_with(cx, |preview, _| preview.capture_scroll_position());
+        assert_eq!(position.top_level_index, 50);
+        assert!(position.offset_within_block.is_finite());
+        assert!(position.offset_within_block >= 0.0);
+        assert!(position.offset_within_block < 1_000_000.0);
+    }
+
     #[test]
     fn document_state_indexes_headings_reveal_and_images_without_source_state() {
         let document = Arc::new(RenderDocument::new(
@@ -1061,7 +1350,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn native_entity_emits_all_four_event_families(cx: &mut TestAppContext) {
+    fn native_entity_emits_every_event_family_and_coalesces_focus_state(cx: &mut TestAppContext) {
         let initial_document = Arc::new(RenderDocument::new(
             RenderDocumentMetadata::default(),
             vec![RenderBlock {
@@ -1092,6 +1381,8 @@ mod tests {
 
         let link = PreviewLink::classify("https://example.com", "Example");
         preview.update(cx, |preview, cx| {
+            preview.publish_focus_if_changed(true, cx);
+            preview.publish_focus_if_changed(true, cx);
             preview.activate_link(link.clone(), cx);
             preview.copy_code_requested("x\0😀".to_owned(), cx);
             assert!(preview.request_image_resource(id(2), cx));
@@ -1111,11 +1402,14 @@ mod tests {
         ));
         preview.update(cx, |preview, cx| {
             assert!(preview.set_document(heading_document, cx));
+            assert!(preview.restore_scroll_position(PreviewScrollPosition::new(0, 8.0), cx));
+            preview.publish_focus_if_changed(false, cx);
         });
 
         assert_eq!(
             received.borrow().as_slice(),
             [
+                PreviewEvent::FocusChanged { focused: true },
                 PreviewEvent::LinkActivated(link),
                 PreviewEvent::CopyCodeRequested("x\0😀".to_owned()),
                 PreviewEvent::ImageResourceRequested {
@@ -1123,6 +1417,8 @@ mod tests {
                     destination: "photo.png".to_owned(),
                 },
                 PreviewEvent::VisibleHeadingChanged(Some(id(10))),
+                PreviewEvent::ScrollPositionChanged,
+                PreviewEvent::FocusChanged { focused: false },
             ]
         );
     }

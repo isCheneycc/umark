@@ -30,4 +30,10 @@ pub enum SourceEditorEvent {
     /// The selection moved outside the viewport; the container should scroll
     /// it into view.
     RequestRevealSelection,
+    /// The vertical scroll position changed.
+    ///
+    /// The event deliberately carries no renderer geometry. Consumers that
+    /// persist presentation state can read the current finite pixel value
+    /// through `SourceEditor::vertical_scroll_offset`.
+    ScrollPositionChanged,
 }

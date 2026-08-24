@@ -26,6 +26,7 @@ pub mod shell_layout;
 pub mod shell_state;
 pub mod source_editor_demo;
 pub mod spike_page;
+pub mod split_layout;
 pub mod tab_bar;
 pub mod theme_adapter;
 pub mod title_bar;

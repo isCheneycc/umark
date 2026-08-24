@@ -14,7 +14,7 @@ use anyhow::{Context as _, Result};
 use gpui::{App, AppContext as _, Context, Entity, Task, WindowHandle};
 use gpui_component::Root;
 use umark_ui::{
-    application_state::PersistedApplicationStateV2,
+    application_state::PersistedApplicationStateV3,
     shell::{UmarkRoot, UmarkShellEvent},
 };
 
@@ -30,7 +30,7 @@ const APPLICATION_STATE_DEBOUNCE: Duration = Duration::from_millis(400);
 enum RestoreOutcome {
     Missing,
     Restored {
-        state: PersistedApplicationStateV2,
+        state: PersistedApplicationStateV3,
         canonical_bytes: Vec<u8>,
     },
     CorruptBackedUp {
@@ -383,7 +383,7 @@ impl PersistenceRuntime {
     }
 
     fn capture_snapshot(&mut self, root: &Entity<UmarkRoot>, cx: &App) -> Result<()> {
-        let snapshot = root.read(cx).persistence_snapshot_for_storage();
+        let snapshot = root.read(cx).persistence_snapshot_for_storage(cx);
         self.latest_bytes = snapshot
             .to_json_pretty()
             .context("encode the current application-state snapshot")?;
@@ -535,7 +535,7 @@ pub(crate) fn install(
 ) -> Result<Entity<PersistenceRuntime>> {
     let state_path = umark_macos::application::application_state_path()
         .context("resolve the Umark application-state path")?;
-    let initial_snapshot = opened.root.read(cx).persistence_snapshot();
+    let initial_snapshot = opened.root.read(cx).persistence_snapshot(cx);
     let latest_bytes = initial_snapshot
         .to_json_pretty()
         .context("encode the initial application-state snapshot")?;
@@ -584,7 +584,7 @@ fn load_restore_state_blocking(path: &Path) -> RestoreOutcome {
         }
     };
 
-    let state = match PersistedApplicationStateV2::from_json(&bytes) {
+    let state = match PersistedApplicationStateV3::from_json(&bytes) {
         Ok(state) => state,
         Err(error) => return backup_invalid_state(path, error.to_string()),
     };
@@ -621,6 +621,8 @@ mod tests {
 
     use umark_ui::application_state::{
         APPLICATION_STATE_VERSION, PersistedApplicationStateV1, PersistedApplicationStateV2,
+        PersistedApplicationStateV3, PersistedDocumentViewMode, PersistedDocumentViewState,
+        PersistedSplitRatio,
     };
 
     use super::{
@@ -754,7 +756,7 @@ mod tests {
     }
 
     #[test]
-    fn restore_loader_migrates_v1_to_canonical_v2_without_losing_paths()
+    fn restore_loader_migrates_v1_to_canonical_v3_without_losing_paths()
     -> Result<(), Box<dyn std::error::Error>> {
         let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
         let directory = std::env::temp_dir().join(format!(
@@ -777,11 +779,11 @@ mod tests {
                 assert_eq!(state.version, APPLICATION_STATE_VERSION);
                 assert_eq!(
                     state.autosave,
-                    PersistedApplicationStateV2::default().autosave
+                    PersistedApplicationStateV3::default().autosave
                 );
                 assert_eq!(state.workspace, legacy.workspace);
 
-                let canonical = PersistedApplicationStateV2::from_json(&canonical_bytes)?;
+                let canonical = PersistedApplicationStateV3::from_json(&canonical_bytes)?;
                 assert_eq!(canonical, state);
             }
             RestoreOutcome::Missing => panic!("legacy state unexpectedly disappeared"),
@@ -790,6 +792,95 @@ mod tests {
             }
             RestoreOutcome::Failed(message) => {
                 panic!("valid legacy state could not be restored: {message}")
+            }
+        }
+
+        fs::remove_dir_all(directory)?;
+        Ok(())
+    }
+
+    #[test]
+    fn restore_loader_migrates_v2_to_canonical_v3_without_losing_autosave_or_paths()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        let directory = std::env::temp_dir().join(format!(
+            "umark-application-state-v2-migration-{}-{nonce}",
+            std::process::id()
+        ));
+        fs::create_dir(&directory)?;
+        let state_path = directory.join("state.json");
+
+        let mut legacy = PersistedApplicationStateV2::default();
+        legacy.autosave.enabled = false;
+        legacy.autosave.delay_ms = 2_000;
+        legacy.workspace.open_tabs = vec![PathBuf::from("/tmp/legacy-v2-note.md")];
+        legacy.workspace.active_tab = legacy.workspace.open_tabs.first().cloned();
+        fs::write(&state_path, legacy.to_json_pretty()?)?;
+
+        match load_restore_state_blocking(&state_path) {
+            RestoreOutcome::Restored {
+                state,
+                canonical_bytes,
+            } => {
+                assert_eq!(state.version, APPLICATION_STATE_VERSION);
+                assert_eq!(state.autosave, legacy.autosave);
+                assert_eq!(state.workspace, legacy.workspace);
+                assert!(state.document_views.is_empty());
+
+                let canonical = PersistedApplicationStateV3::from_json(&canonical_bytes)?;
+                assert_eq!(canonical, state);
+            }
+            RestoreOutcome::Missing => panic!("legacy version-2 state unexpectedly disappeared"),
+            RestoreOutcome::CorruptBackedUp { reason, .. } => {
+                panic!("valid legacy version-2 state was quarantined: {reason}")
+            }
+            RestoreOutcome::Failed(message) => {
+                panic!("valid legacy version-2 state could not be restored: {message}")
+            }
+        }
+
+        fs::remove_dir_all(directory)?;
+        Ok(())
+    }
+
+    #[test]
+    fn restore_loader_preserves_canonical_version_three_document_views()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        let directory = std::env::temp_dir().join(format!(
+            "umark-application-state-v3-roundtrip-{}-{nonce}",
+            std::process::id()
+        ));
+        fs::create_dir(&directory)?;
+        let state_path = directory.join("state.json");
+        let document_path = PathBuf::from("/tmp/version-three-note.md");
+        let mut state = PersistedApplicationStateV3::default();
+        state.workspace.open_tabs = vec![document_path.clone()];
+        state.workspace.active_tab = Some(document_path.clone());
+        state.document_views = vec![PersistedDocumentViewState {
+            mode: PersistedDocumentViewMode::Split,
+            split_ratio: PersistedSplitRatio::try_new(0.625)?,
+            ..PersistedDocumentViewState::source_default(document_path)
+        }];
+        fs::write(&state_path, state.to_json_pretty()?)?;
+
+        match load_restore_state_blocking(&state_path) {
+            RestoreOutcome::Restored {
+                state: restored,
+                canonical_bytes,
+            } => {
+                assert_eq!(restored, state);
+                assert_eq!(
+                    PersistedApplicationStateV3::from_json(&canonical_bytes)?,
+                    state
+                );
+            }
+            RestoreOutcome::Missing => panic!("version-3 state unexpectedly disappeared"),
+            RestoreOutcome::CorruptBackedUp { reason, .. } => {
+                panic!("valid version-3 state was quarantined: {reason}")
+            }
+            RestoreOutcome::Failed(message) => {
+                panic!("valid version-3 state could not be restored: {message}")
             }
         }
 

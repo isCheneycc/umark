@@ -3,7 +3,7 @@
 //! The shell owns renderer state, one development document entity, responsive
 //! chrome, renderer-side workspace sessions, and native action routing. Disk
 //! work is always moved to a background executor; the shell persists only
-//! path-based DTOs through the application boundary.
+//! content-free DTOs through the application boundary.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
@@ -14,19 +14,21 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AppContext as _, ClickEvent, Context, DragMoveEvent, Entity, EventEmitter, ExternalPaths,
-    InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, PathPromptOptions,
-    PromptLevel, Render, ScrollHandle, ScrollStrategy, SharedString,
+    App, AppContext as _, ClickEvent, Context, DefiniteLength, DragMoveEvent, Entity, EventEmitter,
+    ExternalPaths, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
+    PathPromptOptions, PromptLevel, Render, ScrollHandle, ScrollStrategy, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, Task, UniformListScrollHandle,
     Window, WindowAppearance, deferred, div, px, uniform_list,
 };
 use gpui_component::{WindowExt as _, h_flex, tooltip::Tooltip, v_flex};
 use umark_document::{
     AnchorBias, DocumentBuffer, DocumentIdentity, DocumentRevision, FileIoError, FileRevision,
-    LoadedDocument, RecoveryId, SavePrecondition, Selection, load_utf8_file_blocking,
-    read_file_revision_blocking,
+    LoadedDocument, RecoveryId, SavePrecondition, Selection, TextAnchor, Utf8Offset,
+    load_utf8_file_blocking, read_file_revision_blocking,
 };
-use umark_preview::{NativePreview, PreviewEvent, PreviewLink, PreviewLinkKind};
+use umark_preview::{
+    NativePreview, PreviewEvent, PreviewLink, PreviewLinkKind, PreviewScrollPosition,
+};
 use umark_workspace::{
     AnalysisCompletionAcceptance, AutosaveAcceptance, AutosavePreferences, AutosaveTrigger,
     ConfirmedFileWatchState, DocumentAnalysisState, DocumentOutlineEntry,
@@ -48,7 +50,12 @@ use crate::{
         SaveDocumentAs, ShowSourceEditorDevelopment, ShowWelcome, ToggleFileSidebar,
         ToggleOutlineSidebar, WORKSPACE_TREE_KEY_CONTEXT,
     },
-    application_state::{MAX_APPLICATION_RESTORE_TABS, PersistedApplicationStateV2},
+    application_state::{
+        MAX_APPLICATION_RESTORE_TABS, MAX_PERSISTED_DOCUMENT_VIEWS, PersistedAnchorBias,
+        PersistedApplicationStateV3, PersistedDocumentViewIdentity, PersistedDocumentViewMode,
+        PersistedDocumentViewState, PersistedPreviewScrollPosition, PersistedSourceScrollPosition,
+        PersistedSplitFocus, PersistedSplitRatio, PersistedTextAnchor, PersistedTextSelection,
+    },
     autosave_recovery::{DurabilityRuntime, RecoveryCandidate, RecoveryStatus},
     document_session::{
         DocumentLoadAcceptance, DocumentLoadCoordinator, DocumentLoadPreparation,
@@ -72,6 +79,9 @@ use crate::{
     shell_layout::ShellLayout,
     shell_state::{AppShellState, ShellSurface, SystemAppearance, ThemePreference},
     source_editor_demo::SourceEditorDemo,
+    split_layout::{
+        EffectiveDocumentLayout, MIN_SPLIT_PANE_WIDTH, SPLIT_DIVIDER_WIDTH, resolve_document_layout,
+    },
     tab_bar::{
         DocumentTabHandlers, DocumentTabVisualState, render_document_tab, render_document_tab_bar,
         render_surface_tab,
@@ -383,6 +393,11 @@ struct SidebarResizeDrag {
     side: SidebarSide,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct SplitResizeDrag {
+    session_id: DocumentSessionId,
+}
+
 struct DocumentSessionSubscriptions {
     _source: Subscription,
     preview: Option<Subscription>,
@@ -494,6 +509,12 @@ fn conflict_queue_continuation<E>(answer: &Result<usize, E>) -> ConflictQueueCon
 }
 
 impl Render for SidebarResizeDrag {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        gpui::Empty
+    }
+}
+
+impl Render for SplitResizeDrag {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         gpui::Empty
     }
@@ -810,11 +831,15 @@ pub struct UmarkRoot {
     workspace_root_touched: bool,
     workspace_expansion_touched: bool,
     tab_state_touched: bool,
+    document_view_state_touched: HashSet<PersistedDocumentViewIdentity>,
     tab_interaction_generation: u64,
     tab_restore_permanently_invalidated: bool,
     document_intent_generation: u64,
     document_close_intents: HashMap<PathBuf, u64>,
-    pending_restore_state: Option<PersistedApplicationStateV2>,
+    pending_restore_state: Option<PersistedApplicationStateV3>,
+    pending_document_view_restores: HashMap<DocumentSessionId, PersistedDocumentViewState>,
+    pending_recovery_document_view_restores: HashMap<RecoveryId, PersistedDocumentViewState>,
+    pending_outline_heading_restores: HashMap<DocumentSessionId, Utf8Offset>,
     applying_restore: bool,
     preserve_transient_surface_during_restore: bool,
     workspace_root_request_generation: u64,
@@ -955,11 +980,15 @@ impl UmarkRoot {
             workspace_root_touched: false,
             workspace_expansion_touched: false,
             tab_state_touched: false,
+            document_view_state_touched: HashSet::new(),
             tab_interaction_generation: 0,
             tab_restore_permanently_invalidated: false,
             document_intent_generation: 0,
             document_close_intents: HashMap::new(),
             pending_restore_state: None,
+            pending_document_view_restores: HashMap::new(),
+            pending_recovery_document_view_restores: HashMap::new(),
+            pending_outline_heading_restores: HashMap::new(),
             applying_restore: false,
             preserve_transient_surface_during_restore: false,
             workspace_root_request_generation: 0,
@@ -1134,6 +1163,29 @@ impl UmarkRoot {
         }
         self.finish_recovery_validation(cx);
         let (candidates, diagnostics) = completion;
+        let scanned_recovery_ids = observed_recovery_ids(
+            candidates.iter().map(RecoveryCandidate::id),
+            diagnostics.iter().map(|diagnostic| diagnostic.id()),
+        );
+        let missing_presentation_ids = self
+            .pending_recovery_document_view_restores
+            .keys()
+            .copied()
+            .filter(|recovery_id| !scanned_recovery_ids.contains(recovery_id))
+            .collect::<Vec<_>>();
+        for recovery_id in &missing_presentation_ids {
+            self.pending_recovery_document_view_restores
+                .remove(recovery_id);
+            self.document_view_state_touched
+                .insert(PersistedDocumentViewIdentity::recovery(*recovery_id));
+        }
+        if !missing_presentation_ids.is_empty() {
+            eprintln!(
+                "Umark Recovery: removed {} presentation record(s) with no durable Recovery candidate",
+                missing_presentation_ids.len()
+            );
+            self.emit_persistence_changed(cx);
+        }
         for diagnostic in &diagnostics {
             eprintln!(
                 "Umark Recovery scan diagnostic: id={:?} error={}",
@@ -1378,6 +1430,11 @@ impl UmarkRoot {
                 match result {
                     Ok(umark_document::RecoveryRemovalOutcome::Missing)
                     | Ok(umark_document::RecoveryRemovalOutcome::Removed) => {
+                        let identity = PersistedDocumentViewIdentity::recovery(candidate.id());
+                        this.pending_recovery_document_view_restores
+                            .remove(&candidate.id());
+                        this.document_view_state_touched.insert(identity);
+                        this.emit_persistence_changed(cx);
                         this.record_shell_notice(String::from("Recovery record discarded."), cx);
                     }
                     Ok(umark_document::RecoveryRemovalOutcome::Superseded { .. }) => {
@@ -1760,7 +1817,19 @@ impl UmarkRoot {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let recovery_id = match &session.load_state {
+            DocumentLoadState::Ready { session, .. } => Some(session.recovery_id()),
+            DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+        };
         self.sessions.insert(session_id, session);
+        if let Some(restored) = recovery_id.and_then(|recovery_id| {
+            self.pending_recovery_document_view_restores
+                .remove(&recovery_id)
+        }) {
+            self.pending_document_view_restores
+                .insert(session_id, restored);
+            self.apply_pending_document_view_restore(session_id, cx);
+        }
         self.reconfigure_file_watching(window, cx);
         self.schedule_current_file_watch_probe(session_id, window, cx);
         let editor_for_subscription = editor.clone();
@@ -2530,9 +2599,9 @@ impl UmarkRoot {
         }
     }
 
-    /// Captures the bounded path-only state owned by the current shell.
+    /// Captures the bounded, content-free state owned by the current shell.
     #[must_use]
-    pub fn persistence_snapshot(&self) -> PersistedApplicationStateV2 {
+    pub fn persistence_snapshot(&self, cx: &App) -> PersistedApplicationStateV3 {
         let mut expanded_directories = self
             .workspace_ui
             .expanded_paths()
@@ -2551,8 +2620,29 @@ impl UmarkRoot {
             .active()
             .and_then(|id| self.tabs.descriptor(id))
             .and_then(|tab| tab.path().map(Path::to_path_buf));
+        let live_document_views = self
+            .tabs
+            .tabs()
+            .iter()
+            .filter_map(|tab| self.persisted_document_view_state(tab.id, cx))
+            .collect::<Vec<_>>();
+        let pending_recovery_views = self
+            .pending_recovery_document_view_restores
+            .values()
+            .cloned()
+            .collect::<Vec<_>>();
+        let (document_views, omitted_document_views) = bounded_document_view_snapshot(
+            pending_recovery_views,
+            live_document_views,
+            MAX_PERSISTED_DOCUMENT_VIEWS,
+        );
+        if omitted_document_views != 0 {
+            eprintln!(
+                "Umark state snapshot omitted {omitted_document_views} presentation record(s) because the {MAX_PERSISTED_DOCUMENT_VIEWS}-record bound was reached"
+            );
+        }
 
-        PersistedApplicationStateV2 {
+        PersistedApplicationStateV3 {
             shell: self.state.ui_preferences(),
             autosave: self.autosave_preferences,
             workspace: WorkspaceRestoreStateV1 {
@@ -2565,29 +2655,133 @@ impl UmarkRoot {
                 active_tab,
                 ..WorkspaceRestoreStateV1::default()
             },
-            ..PersistedApplicationStateV2::default()
+            document_views,
+            ..PersistedApplicationStateV3::default()
         }
     }
 
-    /// Captures the safest path-only state available for durable storage.
+    fn persisted_document_view_state(
+        &self,
+        session_id: DocumentSessionId,
+        cx: &App,
+    ) -> Option<PersistedDocumentViewState> {
+        if let Some(pending) = self.pending_document_view_restores.get(&session_id) {
+            return Some(pending.clone());
+        }
+        let session = self.sessions.get(&session_id)?;
+        let ready = match &session.load_state {
+            DocumentLoadState::Ready { session, .. } => session,
+            DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => return None,
+        };
+        let identity = session
+            .descriptor
+            .path()
+            .map(|path| PersistedDocumentViewIdentity::file(path.to_path_buf()))
+            .unwrap_or_else(|| PersistedDocumentViewIdentity::recovery(ready.recovery_id()));
+        let editor = ready.source_editor().read(cx);
+        let selection = editor.selection();
+        let split_ratio = match PersistedSplitRatio::try_new(session.split_ratio().get()) {
+            Ok(ratio) => ratio,
+            Err(error) => {
+                eprintln!(
+                    "Umark state snapshot omitted session {} because its split ratio violated the runtime invariant: {error}",
+                    session_id.get()
+                );
+                return None;
+            }
+        };
+        let source_scroll = match PersistedSourceScrollPosition::try_new(
+            editor.horizontal_scroll_offset(),
+            editor.vertical_scroll_offset(),
+        ) {
+            Ok(position) => position,
+            Err(error) => {
+                eprintln!(
+                    "Umark state snapshot omitted session {} because its Source scroll position was invalid: {error}",
+                    session_id.get()
+                );
+                return None;
+            }
+        };
+        let preview_position = ready.preview().read(cx).capture_scroll_position();
+        let preview_item_index = match u64::try_from(preview_position.top_level_index) {
+            Ok(index) => index,
+            Err(error) => {
+                eprintln!(
+                    "Umark state snapshot omitted session {} because its Preview item index could not be represented: {error}",
+                    session_id.get()
+                );
+                return None;
+            }
+        };
+        let preview_scroll = match PersistedPreviewScrollPosition::try_new(
+            preview_item_index,
+            preview_position.offset_within_block,
+        ) {
+            Ok(position) => position,
+            Err(error) => {
+                eprintln!(
+                    "Umark state snapshot omitted session {} because its Preview scroll position was invalid: {error}",
+                    session_id.get()
+                );
+                return None;
+            }
+        };
+        let anchor_offset = persisted_utf8_offset(selection.anchor.offset.get(), session_id)?;
+        let head_offset = persisted_utf8_offset(selection.head.offset.get(), session_id)?;
+        let outline_heading_utf8_offset = self
+            .pending_outline_heading_restores
+            .get(&session_id)
+            .and_then(|offset| persisted_utf8_offset(offset.get(), session_id))
+            .or_else(|| {
+                session.current_heading().and_then(|heading| {
+                    persisted_utf8_offset(heading.source_span.start().get(), session_id)
+                })
+            });
+
+        Some(PersistedDocumentViewState {
+            identity,
+            mode: persisted_document_view_mode(session.view_mode()),
+            split_focus: persisted_split_focus(session.source_focused()),
+            split_ratio,
+            source_scroll,
+            preview_scroll,
+            selection: PersistedTextSelection {
+                anchor: PersistedTextAnchor {
+                    utf8_offset: anchor_offset,
+                    bias: persisted_anchor_bias(selection.anchor.bias),
+                },
+                head: PersistedTextAnchor {
+                    utf8_offset: head_offset,
+                    bias: persisted_anchor_bias(selection.head.bias),
+                },
+            },
+            outline_heading_utf8_offset,
+        })
+    }
+
+    /// Captures the safest content-free state available for durable storage.
     ///
     /// While startup path validation is still running, this preserves the
     /// saved workspace state while reapplying every user-owned scope that has
     /// changed since launch. It therefore remains a complete shutdown
     /// fallback without pretending that unvalidated paths are already open.
     #[must_use]
-    pub fn persistence_snapshot_for_storage(&self) -> PersistedApplicationStateV2 {
-        let current = self.persistence_snapshot();
+    pub fn persistence_snapshot_for_storage(&self, cx: &App) -> PersistedApplicationStateV3 {
+        let current = self.persistence_snapshot(cx);
         match &self.pending_restore_state {
             Some(pending) => {
                 merge_restore_with_user_state(
                     pending.clone(),
                     current,
-                    self.shell_preferences_touched,
-                    self.autosave_preferences_touched,
-                    self.workspace_root_touched,
-                    self.workspace_expansion_touched,
-                    self.tab_state_touched,
+                    RestoreUserTouches {
+                        shell_preferences: self.shell_preferences_touched,
+                        autosave_preferences: self.autosave_preferences_touched,
+                        workspace_root: self.workspace_root_touched,
+                        workspace_expansion: self.workspace_expansion_touched,
+                        tabs: self.tab_state_touched,
+                        document_views: &self.document_view_state_touched,
+                    },
                 )
                 .0
             }
@@ -2599,25 +2793,46 @@ impl UmarkRoot {
     /// blocking the first rendered window on filesystem probes.
     pub fn restore_application_state(
         &mut self,
-        state: PersistedApplicationStateV2,
+        state: PersistedApplicationStateV3,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let current_state = self.persistence_snapshot();
+        let current_state = self.persistence_snapshot(cx);
         let (state, restore_tabs_truncated) = merge_restore_with_user_state(
             state,
             current_state,
-            self.shell_preferences_touched,
-            self.autosave_preferences_touched,
-            self.workspace_root_touched,
-            self.workspace_expansion_touched,
-            self.tab_state_touched,
+            RestoreUserTouches {
+                shell_preferences: self.shell_preferences_touched,
+                autosave_preferences: self.autosave_preferences_touched,
+                workspace_root: self.workspace_root_touched,
+                workspace_expansion: self.workspace_expansion_touched,
+                tabs: self.tab_state_touched,
+                document_views: &self.document_view_state_touched,
+            },
         );
+        self.pending_recovery_document_view_restores.clear();
+        let mut invalid_recovery_identity = None;
+        for view in &state.document_views {
+            match view.identity.parsed_recovery_id() {
+                Ok(Some(recovery_id)) => {
+                    self.pending_recovery_document_view_restores
+                        .insert(recovery_id, view.clone());
+                }
+                Ok(None) => {}
+                Err(error) => invalid_recovery_identity = Some(error.to_string()),
+            }
+        }
         self.pending_restore_state = Some(state.clone());
         cx.emit(UmarkShellEvent::RestorePrepared);
         if restore_tabs_truncated {
             self.record_shell_error(
                 format!("Startup tab merge was limited to {MAX_APPLICATION_RESTORE_TABS} paths."),
+                cx,
+            );
+        }
+        if let Some(error) = invalid_recovery_identity {
+            self.record_shell_error(
+                format!("A saved document presentation identity was rejected: {error}"),
                 cx,
             );
         }
@@ -2653,7 +2868,7 @@ impl UmarkRoot {
         let preserve_transient_surface = self.restore_interaction_generation != 0;
         let task = cx
             .background_executor()
-            .spawn(async move { prepare_restore_state_blocking(state.workspace) });
+            .spawn(async move { prepare_restore_state_blocking(state) });
         cx.spawn_in(window, async move |this, cx| {
             let prepared = task.await;
             if let Err(error) = this.update_in(cx, |this, window, cx| {
@@ -2730,6 +2945,36 @@ impl UmarkRoot {
             self.tab_interaction_generation = next_generation;
         }
         self.emit_persistence_changed(cx);
+    }
+
+    fn mark_document_view_state_changed(
+        &mut self,
+        session_id: DocumentSessionId,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.applying_restore {
+            self.pending_outline_heading_restores.remove(&session_id);
+            if let Some(identity) = self.document_view_identity(session_id) {
+                self.document_view_state_touched.insert(identity);
+            }
+        }
+        self.emit_persistence_changed(cx);
+    }
+
+    fn document_view_identity(
+        &self,
+        session_id: DocumentSessionId,
+    ) -> Option<PersistedDocumentViewIdentity> {
+        let session = self.sessions.get(&session_id)?;
+        if let Some(path) = session.descriptor.path() {
+            return Some(PersistedDocumentViewIdentity::file(path.to_path_buf()));
+        }
+        match &session.load_state {
+            DocumentLoadState::Ready { session, .. } => Some(
+                PersistedDocumentViewIdentity::recovery(session.recovery_id()),
+            ),
+            DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+        }
     }
 
     fn note_workspace_intent(&mut self, cx: &mut Context<Self>) {
@@ -3227,6 +3472,32 @@ impl UmarkRoot {
             }
         }
         cx.notify();
+    }
+
+    fn resize_split_drag(
+        &mut self,
+        event: &DragMoveEvent<SplitResizeDrag>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let session_id = event.drag(cx).session_id;
+        if self.tabs.active() != Some(session_id) {
+            return;
+        }
+        let width = event.bounds.size.width.as_f32();
+        if !width.is_finite() || width <= SPLIT_DIVIDER_WIDTH {
+            return;
+        }
+        let requested = (event.event.position.x - event.bounds.left()).as_f32() / width.max(1.0);
+        let changed = self
+            .sessions
+            .get_mut(&session_id)
+            .filter(|session| session.view_mode() == DocumentViewMode::Split)
+            .is_some_and(|session| session.set_split_ratio(requested));
+        if changed {
+            self.mark_document_view_state_changed(session_id, cx);
+            cx.notify();
+        }
     }
 
     fn open_file_action(&mut self, _: &OpenFile, window: &mut Window, cx: &mut Context<Self>) {
@@ -4868,6 +5139,7 @@ impl UmarkRoot {
                     .map(|session| session.apply_ready(generation, ready));
                 match transition {
                     Some(SessionTransition::Applied) => {
+                        self.apply_pending_document_view_restore(session_id, cx);
                         self.refresh_file_watch_editing_gate(cx);
                         let editor_for_subscription = editor.clone();
                         let surface = cx.new(|cx| DocumentSourceSurface::new(editor, window, cx));
@@ -4927,6 +5199,61 @@ impl UmarkRoot {
                 }
             }
         }
+    }
+
+    fn apply_pending_document_view_restore(
+        &mut self,
+        session_id: DocumentSessionId,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(restored) = self.pending_document_view_restores.remove(&session_id) else {
+            return;
+        };
+        let Some(session) = self.sessions.get_mut(&session_id) else {
+            eprintln!(
+                "Umark document view restore discarded: session={} reason=session-missing",
+                session_id.get()
+            );
+            return;
+        };
+        let (document, editor, preview) = match &session.load_state {
+            DocumentLoadState::Ready { session, .. } => (
+                session.document().clone(),
+                session.source_editor().clone(),
+                session.preview().clone(),
+            ),
+            DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => {
+                eprintln!(
+                    "Umark document view restore discarded: session={} reason=document-not-ready",
+                    session_id.get()
+                );
+                return;
+            }
+        };
+        let presentation = document.read_with(cx, |document, _| {
+            restored_document_presentation(document, &restored, session_id)
+        });
+        session.set_view_mode(presentation.mode);
+        session.set_split_ratio(presentation.split_ratio);
+        session.set_source_focused(presentation.source_focused);
+        editor.update(cx, |editor, cx| {
+            editor.set_selection(presentation.selection, cx);
+            editor.restore_horizontal_scroll_offset(presentation.source_scroll_x, cx);
+            editor.restore_vertical_scroll_offset(presentation.source_scroll_y, cx);
+        });
+        preview.update(cx, |preview, cx| {
+            preview.restore_scroll_position(presentation.preview_scroll, cx);
+        });
+        if let Some(offset) = presentation.outline_heading {
+            self.pending_outline_heading_restores
+                .insert(session_id, offset);
+        }
+        eprintln!(
+            "Umark document view restore applied: session={} mode={:?} split_ratio={:.3}",
+            session_id.get(),
+            presentation.mode,
+            presentation.split_ratio
+        );
     }
 
     fn reload_conflicted_document(
@@ -5387,6 +5714,10 @@ impl UmarkRoot {
         session_id: DocumentSessionId,
         cx: &mut Context<Self>,
     ) {
+        let restored_outline_heading = self
+            .pending_outline_heading_restores
+            .get(&session_id)
+            .copied();
         let projection = {
             let Some(session) = self.sessions.get_mut(&session_id) else {
                 return;
@@ -5419,9 +5750,25 @@ impl UmarkRoot {
                 _ => return,
             };
             session.update_source_heading(revision, selection.head.offset);
+            if let Some(offset) = restored_outline_heading {
+                let restored_preview_heading = session.analysis().reveal_for_source_offset(offset);
+                if !session.update_preview_heading(generation, restored_preview_heading) {
+                    return self.record_shell_error(
+                        format!(
+                            "Restored Preview heading generation failed: session={} generation={}",
+                            session_id.get(),
+                            generation.get()
+                        ),
+                        cx,
+                    );
+                }
+            }
             (generation, revision, document, preview)
         };
 
+        if restored_outline_heading.is_some() {
+            self.pending_outline_heading_restores.remove(&session_id);
+        }
         let (generation, document_revision, document, preview) = projection;
         let subscription = cx.subscribe(&preview, move |this, _, event: &PreviewEvent, cx| {
             this.handle_document_preview_event(session_id, generation, event.clone(), cx);
@@ -5513,7 +5860,11 @@ impl UmarkRoot {
                         session.update_source_heading(revision, selection.head.offset);
                     }
                 }
+                self.mark_document_view_state_changed(session_id, cx);
                 cx.notify();
+            }
+            umark_source_editor::SourceEditorEvent::ScrollPositionChanged => {
+                self.mark_document_view_state_changed(session_id, cx);
             }
             umark_source_editor::SourceEditorEvent::RequestRevealSelection => {
                 if let Some(editor) =
@@ -5552,7 +5903,20 @@ impl UmarkRoot {
                     self.schedule_debounced_recovery(session_id, window, cx);
                 }
             }
-            umark_source_editor::SourceEditorEvent::FocusChanged { .. } => {}
+            umark_source_editor::SourceEditorEvent::FocusChanged { focused } => {
+                let changed = self.sessions.get_mut(&session_id).is_some_and(|session| {
+                    let next = source_focused_after_event(
+                        session.source_focused(),
+                        DocumentPane::Source,
+                        focused,
+                    );
+                    session.set_source_focused(next)
+                });
+                if changed {
+                    self.mark_document_view_state_changed(session_id, cx);
+                    cx.notify();
+                }
+            }
         }
     }
 
@@ -5815,6 +6179,20 @@ impl UmarkRoot {
             return;
         }
         match event {
+            PreviewEvent::FocusChanged { focused } => {
+                let changed = self.sessions.get_mut(&session_id).is_some_and(|session| {
+                    let next = source_focused_after_event(
+                        session.source_focused(),
+                        DocumentPane::Preview,
+                        focused,
+                    );
+                    session.set_source_focused(next)
+                });
+                if changed {
+                    self.mark_document_view_state_changed(session_id, cx);
+                    cx.notify();
+                }
+            }
             PreviewEvent::VisibleHeadingChanged(heading) => {
                 let updated = self.sessions.get_mut(&session_id).is_some_and(|session| {
                     let reveal =
@@ -5831,7 +6209,11 @@ impl UmarkRoot {
                         cx,
                     );
                 }
+                self.mark_document_view_state_changed(session_id, cx);
                 cx.notify();
+            }
+            PreviewEvent::ScrollPositionChanged => {
+                self.mark_document_view_state_changed(session_id, cx);
             }
             PreviewEvent::LinkActivated(link) => {
                 self.handle_document_preview_link(session_id, generation, link, cx);
@@ -6112,21 +6494,23 @@ impl UmarkRoot {
         let Some(id) = self.tabs.active() else {
             return;
         };
-        let mode = self.sessions.get(&id).map(UiDocumentSession::view_mode);
-        if mode.is_none() {
+        if !self.sessions.contains_key(&id) {
             return;
         }
         cx.defer_in(window, move |this, window, cx| {
             if this.should_preserve_transient_focus(window) || this.tabs.active() != Some(id) {
                 return;
             }
-            match this.sessions.get(&id).map(UiDocumentSession::view_mode) {
-                Some(DocumentViewMode::Source) => {
+            let focus_target = this.sessions.get(&id).map(|session| {
+                document_focus_target(session.view_mode(), session.source_focused())
+            });
+            match focus_target {
+                Some(DocumentFocusTarget::Source) => {
                     if let Some(surface) = this.source_surfaces.get(&id).cloned() {
                         surface.update(cx, |surface, cx| surface.focus_editor(window, cx));
                     }
                 }
-                Some(DocumentViewMode::Preview) => {
+                Some(DocumentFocusTarget::Preview) => {
                     if let Some(preview) = this.sessions.get(&id).and_then(|session| match &session
                         .load_state
                     {
@@ -6872,6 +7256,7 @@ impl UmarkRoot {
             .filter(|staged| staged.canonical_path == target)
             .cloned();
         if committed && let Some(staged) = staged_save_as {
+            let previous_view_identity = self.document_view_identity(id);
             match self
                 .tabs
                 .retarget_file(id, staged.display_path, target.clone())
@@ -6883,6 +7268,20 @@ impl UmarkRoot {
                     ) {
                         session.descriptor = descriptor;
                     }
+                    if let Some(PersistedDocumentViewIdentity::Recovery { recovery_id }) =
+                        previous_view_identity
+                    {
+                        self.document_view_state_touched.insert(
+                            PersistedDocumentViewIdentity::Recovery {
+                                recovery_id: recovery_id.clone(),
+                            },
+                        );
+                        if let Ok(recovery_id) = RecoveryId::from_hex(&recovery_id) {
+                            self.pending_recovery_document_view_restores
+                                .remove(&recovery_id);
+                        }
+                    }
+                    self.mark_document_view_state_changed(id, cx);
                     self.mark_tab_state_changed(cx);
                     self.file_watch_probes.remove(&id);
                     self.file_watch_deferred_sessions.remove(&id);
@@ -7346,6 +7745,7 @@ impl UmarkRoot {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let closed_view_identity = self.document_view_identity(id);
         let was_ready = matches!(
             self.sessions.get(&id).map(|session| &session.load_state),
             Some(DocumentLoadState::Ready { .. })
@@ -7355,6 +7755,13 @@ impl UmarkRoot {
         }
         match self.tabs.close(id) {
             Ok(closed) => {
+                if let Some(identity) = closed_view_identity {
+                    if let Ok(Some(recovery_id)) = identity.parsed_recovery_id() {
+                        self.pending_recovery_document_view_restores
+                            .remove(&recovery_id);
+                    }
+                    self.document_view_state_touched.insert(identity);
+                }
                 if !was_ready {
                     self.durability.close_session(id);
                 }
@@ -7367,6 +7774,8 @@ impl UmarkRoot {
                 if let Some(mut session) = self.sessions.remove(&id) {
                     session.close();
                 }
+                self.pending_document_view_restores.remove(&id);
+                self.pending_outline_heading_restores.remove(&id);
                 self.autosave_tasks.remove(&id);
                 self.recovery_debounce_tasks.remove(&id);
                 self.source_surfaces.remove(&id);
@@ -8057,7 +8466,35 @@ impl UmarkRoot {
         }
         if restore_tabs_are_current {
             for document in prepared.documents {
+                let canonical_path = document.canonical_path.clone();
                 self.open_prepared_document(document, DocumentOpenIntent::Restore, window, cx);
+                if let Some(view) = prepared.document_views.get(&canonical_path).cloned()
+                    && let Some(session_id) = self
+                        .tabs
+                        .descriptor_for_canonical_path(&canonical_path)
+                        .map(|descriptor| descriptor.id)
+                {
+                    let was_touched =
+                        self.document_view_identity(session_id)
+                            .is_some_and(|identity| {
+                                self.document_view_state_touched.contains(&identity)
+                            });
+                    let ready = self.sessions.get(&session_id).is_some_and(|session| {
+                        matches!(&session.load_state, DocumentLoadState::Ready { .. })
+                    });
+                    match document_view_restore_disposition(was_touched, ready) {
+                        DocumentViewRestoreDisposition::SkipTouched => {}
+                        DocumentViewRestoreDisposition::ApplyReady => {
+                            self.pending_document_view_restores.insert(session_id, view);
+                            self.apply_pending_document_view_restore(session_id, cx);
+                        }
+                        DocumentViewRestoreDisposition::DeferUntilReady => {
+                            self.pending_document_view_restores
+                                .entry(session_id)
+                                .or_insert(view);
+                        }
+                    }
+                }
             }
         }
         if let Some(id) = active_before_restore {
@@ -8196,6 +8633,7 @@ impl UmarkRoot {
                 active: Some(self.source_editor_demo.read(cx).view_mode()),
                 source_enabled: true,
                 preview_enabled: true,
+                split_enabled: false,
             };
         }
         if self.showing_welcome {
@@ -8209,6 +8647,7 @@ impl UmarkRoot {
                 active: Some(session.view_mode()),
                 source_enabled: true,
                 preview_enabled: true,
+                split_enabled: true,
             })
     }
 
@@ -8239,6 +8678,7 @@ impl UmarkRoot {
             .filter(|session| matches!(session.load_state, DocumentLoadState::Ready { .. }))
             .is_some_and(|session| session.set_view_mode(mode));
         if changed {
+            self.mark_document_view_state_changed(active, cx);
             self.focus_active_document(window, cx);
             cx.notify();
         }
@@ -8489,6 +8929,11 @@ impl UmarkRoot {
                 .update(cx, |demo, cx| match demo.view_mode() {
                     DocumentViewMode::Source => demo.reveal_source_heading(reveal, window, cx),
                     DocumentViewMode::Preview => demo.reveal_preview_heading(reveal, cx),
+                    DocumentViewMode::Split => {
+                        let preview = demo.reveal_preview_heading(reveal, cx);
+                        let source = demo.reveal_source_heading(reveal, window, cx);
+                        preview && source
+                    }
                 });
             if !moved {
                 self.record_shell_error(
@@ -8519,42 +8964,43 @@ impl UmarkRoot {
             return;
         };
         let before = document.read(cx).revision();
-        match mode {
-            DocumentViewMode::Source => {
-                if before != accepted_revision {
-                    self.record_shell_error(
-                        String::from(
-                            "The selected Outline source span belongs to an older document revision.",
-                        ),
-                        cx,
-                    );
-                    return;
-                }
-                let selection =
-                    Selection::collapsed_at(reveal.source_span.start(), AnchorBias::After);
-                editor.update(cx, |editor, cx| {
-                    editor.set_selection(selection, cx);
-                    editor.reveal_offset(reveal.source_span.start().get(), cx);
+        let targets = outline_reveal_targets(mode);
+        if targets.source && before != accepted_revision {
+            self.record_shell_error(
+                String::from(
+                    "The selected Outline source span belongs to an older document revision.",
+                ),
+                cx,
+            );
+            return;
+        }
+        if targets.preview {
+            let revealed =
+                preview.update(cx, |preview, cx| preview.reveal_node(reveal.heading_id, cx));
+            if !revealed {
+                self.record_shell_error(
+                    format!(
+                        "Outline/Preview node mapping invariant failed: session={} generation={} node={}",
+                        active.get(),
+                        owner_generation(owner).get(),
+                        reveal.heading_id.get()
+                    ),
+                    cx,
+                );
+                return;
+            }
+        }
+        if targets.source {
+            let selection = Selection::collapsed_at(reveal.source_span.start(), AnchorBias::After);
+            editor.update(cx, |editor, cx| {
+                editor.set_selection(selection, cx);
+                editor.reveal_offset(reveal.source_span.start().get(), cx);
+                if targets.focus_source {
                     editor.focus(window, cx);
-                });
-            }
-            DocumentViewMode::Preview => {
-                let revealed =
-                    preview.update(cx, |preview, cx| preview.reveal_node(reveal.heading_id, cx));
-                if !revealed {
-                    self.record_shell_error(
-                        format!(
-                            "Outline/Preview node mapping invariant failed: session={} generation={} node={}",
-                            active.get(),
-                            owner_generation(owner).get(),
-                            reveal.heading_id.get()
-                        ),
-                        cx,
-                    );
-                    return;
                 }
-                cx.focus_view(&preview, window);
-            }
+            });
+        } else if targets.preview {
+            cx.focus_view(&preview, window);
         }
         if document.read(cx).revision() != before {
             self.record_shell_error(
@@ -8564,7 +9010,71 @@ impl UmarkRoot {
         }
     }
 
-    fn render_surface(&self, palette: &ShellPalette, cx: &mut Context<Self>) -> gpui::AnyElement {
+    fn render_source_document_surface(
+        &self,
+        active: DocumentSessionId,
+        palette: &ShellPalette,
+    ) -> gpui::AnyElement {
+        self.source_surfaces.get(&active).map_or_else(
+            || {
+                div()
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(palette.content_background)
+                    .text_color(palette.destructive)
+                    .child("Source editor surface unavailable")
+                    .into_any_element()
+            },
+            |surface| surface.clone().into_any_element(),
+        )
+    }
+
+    fn render_split_document_surface(
+        &self,
+        active: DocumentSessionId,
+        session: &UiDocumentSession,
+        source_ratio: crate::split_layout::SplitRatio,
+        palette: &ShellPalette,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let source = self.render_source_document_surface(active, palette);
+        let preview = self.render_native_preview_surface(active, session, palette, cx);
+        h_flex()
+            .id(("document-split", active.get()))
+            .size_full()
+            .min_w_0()
+            .overflow_hidden()
+            .on_drag_move::<SplitResizeDrag>(cx.listener(Self::resize_split_drag))
+            .child(
+                div()
+                    .h_full()
+                    .min_w(px(MIN_SPLIT_PANE_WIDTH))
+                    .min_h_0()
+                    .flex_basis(DefiniteLength::Fraction(source_ratio.get()))
+                    .overflow_hidden()
+                    .child(source),
+            )
+            .child(render_split_divider(active, palette))
+            .child(
+                div()
+                    .h_full()
+                    .min_w(px(MIN_SPLIT_PANE_WIDTH))
+                    .min_h_0()
+                    .flex_basis(DefiniteLength::Fraction(1.0 - source_ratio.get()))
+                    .overflow_hidden()
+                    .child(preview),
+            )
+            .into_any_element()
+    }
+
+    fn render_surface(
+        &self,
+        palette: &ShellPalette,
+        center_width: f32,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
         #[cfg(debug_assertions)]
         if let Some(surface) = self.developer_surface {
             return match surface {
@@ -8631,23 +9141,20 @@ impl UmarkRoot {
             .into();
         match &session.load_state {
             DocumentLoadState::Loading(_) => render_document_loading_surface(title, palette),
-            DocumentLoadState::Ready { .. } => match session.view_mode() {
-                DocumentViewMode::Source => self.source_surfaces.get(&active).map_or_else(
-                    || {
-                        div()
-                            .size_full()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .bg(palette.content_background)
-                            .text_color(palette.destructive)
-                            .child("Source editor surface unavailable")
-                            .into_any_element()
-                    },
-                    |surface| surface.clone().into_any_element(),
-                ),
-                DocumentViewMode::Preview => {
+            DocumentLoadState::Ready { .. } => match resolve_document_layout(
+                session.view_mode(),
+                session.split_ratio(),
+                center_width,
+                session.source_focused(),
+            ) {
+                EffectiveDocumentLayout::Source => {
+                    self.render_source_document_surface(active, palette)
+                }
+                EffectiveDocumentLayout::Preview => {
                     self.render_native_preview_surface(active, session, palette, cx)
+                }
+                EffectiveDocumentLayout::Split { source_ratio } => {
+                    self.render_split_document_surface(active, session, source_ratio, palette, cx)
                 }
             },
             DocumentLoadState::Failed { error, .. } => {
@@ -8999,6 +9506,7 @@ impl Render for UmarkRoot {
         let mode_state = self.mode_switcher_state(cx);
         let source_mode_weak = cx.weak_entity();
         let preview_mode_weak = source_mode_weak.clone();
+        let split_mode_weak = source_mode_weak.clone();
         let mode_handlers = ModeSwitcherHandlers {
             source: Rc::new(move |_, window, cx| {
                 if let Some(shell) = source_mode_weak.upgrade() {
@@ -9011,6 +9519,13 @@ impl Render for UmarkRoot {
                 if let Some(shell) = preview_mode_weak.upgrade() {
                     shell.update(cx, |this, cx| {
                         this.set_active_view_mode(DocumentViewMode::Preview, window, cx);
+                    });
+                }
+            }),
+            split: Rc::new(move |_, window, cx| {
+                if let Some(shell) = split_mode_weak.upgrade() {
+                    shell.update(cx, |this, cx| {
+                        this.set_active_view_mode(DocumentViewMode::Split, window, cx);
                     });
                 }
             }),
@@ -9028,7 +9543,7 @@ impl Render for UmarkRoot {
                 toggle_right: Rc::new(cx.listener(Self::toggle_right_click)),
             },
         );
-        let surface = self.render_surface(&palette, cx);
+        let surface = self.render_surface(&palette, layout.center_width, cx);
         let tab_bar = self.render_tab_bar(&palette, cx);
         let workspace_tree = self.render_workspace_tree(&palette, cx);
         let outline_status = self.outline_status(cx);
@@ -9594,37 +10109,316 @@ fn classify_dropped_paths_blocking(paths: Vec<PathBuf>) -> DroppedPathClassifica
     classification
 }
 
+#[derive(Clone, Copy)]
+struct RestoreUserTouches<'a> {
+    shell_preferences: bool,
+    autosave_preferences: bool,
+    workspace_root: bool,
+    workspace_expansion: bool,
+    tabs: bool,
+    document_views: &'a HashSet<PersistedDocumentViewIdentity>,
+}
+
 fn merge_restore_with_user_state(
-    mut saved: PersistedApplicationStateV2,
-    current: PersistedApplicationStateV2,
-    shell_preferences_touched: bool,
-    autosave_preferences_touched: bool,
-    workspace_root_touched: bool,
-    workspace_expansion_touched: bool,
-    tab_state_touched: bool,
-) -> (PersistedApplicationStateV2, bool) {
-    if shell_preferences_touched {
+    mut saved: PersistedApplicationStateV3,
+    current: PersistedApplicationStateV3,
+    touched: RestoreUserTouches<'_>,
+) -> (PersistedApplicationStateV3, bool) {
+    if touched.shell_preferences {
         saved.shell = current.shell;
     }
-    if autosave_preferences_touched {
+    if touched.autosave_preferences {
         saved.autosave = current.autosave;
     }
-    if workspace_root_touched {
+    if touched.workspace_root {
         saved.workspace.root = current.workspace.root;
         saved.workspace.expanded_directories = current.workspace.expanded_directories.clone();
-    } else if workspace_expansion_touched {
+    } else if touched.workspace_expansion {
         saved.workspace.expanded_directories = current.workspace.expanded_directories.clone();
     }
 
     let mut tabs_truncated = false;
-    if tab_state_touched {
+    if touched.tabs {
         let (open_tabs, active_tab, truncated) =
             bounded_user_tab_state(current.workspace.open_tabs, current.workspace.active_tab);
         saved.workspace.open_tabs = open_tabs;
         saved.workspace.active_tab = active_tab;
         tabs_truncated = truncated;
     }
+
+    let open_paths = saved
+        .workspace
+        .open_tabs
+        .iter()
+        .cloned()
+        .collect::<HashSet<_>>();
+    let mut merged_views = saved
+        .document_views
+        .into_iter()
+        .filter(|view| match &view.identity {
+            PersistedDocumentViewIdentity::File { path } => open_paths.contains(path),
+            PersistedDocumentViewIdentity::Recovery { .. } => true,
+        })
+        .map(|view| (view.identity.clone(), view))
+        .collect::<HashMap<_, _>>();
+    for identity in touched.document_views {
+        merged_views.remove(identity);
+    }
+    for view in current.document_views {
+        if matches!(
+            &view.identity,
+            PersistedDocumentViewIdentity::File { path } if !open_paths.contains(path)
+        ) {
+            continue;
+        }
+        if touched.document_views.contains(&view.identity)
+            || !merged_views.contains_key(&view.identity)
+        {
+            merged_views.insert(view.identity.clone(), view);
+        }
+    }
+    let mut document_views = saved
+        .workspace
+        .open_tabs
+        .iter()
+        .filter_map(|path| merged_views.remove(&PersistedDocumentViewIdentity::file(path.clone())))
+        .collect::<Vec<_>>();
+    let mut recovery_views = merged_views
+        .into_iter()
+        .filter_map(|(identity, view)| match identity {
+            PersistedDocumentViewIdentity::Recovery { recovery_id } => Some((recovery_id, view)),
+            PersistedDocumentViewIdentity::File { .. } => None,
+        })
+        .collect::<Vec<_>>();
+    recovery_views.sort_by(|left, right| left.0.cmp(&right.0));
+    document_views.extend(recovery_views.into_iter().map(|(_, view)| view));
+    saved.document_views = document_views;
     (saved, tabs_truncated)
+}
+
+const fn persisted_document_view_mode(mode: DocumentViewMode) -> PersistedDocumentViewMode {
+    match mode {
+        DocumentViewMode::Source => PersistedDocumentViewMode::Source,
+        DocumentViewMode::Preview => PersistedDocumentViewMode::Preview,
+        DocumentViewMode::Split => PersistedDocumentViewMode::Split,
+    }
+}
+
+const fn restored_document_view_mode(mode: PersistedDocumentViewMode) -> DocumentViewMode {
+    match mode {
+        PersistedDocumentViewMode::Source => DocumentViewMode::Source,
+        PersistedDocumentViewMode::Preview => DocumentViewMode::Preview,
+        PersistedDocumentViewMode::Split => DocumentViewMode::Split,
+    }
+}
+
+const fn persisted_split_focus(source_focused: bool) -> PersistedSplitFocus {
+    if source_focused {
+        PersistedSplitFocus::Source
+    } else {
+        PersistedSplitFocus::Preview
+    }
+}
+
+const fn restored_source_focused(focus: PersistedSplitFocus) -> bool {
+    match focus {
+        PersistedSplitFocus::Source => true,
+        PersistedSplitFocus::Preview => false,
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct OutlineRevealTargets {
+    source: bool,
+    preview: bool,
+    focus_source: bool,
+}
+
+const fn outline_reveal_targets(mode: DocumentViewMode) -> OutlineRevealTargets {
+    match mode {
+        DocumentViewMode::Source => OutlineRevealTargets {
+            source: true,
+            preview: false,
+            focus_source: true,
+        },
+        DocumentViewMode::Preview => OutlineRevealTargets {
+            source: false,
+            preview: true,
+            focus_source: false,
+        },
+        DocumentViewMode::Split => OutlineRevealTargets {
+            source: true,
+            preview: true,
+            focus_source: true,
+        },
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DocumentFocusTarget {
+    Source,
+    Preview,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DocumentPane {
+    Source,
+    Preview,
+}
+
+const fn source_focused_after_event(current: bool, pane: DocumentPane, focused: bool) -> bool {
+    if !focused {
+        return current;
+    }
+    matches!(pane, DocumentPane::Source)
+}
+
+const fn document_focus_target(
+    mode: DocumentViewMode,
+    source_focused: bool,
+) -> DocumentFocusTarget {
+    match mode {
+        DocumentViewMode::Source => DocumentFocusTarget::Source,
+        DocumentViewMode::Preview => DocumentFocusTarget::Preview,
+        DocumentViewMode::Split if source_focused => DocumentFocusTarget::Source,
+        DocumentViewMode::Split => DocumentFocusTarget::Preview,
+    }
+}
+
+const fn persisted_anchor_bias(bias: AnchorBias) -> PersistedAnchorBias {
+    match bias {
+        AnchorBias::Before => PersistedAnchorBias::Before,
+        AnchorBias::After => PersistedAnchorBias::After,
+    }
+}
+
+const fn restored_anchor_bias(bias: PersistedAnchorBias) -> AnchorBias {
+    match bias {
+        PersistedAnchorBias::Before => AnchorBias::Before,
+        PersistedAnchorBias::After => AnchorBias::After,
+    }
+}
+
+fn persisted_utf8_offset(value: usize, session_id: DocumentSessionId) -> Option<u64> {
+    match u64::try_from(value) {
+        Ok(value) => Some(value),
+        Err(error) => {
+            eprintln!(
+                "Umark state snapshot omitted one UTF-8 position for session {} because it could not be represented: {error}",
+                session_id.get()
+            );
+            None
+        }
+    }
+}
+
+fn restored_utf8_offset(document: &DocumentBuffer, requested: u64) -> Utf8Offset {
+    let requested = match usize::try_from(requested) {
+        Ok(requested) => requested,
+        Err(error) => {
+            eprintln!(
+                "Umark document view restore clamped an architecture-sized UTF-8 offset: {error}"
+            );
+            usize::MAX
+        }
+    };
+    let mut candidate = requested.min(document.len_bytes());
+    loop {
+        let offset = Utf8Offset::new(candidate);
+        if document.utf8_to_char(offset).is_ok() {
+            return offset;
+        }
+        if candidate == 0 {
+            eprintln!(
+                "Umark document view restore could not locate a valid UTF-8 boundary; using document start"
+            );
+            return Utf8Offset::new(0);
+        }
+        candidate -= 1;
+    }
+}
+
+fn restored_selection(document: &DocumentBuffer, selection: PersistedTextSelection) -> Selection {
+    Selection::new(
+        TextAnchor::new(
+            restored_utf8_offset(document, selection.anchor.utf8_offset),
+            restored_anchor_bias(selection.anchor.bias),
+        ),
+        TextAnchor::new(
+            restored_utf8_offset(document, selection.head.utf8_offset),
+            restored_anchor_bias(selection.head.bias),
+        ),
+    )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct RestoredDocumentPresentation {
+    mode: DocumentViewMode,
+    source_focused: bool,
+    split_ratio: f32,
+    source_scroll_x: f32,
+    source_scroll_y: f32,
+    preview_scroll: PreviewScrollPosition,
+    selection: Selection,
+    outline_heading: Option<Utf8Offset>,
+}
+
+fn restored_document_presentation(
+    document: &DocumentBuffer,
+    restored: &PersistedDocumentViewState,
+    session_id: DocumentSessionId,
+) -> RestoredDocumentPresentation {
+    let preview_index = match usize::try_from(restored.preview_scroll.item_index) {
+        Ok(index) => index,
+        Err(error) => {
+            eprintln!(
+                "Umark document view restore clamped Preview item index for session {}: {error}",
+                session_id.get()
+            );
+            usize::MAX
+        }
+    };
+    RestoredDocumentPresentation {
+        mode: restored_document_view_mode(restored.mode),
+        source_focused: restored_source_focused(restored.split_focus),
+        split_ratio: restored.split_ratio.get(),
+        source_scroll_x: restored.source_scroll.offset_x,
+        source_scroll_y: restored.source_scroll.offset_y,
+        preview_scroll: PreviewScrollPosition::new(
+            preview_index,
+            restored.preview_scroll.offset_within_item,
+        ),
+        selection: restored_selection(document, restored.selection),
+        outline_heading: restored
+            .outline_heading_utf8_offset
+            .map(|offset| restored_utf8_offset(document, offset)),
+    }
+}
+
+fn bounded_document_view_snapshot(
+    mut pending_recovery_views: Vec<PersistedDocumentViewState>,
+    live_document_views: Vec<PersistedDocumentViewState>,
+    limit: usize,
+) -> (Vec<PersistedDocumentViewState>, usize) {
+    pending_recovery_views.sort_by(|left, right| left.identity.cmp(&right.identity));
+    let capacity = (pending_recovery_views.len() + live_document_views.len()).min(limit);
+    let mut seen = HashSet::with_capacity(capacity);
+    let mut bounded = Vec::with_capacity(capacity);
+    let mut omitted = 0;
+    for view in pending_recovery_views
+        .into_iter()
+        .chain(live_document_views)
+    {
+        if !seen.insert(view.identity.clone()) {
+            continue;
+        }
+        if bounded.len() < limit {
+            bounded.push(view);
+        } else {
+            omitted += 1;
+        }
+    }
+    (bounded, omitted)
 }
 
 fn format_recovery_prompt_detail(
@@ -9693,6 +10487,26 @@ const fn restore_tabs_are_current(
     !permanently_invalidated && current_generation == expected_generation
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DocumentViewRestoreDisposition {
+    SkipTouched,
+    ApplyReady,
+    DeferUntilReady,
+}
+
+const fn document_view_restore_disposition(
+    was_touched: bool,
+    session_ready: bool,
+) -> DocumentViewRestoreDisposition {
+    if was_touched {
+        DocumentViewRestoreDisposition::SkipTouched
+    } else if session_ready {
+        DocumentViewRestoreDisposition::ApplyReady
+    } else {
+        DocumentViewRestoreDisposition::DeferUntilReady
+    }
+}
+
 const fn preserve_transient_document_focus(
     showing_welcome: bool,
     settings_open: bool,
@@ -9709,6 +10523,16 @@ const fn preserve_transient_document_focus(
         || workspace_tree_focused
 }
 
+fn observed_recovery_ids(
+    candidate_ids: impl IntoIterator<Item = RecoveryId>,
+    diagnostic_ids: impl IntoIterator<Item = Option<RecoveryId>>,
+) -> HashSet<RecoveryId> {
+    candidate_ids
+        .into_iter()
+        .chain(diagnostic_ids.into_iter().flatten())
+        .collect()
+}
+
 const fn folder_drop_epoch_is_current(completion_epoch: u64, current_epoch: u64) -> bool {
     completion_epoch == current_epoch
 }
@@ -9718,14 +10542,24 @@ struct PreparedRestoreState {
     root: Option<WorkspaceRoot>,
     expanded_directories: Vec<PathBuf>,
     documents: Vec<PreparedDocumentPath>,
+    document_views: HashMap<PathBuf, PersistedDocumentViewState>,
     active_canonical_path: Option<PathBuf>,
     diagnostics: Vec<String>,
 }
 
 fn prepare_restore_state_blocking(
-    state: WorkspaceRestoreStateV1,
+    state: PersistedApplicationStateV3,
 ) -> Result<PreparedRestoreState, String> {
+    let mut view_by_display_path = state
+        .document_views
+        .into_iter()
+        .filter_map(|view| {
+            let path = view.identity.file_path()?.clone();
+            Some((path, view))
+        })
+        .collect::<HashMap<_, _>>();
     let load = state
+        .workspace
         .normalize()
         .map_err(|error| format!("restore state validation failed: {error}"))?;
     let mut diagnostics = load
@@ -9757,12 +10591,45 @@ fn prepare_restore_state_blocking(
         Vec::new()
     };
     let mut documents = Vec::with_capacity(normalized.open_tabs.len());
+    let mut document_views = HashMap::with_capacity(view_by_display_path.len());
+    let mut display_path_by_canonical = HashMap::with_capacity(normalized.open_tabs.len());
     let mut active_canonical_path = None;
     for path in normalized.open_tabs {
         match prepare_document_path_blocking(path.clone()) {
             Ok(document) => {
                 if active_display_path.as_ref() == Some(&path) {
                     active_canonical_path = Some(document.canonical_path.clone());
+                }
+                if let Some(retained_display_path) = display_path_by_canonical
+                    .get(&document.canonical_path)
+                    .cloned()
+                {
+                    if let Some(mut view) = view_by_display_path.remove(&path) {
+                        view.identity = PersistedDocumentViewIdentity::file(retained_display_path);
+                        if document_views
+                            .insert(document.canonical_path.clone(), view)
+                            .is_some()
+                        {
+                            diagnostics.push(format!(
+                                "Restore found multiple saved presentation records for {} after canonicalization; the final tab-order record was retained under the surviving tab identity.",
+                                document.canonical_path.to_string_lossy()
+                            ));
+                        }
+                    }
+                    diagnostics.push(format!(
+                        "Restore coalesced duplicate tab aliases for {} after canonicalization.",
+                        document.canonical_path.to_string_lossy()
+                    ));
+                    continue;
+                }
+                display_path_by_canonical.insert(
+                    document.canonical_path.clone(),
+                    document.display_path.clone(),
+                );
+                if let Some(mut view) = view_by_display_path.remove(&path) {
+                    view.identity =
+                        PersistedDocumentViewIdentity::file(document.display_path.clone());
+                    document_views.insert(document.canonical_path.clone(), view);
                 }
                 documents.push(document);
             }
@@ -9773,6 +10640,7 @@ fn prepare_restore_state_blocking(
         root,
         expanded_directories,
         documents,
+        document_views,
         active_canonical_path,
         diagnostics,
     })
@@ -9809,6 +10677,33 @@ fn render_sidebar_divider(side: SidebarSide, palette: &ShellPalette) -> gpui::An
                     .on_drag(SidebarResizeDrag { side }, |dragged, _, _, cx| {
                         cx.stop_propagation();
                         cx.new(|_| dragged.clone())
+                    }),
+            ),
+    )
+    .into_any_element()
+}
+
+fn render_split_divider(session_id: DocumentSessionId, palette: &ShellPalette) -> gpui::AnyElement {
+    deferred(
+        div()
+            .relative()
+            .h_full()
+            .w(px(SPLIT_DIVIDER_WIDTH))
+            .flex_none()
+            .bg(palette.border_subtle)
+            .child(
+                div()
+                    .id(("document-split-resize-handle", session_id.get()))
+                    .absolute()
+                    .left(px(-4.0))
+                    .top_0()
+                    .h_full()
+                    .w(px(9.0))
+                    .cursor_col_resize()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_drag(SplitResizeDrag { session_id }, |dragged, _, _, cx| {
+                        cx.stop_propagation();
+                        cx.new(|_| *dragged)
                     }),
             ),
     )
@@ -11325,10 +12220,10 @@ mod tests {
             let id =
                 install_ready_test_document(&mut root, file, canonical, loaded, true, window, cx);
             root.autosave_tasks.clear();
-            let restored = PersistedApplicationStateV2 {
+            let restored = PersistedApplicationStateV3 {
                 autosave: AutosavePreferences::try_new(true, 1_200)
                     .unwrap_or_else(|error| panic!("invalid restored preferences: {error}")),
-                ..PersistedApplicationStateV2::default()
+                ..PersistedApplicationStateV3::default()
             };
             root.restore_application_state(restored, window, cx);
             assert_eq!(root.autosave_preferences.delay_ms, 1_200);
@@ -13463,7 +14358,7 @@ mod tests {
     #[test]
     fn startup_restore_merges_user_touched_scopes_without_losing_saved_workspace() {
         let saved_root = PathBuf::from("/saved/workspace");
-        let saved = PersistedApplicationStateV2 {
+        let saved = PersistedApplicationStateV3 {
             shell: ShellUiPreferences {
                 theme_preference: ThemePreference::Light,
                 ..ShellUiPreferences::default()
@@ -13475,9 +14370,9 @@ mod tests {
                 open_tabs: vec![PathBuf::from("/saved/one.md")],
                 ..WorkspaceRestoreStateV1::default()
             },
-            ..PersistedApplicationStateV2::default()
+            ..PersistedApplicationStateV3::default()
         };
-        let current = PersistedApplicationStateV2 {
+        let current = PersistedApplicationStateV3 {
             shell: ShellUiPreferences {
                 theme_preference: ThemePreference::CatppuccinMacchiato,
                 ..ShellUiPreferences::default()
@@ -13490,17 +14385,20 @@ mod tests {
                 active_tab: Some(PathBuf::from("/new/two.md")),
                 ..WorkspaceRestoreStateV1::default()
             },
-            ..PersistedApplicationStateV2::default()
+            ..PersistedApplicationStateV3::default()
         };
 
         let (shell_merged, truncated) = merge_restore_with_user_state(
             saved.clone(),
             current.clone(),
-            true,
-            false,
-            false,
-            false,
-            false,
+            RestoreUserTouches {
+                shell_preferences: true,
+                autosave_preferences: false,
+                workspace_root: false,
+                workspace_expansion: false,
+                tabs: false,
+                document_views: &HashSet::new(),
+            },
         );
         assert!(!truncated);
         assert_eq!(
@@ -13514,11 +14412,14 @@ mod tests {
         let (autosave_merged, truncated) = merge_restore_with_user_state(
             saved.clone(),
             current.clone(),
-            false,
-            true,
-            false,
-            false,
-            false,
+            RestoreUserTouches {
+                shell_preferences: false,
+                autosave_preferences: true,
+                workspace_root: false,
+                workspace_expansion: false,
+                tabs: false,
+                document_views: &HashSet::new(),
+            },
         );
         assert!(!truncated);
         assert_eq!(
@@ -13528,8 +14429,18 @@ mod tests {
         assert!(autosave_merged.autosave.enabled);
         assert_eq!(autosave_merged.autosave.delay_ms, 1_200);
 
-        let (workspace_merged, truncated) =
-            merge_restore_with_user_state(saved, current, false, false, true, false, true);
+        let (workspace_merged, truncated) = merge_restore_with_user_state(
+            saved,
+            current,
+            RestoreUserTouches {
+                shell_preferences: false,
+                autosave_preferences: false,
+                workspace_root: true,
+                workspace_expansion: false,
+                tabs: true,
+                document_views: &HashSet::new(),
+            },
+        );
         assert!(!truncated);
         assert_eq!(
             workspace_merged.workspace.root,
@@ -13543,6 +14454,292 @@ mod tests {
             workspace_merged.workspace.active_tab,
             Some(PathBuf::from("/new/two.md"))
         );
+    }
+
+    #[test]
+    fn document_view_merge_preserves_pending_state_until_that_path_is_touched() {
+        let path = PathBuf::from("/workspace/note.md");
+        let saved_view = PersistedDocumentViewState {
+            mode: PersistedDocumentViewMode::Split,
+            split_ratio: PersistedSplitRatio::try_new(0.64)
+                .unwrap_or_else(|error| panic!("saved ratio fixture failed: {error}")),
+            ..PersistedDocumentViewState::source_default(path.clone())
+        };
+        let current_view = PersistedDocumentViewState {
+            mode: PersistedDocumentViewMode::Preview,
+            split_ratio: PersistedSplitRatio::try_new(0.38)
+                .unwrap_or_else(|error| panic!("current ratio fixture failed: {error}")),
+            ..PersistedDocumentViewState::source_default(path.clone())
+        };
+        let state = |view: PersistedDocumentViewState| PersistedApplicationStateV3 {
+            workspace: WorkspaceRestoreStateV1 {
+                open_tabs: vec![path.clone()],
+                active_tab: Some(path.clone()),
+                ..WorkspaceRestoreStateV1::default()
+            },
+            document_views: vec![view],
+            ..PersistedApplicationStateV3::default()
+        };
+
+        let (untouched, _) = merge_restore_with_user_state(
+            state(saved_view.clone()),
+            state(current_view.clone()),
+            RestoreUserTouches {
+                shell_preferences: false,
+                autosave_preferences: false,
+                workspace_root: false,
+                workspace_expansion: false,
+                tabs: false,
+                document_views: &HashSet::new(),
+            },
+        );
+        assert_eq!(untouched.document_views, vec![saved_view]);
+
+        let (touched, _) = merge_restore_with_user_state(
+            state(PersistedDocumentViewState::source_default(path.clone())),
+            state(current_view.clone()),
+            RestoreUserTouches {
+                shell_preferences: false,
+                autosave_preferences: false,
+                workspace_root: false,
+                workspace_expansion: false,
+                tabs: false,
+                document_views: &HashSet::from([PersistedDocumentViewIdentity::file(path)]),
+            },
+        );
+        assert_eq!(touched.document_views, vec![current_view]);
+    }
+
+    #[test]
+    fn document_view_merge_preserves_and_removes_recovery_identity_explicitly() {
+        let recovery_id = RecoveryId::from_stable_key(b"split-untitled-presentation");
+        let saved_view = PersistedDocumentViewState {
+            mode: PersistedDocumentViewMode::Split,
+            split_ratio: PersistedSplitRatio::try_new(0.61)
+                .unwrap_or_else(|error| panic!("saved Recovery ratio fixture failed: {error}")),
+            ..PersistedDocumentViewState::source_default_recovery(recovery_id)
+        };
+        let saved = PersistedApplicationStateV3 {
+            document_views: vec![saved_view.clone()],
+            ..PersistedApplicationStateV3::default()
+        };
+
+        let (untouched, _) = merge_restore_with_user_state(
+            saved.clone(),
+            PersistedApplicationStateV3::default(),
+            RestoreUserTouches {
+                shell_preferences: false,
+                autosave_preferences: false,
+                workspace_root: false,
+                workspace_expansion: false,
+                tabs: false,
+                document_views: &HashSet::new(),
+            },
+        );
+        assert_eq!(untouched.document_views, vec![saved_view]);
+
+        let (closed, _) = merge_restore_with_user_state(
+            saved,
+            PersistedApplicationStateV3::default(),
+            RestoreUserTouches {
+                shell_preferences: false,
+                autosave_preferences: false,
+                workspace_root: false,
+                workspace_expansion: false,
+                tabs: false,
+                document_views: &HashSet::from([PersistedDocumentViewIdentity::recovery(
+                    recovery_id,
+                )]),
+            },
+        );
+        assert!(closed.document_views.is_empty());
+    }
+
+    #[test]
+    fn bounded_view_snapshot_preserves_pending_recovery_until_review_resolves() {
+        let pending_id = RecoveryId::from_stable_key(b"pending-recovery-view");
+        let pending = PersistedDocumentViewState {
+            mode: PersistedDocumentViewMode::Split,
+            ..PersistedDocumentViewState::source_default_recovery(pending_id)
+        };
+        let live_path = PathBuf::from("/workspace/live.md");
+        let live = PersistedDocumentViewState::source_default(live_path.clone());
+
+        let (snapshot, omitted) =
+            bounded_document_view_snapshot(vec![pending.clone()], vec![live.clone()], 2);
+        assert_eq!(snapshot, vec![pending.clone(), live]);
+        assert_eq!(omitted, 0);
+
+        let (bounded, omitted) = bounded_document_view_snapshot(
+            vec![pending.clone()],
+            vec![
+                pending,
+                PersistedDocumentViewState::source_default(live_path),
+            ],
+            1,
+        );
+        assert_eq!(bounded.len(), 1);
+        assert_eq!(
+            bounded[0].identity,
+            PersistedDocumentViewIdentity::recovery(pending_id)
+        );
+        assert_eq!(omitted, 1);
+    }
+
+    #[test]
+    fn outline_reveal_plan_targets_both_split_panes_and_focuses_source() {
+        assert_eq!(
+            outline_reveal_targets(DocumentViewMode::Source),
+            OutlineRevealTargets {
+                source: true,
+                preview: false,
+                focus_source: true,
+            }
+        );
+        assert_eq!(
+            outline_reveal_targets(DocumentViewMode::Preview),
+            OutlineRevealTargets {
+                source: false,
+                preview: true,
+                focus_source: false,
+            }
+        );
+        assert_eq!(
+            outline_reveal_targets(DocumentViewMode::Split),
+            OutlineRevealTargets {
+                source: true,
+                preview: true,
+                focus_source: true,
+            }
+        );
+    }
+
+    #[test]
+    fn restore_disposition_applies_ready_defers_loading_and_never_overwrites_user_touch() {
+        assert_eq!(
+            document_view_restore_disposition(false, true),
+            DocumentViewRestoreDisposition::ApplyReady
+        );
+        assert_eq!(
+            document_view_restore_disposition(false, false),
+            DocumentViewRestoreDisposition::DeferUntilReady
+        );
+        assert_eq!(
+            document_view_restore_disposition(true, true),
+            DocumentViewRestoreDisposition::SkipTouched
+        );
+        assert_eq!(
+            document_view_restore_disposition(true, false),
+            DocumentViewRestoreDisposition::SkipTouched
+        );
+    }
+
+    #[test]
+    fn split_activation_preserves_the_restored_authoritative_pane() {
+        assert_eq!(
+            document_focus_target(DocumentViewMode::Source, false),
+            DocumentFocusTarget::Source
+        );
+        assert_eq!(
+            document_focus_target(DocumentViewMode::Preview, true),
+            DocumentFocusTarget::Preview
+        );
+        assert_eq!(
+            document_focus_target(DocumentViewMode::Split, true),
+            DocumentFocusTarget::Source
+        );
+        assert_eq!(
+            document_focus_target(DocumentViewMode::Split, false),
+            DocumentFocusTarget::Preview
+        );
+
+        let source_after_tab_blur = source_focused_after_event(true, DocumentPane::Source, false);
+        assert!(source_after_tab_blur);
+        assert_eq!(
+            document_focus_target(DocumentViewMode::Split, source_after_tab_blur),
+            DocumentFocusTarget::Source
+        );
+
+        let preview_after_focus = source_focused_after_event(true, DocumentPane::Preview, true);
+        let preview_after_tab_blur =
+            source_focused_after_event(preview_after_focus, DocumentPane::Preview, false);
+        assert!(!preview_after_tab_blur);
+        assert_eq!(
+            document_focus_target(DocumentViewMode::Split, preview_after_tab_blur),
+            DocumentFocusTarget::Preview
+        );
+    }
+
+    #[test]
+    fn restored_selection_clamps_to_exact_utf8_boundaries_and_preserves_direction() {
+        let document = DocumentBuffer::from_text("a😀中");
+        let restored = restored_selection(
+            &document,
+            PersistedTextSelection {
+                anchor: PersistedTextAnchor {
+                    utf8_offset: 3,
+                    bias: PersistedAnchorBias::After,
+                },
+                head: PersistedTextAnchor {
+                    utf8_offset: u64::MAX,
+                    bias: PersistedAnchorBias::Before,
+                },
+            },
+        );
+
+        assert_eq!(restored.anchor.offset, Utf8Offset::new(1));
+        assert_eq!(restored.anchor.bias, AnchorBias::After);
+        assert_eq!(restored.head.offset, Utf8Offset::new(document.len_bytes()));
+        assert_eq!(restored.head.bias, AnchorBias::Before);
+        assert!(!restored.is_reversed());
+    }
+
+    #[test]
+    fn full_document_presentation_restore_projects_every_persisted_field() {
+        let document = DocumentBuffer::from_text("a😀中\n# heading");
+        let session_id = DocumentSessionId::try_new(91)
+            .unwrap_or_else(|error| panic!("restore fixture session failed: {error}"));
+        let restored = PersistedDocumentViewState {
+            identity: PersistedDocumentViewIdentity::recovery(RecoveryId::from_stable_key(
+                b"full-split-restore",
+            )),
+            mode: PersistedDocumentViewMode::Split,
+            split_focus: PersistedSplitFocus::Preview,
+            split_ratio: PersistedSplitRatio::try_new(0.63)
+                .unwrap_or_else(|error| panic!("restore ratio fixture failed: {error}")),
+            source_scroll: PersistedSourceScrollPosition::try_new(17.5, 240.0)
+                .unwrap_or_else(|error| panic!("Source scroll fixture failed: {error}")),
+            preview_scroll: PersistedPreviewScrollPosition::try_new(7, 13.25)
+                .unwrap_or_else(|error| panic!("Preview scroll fixture failed: {error}")),
+            selection: PersistedTextSelection {
+                anchor: PersistedTextAnchor {
+                    utf8_offset: 3,
+                    bias: PersistedAnchorBias::After,
+                },
+                head: PersistedTextAnchor {
+                    utf8_offset: u64::MAX,
+                    bias: PersistedAnchorBias::Before,
+                },
+            },
+            outline_heading_utf8_offset: Some(9),
+        };
+
+        let presentation = restored_document_presentation(&document, &restored, session_id);
+        assert_eq!(presentation.mode, DocumentViewMode::Split);
+        assert!(!presentation.source_focused);
+        assert!((presentation.split_ratio - 0.63).abs() < f32::EPSILON);
+        assert!((presentation.source_scroll_x - 17.5).abs() < f32::EPSILON);
+        assert!((presentation.source_scroll_y - 240.0).abs() < f32::EPSILON);
+        assert_eq!(presentation.preview_scroll.top_level_index, 7);
+        assert!((presentation.preview_scroll.offset_within_block - 13.25).abs() < f32::EPSILON);
+        assert_eq!(presentation.selection.anchor.offset, Utf8Offset::new(1));
+        assert_eq!(presentation.selection.anchor.bias, AnchorBias::After);
+        assert_eq!(
+            presentation.selection.head.offset,
+            Utf8Offset::new(document.len_bytes())
+        );
+        assert_eq!(presentation.selection.head.bias, AnchorBias::Before);
+        assert_eq!(presentation.outline_heading, Some(Utf8Offset::new(9)));
     }
 
     #[test]
@@ -13568,13 +14765,13 @@ mod tests {
 
     #[test]
     fn user_tab_state_is_authoritative_bounded_and_keeps_its_active_tab() {
-        let saved = PersistedApplicationStateV2 {
+        let saved = PersistedApplicationStateV3 {
             workspace: WorkspaceRestoreStateV1 {
                 open_tabs: vec![PathBuf::from("/saved/closed.md")],
                 active_tab: Some(PathBuf::from("/saved/closed.md")),
                 ..WorkspaceRestoreStateV1::default()
             },
-            ..PersistedApplicationStateV2::default()
+            ..PersistedApplicationStateV3::default()
         };
         let active = PathBuf::from("/current/active.md");
         let mut current_tabs = (0..MAX_APPLICATION_RESTORE_TABS)
@@ -13582,17 +14779,27 @@ mod tests {
             .collect::<Vec<_>>();
         current_tabs.push(active.clone());
         current_tabs.push(PathBuf::from("/current/0.md"));
-        let current = PersistedApplicationStateV2 {
+        let current = PersistedApplicationStateV3 {
             workspace: WorkspaceRestoreStateV1 {
                 open_tabs: current_tabs,
                 active_tab: Some(active.clone()),
                 ..WorkspaceRestoreStateV1::default()
             },
-            ..PersistedApplicationStateV2::default()
+            ..PersistedApplicationStateV3::default()
         };
 
-        let (merged, truncated) =
-            merge_restore_with_user_state(saved, current, false, false, false, false, true);
+        let (merged, truncated) = merge_restore_with_user_state(
+            saved,
+            current,
+            RestoreUserTouches {
+                shell_preferences: false,
+                autosave_preferences: false,
+                workspace_root: false,
+                workspace_expansion: false,
+                tabs: true,
+                document_views: &HashSet::new(),
+            },
+        );
 
         assert!(truncated);
         assert_eq!(
@@ -13664,12 +14871,16 @@ mod tests {
         let second = expanded.join("second.md");
         std::fs::write(&first, b"secret first document text")?;
         std::fs::write(&second, b"secret second document text")?;
-        let state = WorkspaceRestoreStateV1 {
-            root: Some(root.clone()),
-            expanded_directories: vec![expanded],
-            open_tabs: vec![first.clone(), second.clone()],
-            active_tab: Some(first.clone()),
-            ..WorkspaceRestoreStateV1::default()
+        let state = PersistedApplicationStateV3 {
+            workspace: WorkspaceRestoreStateV1 {
+                root: Some(root.clone()),
+                expanded_directories: vec![expanded],
+                open_tabs: vec![first.clone(), second.clone()],
+                active_tab: Some(first.clone()),
+                ..WorkspaceRestoreStateV1::default()
+            },
+            document_views: vec![PersistedDocumentViewState::source_default(first.clone())],
+            ..PersistedApplicationStateV3::default()
         };
 
         let prepared = prepare_restore_state_blocking(state).map_err(std::io::Error::other)?;
@@ -13681,9 +14892,87 @@ mod tests {
             prepared.active_canonical_path,
             Some(prepared.documents[0].canonical_path.clone())
         );
+        assert_eq!(prepared.document_views.len(), 1);
         let debug = format!("{prepared:?}");
         assert!(!debug.contains("secret first document text"));
         assert!(!debug.contains("secret second document text"));
+
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn restore_preparation_coalesces_canonical_aliases_under_surviving_tab_identity()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = scratch_directory("restore-alias");
+        let notes = root.join("notes");
+        std::fs::create_dir_all(&notes)?;
+        let surviving = notes.join("first.md");
+        std::fs::write(&surviving, b"alias-safe presentation")?;
+        let alias = notes.join("..").join("notes").join("first.md");
+        let second_alias = notes
+            .join("..")
+            .join("notes")
+            .join("..")
+            .join("notes")
+            .join("first.md");
+        let state = PersistedApplicationStateV3 {
+            workspace: WorkspaceRestoreStateV1 {
+                root: Some(root.clone()),
+                open_tabs: vec![surviving.clone(), alias.clone(), second_alias.clone()],
+                active_tab: Some(second_alias.clone()),
+                ..WorkspaceRestoreStateV1::default()
+            },
+            document_views: vec![
+                PersistedDocumentViewState::source_default(surviving.clone()),
+                PersistedDocumentViewState::source_default(alias),
+                PersistedDocumentViewState::source_default(second_alias),
+            ],
+            ..PersistedApplicationStateV3::default()
+        };
+
+        let prepared = prepare_restore_state_blocking(state).map_err(std::io::Error::other)?;
+        assert_eq!(prepared.documents.len(), 1);
+        assert_eq!(prepared.documents[0].display_path, surviving);
+        assert_eq!(
+            prepared.active_canonical_path,
+            Some(prepared.documents[0].canonical_path.clone())
+        );
+        let restored_view = prepared
+            .document_views
+            .get(&prepared.documents[0].canonical_path)
+            .ok_or("canonical presentation record missing")?;
+        assert_eq!(
+            restored_view.identity,
+            PersistedDocumentViewIdentity::file(prepared.documents[0].display_path.clone())
+        );
+        assert!(
+            prepared
+                .diagnostics
+                .iter()
+                .any(|message| message.contains("coalesced duplicate tab aliases"))
+        );
+
+        let normalized_state = PersistedApplicationStateV3 {
+            workspace: WorkspaceRestoreStateV1 {
+                open_tabs: prepared
+                    .documents
+                    .iter()
+                    .map(|document| document.display_path.clone())
+                    .collect(),
+                active_tab: Some(prepared.documents[0].display_path.clone()),
+                ..WorkspaceRestoreStateV1::default()
+            },
+            document_views: prepared.document_views.into_values().collect(),
+            ..PersistedApplicationStateV3::default()
+        };
+        normalized_state.validate()?;
+        PersistedApplicationStateV3::from_json(&normalized_state.to_json_pretty()?)?;
+
+        let candidate = RecoveryId::from_stable_key(b"candidate");
+        let unreadable = RecoveryId::from_stable_key(b"unreadable");
+        let observed = observed_recovery_ids([candidate], [Some(unreadable), None]);
+        assert_eq!(observed, HashSet::from([candidate, unreadable]));
 
         std::fs::remove_dir_all(root)?;
         Ok(())

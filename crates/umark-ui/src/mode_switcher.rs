@@ -1,4 +1,4 @@
-//! Honest Source/Preview chrome for the Step 9 product phase.
+//! Honest Source/Preview/Split chrome over the formal document entities.
 
 use std::rc::Rc;
 
@@ -12,9 +12,6 @@ use crate::document_session::DocumentViewMode;
 /// Shared click callback used by the compact mode chrome.
 pub type ModeSwitcherHandler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 
-/// Explanation for the deliberately unavailable split surface.
-pub const SPLIT_COMING_LATER_TOOLTIP: &str = "Split source and preview will be enabled in Step 10.";
-
 /// Renderer state for the title-bar mode controls.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ModeSwitcherState {
@@ -24,18 +21,22 @@ pub struct ModeSwitcherState {
     pub source_enabled: bool,
     /// Whether a Preview-capable document session exists.
     pub preview_enabled: bool,
+    /// Whether both formal entities can be shown side by side.
+    pub split_enabled: bool,
 }
 
-/// Stable callbacks for the two implemented modes.
+/// Stable callbacks for the three implemented presentation modes.
 #[derive(Clone)]
 pub struct ModeSwitcherHandlers {
     /// Activate the existing Source surface.
     pub source: ModeSwitcherHandler,
     /// Activate the existing native Preview surface.
     pub preview: ModeSwitcherHandler,
+    /// Activate the side-by-side Source and Preview surface.
+    pub split: ModeSwitcherHandler,
 }
 
-/// Renders Source and Preview as real controls while keeping Split disabled.
+/// Renders the three real document presentation controls.
 #[must_use]
 pub fn render_mode_switcher(
     state: ModeSwitcherState,
@@ -43,6 +44,7 @@ pub fn render_mode_switcher(
 ) -> AnyElement {
     let source = handlers.source;
     let preview = handlers.preview;
+    let split = handlers.split;
     h_flex()
         .gap_1()
         .child(
@@ -64,8 +66,10 @@ pub fn render_mode_switcher(
         .child(
             Button::new("document-mode-split")
                 .label("Split")
-                .tooltip(SPLIT_COMING_LATER_TOOLTIP)
-                .disabled(true),
+                .tooltip("Show Markdown source and native preview side by side")
+                .toggled(state.active == Some(DocumentViewMode::Split))
+                .disabled(!state.split_enabled)
+                .on_click(move |event, window, cx| split(event, window, cx)),
         )
         .into_any_element()
 }
@@ -75,19 +79,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn step_nine_chrome_has_source_preview_and_real_disabled_split() {
+    fn formal_chrome_exposes_real_source_preview_and_split_state() {
         let state = ModeSwitcherState {
             active: Some(DocumentViewMode::Preview),
             source_enabled: true,
             preview_enabled: true,
+            split_enabled: true,
         };
         assert_eq!(state.active, Some(DocumentViewMode::Preview));
         assert!(state.source_enabled);
         assert!(state.preview_enabled);
-        assert_eq!(
-            SPLIT_COMING_LATER_TOOLTIP,
-            "Split source and preview will be enabled in Step 10."
-        );
+        assert!(state.split_enabled);
         assert!(!include_str!("mode_switcher.rs").contains("label(\"Edit\")"));
     }
 }

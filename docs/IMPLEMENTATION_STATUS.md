@@ -2,35 +2,38 @@
 
 ## Current milestone
 
-M0 — Step 10C: File Watcher and External-Change Conflicts — **implementation
-and the official-rustup automated gate are accepted; native/manual watcher and
-conflict evidence remains pending user verification**
+M0 — Step 10D: Source / Preview Split Mode — **implementation and the complete
+automated gate pass; native/manual visual evidence remains pending**
 
 ## Outcome
 
-> **Step 10C adds a renderer-neutral, generation-qualified native file watcher
-> over exact Notify 8.2.0 with only macOS FSEvents enabled. The native callback
-> sends bounded path/event hints; Workspace applies semantic debounce and the
-> UI confirms every matured event through a background SHA-256/length
-> `FileRevision` probe. Desired/submitted/active target state permits one native
-> replacement in flight, retries failures observably, and keeps every uncovered
-> real file fail-closed read-only. New-load and Save-As handoffs receive exact
-> identity-bound reconciliation; runtime channel loss retires and restarts the
-> watcher off the UI thread. Terminal ownership aggregates active and retiring
-> watchers behind a one-way tombstone; AppKit Allow requires a current flush,
-> background join of every handle, and an unconditional second current flush.
-> Self-save suppression requires the exact accepted save revision and
-> generation, never time alone. Clean changes reload through
-> a narrow document-core boundary while retaining the sole document, Source
-> Editor, Preview, tab, and Recovery entities; dirty changes pause Autosave and
-> enter an explicit Reload/Keep Local/Save As/Cancel conflict. Deletion never
-> triggers automatic recreate, inaccessible paths fail closed, and v0.1 does
-> not infer external moves by inode. The final gate passed 731 unit tests plus
-> one doctest, warning-denied Clippy/Rustdoc, exact dependency checks, and FFI
-> F1. Native/manual evidence remains pending in `STEP_10C_HANDOFF.md`. Split
-> and controlled file operations remain Steps 10D and 10E.**
+> **Step 10D enables truthful Source, Preview, and Split document surfaces.
+> Split presents the existing Source Editor and Native Preview side by side
+> over the same sole `Entity<DocumentBuffer>` and analysis authority; mode,
+> divider, theme, tab, and narrow-window transitions do not rebuild any of
+> them. Per-tab ratios default to 50/50 and clamp to 0.25–0.75, while a pure
+> responsive planner temporarily falls back to the last focused pane when two
+> 240 px panes cannot fit, without overwriting the requested Split mode. Source input remains
+> independent of asynchronous parse work and Preview retains last-good content.
+> Outline activation reveals both sides, focuses Source, and preserves revision;
+> current-heading authority follows a tested focus policy. Application state V3
+> restores mode, ratio, independent scroll, directional selection, and Source
+> heading offsets without persisting Markdown or renderer payloads; V1/V2
+> migrate to Source defaults. Focused gates pass 149 Source Editor, 36 Preview,
+> and 159 UI tests; the full Workspace gate passes 755 unit tests plus one
+> doctest, warning-denied Rustdoc, and FFI F1 on arm64/macOS 14. Native visual
+> evidence remains pending in `STEP_10D_HANDOFF.md`. Bidirectional scroll sync and
+> WYSIWYG remain absent; controlled file operations are Step 10E.**
 
 The prior milestone results remain accepted:
+
+- Step 10C provides a renderer-neutral, generation-qualified native watcher
+  over exact Notify 8.2.0/macOS FSEvents, background exact-revision probes,
+  fail-closed active coverage, same-entity clean reload, explicit dirty/deleted
+  conflict policy, and an observable terminal watcher barrier. Its final gate
+  passed 731 unit tests plus one doctest, warning-denied Clippy/Rustdoc, exact
+  dependency checks, and FFI F1. Native/manual watcher and conflict evidence
+  remains pending in `docs/STEP_10C_HANDOFF.md`.
 
 - Step 10B provides versioned enabled/800 ms Autosave preferences,
   generation-checked timers, pathless Untitled sessions, Save As promotion
@@ -159,6 +162,8 @@ verification** per the handoff.
 
 ## Baseline and locked environment
 
+- Step 10D baseline: `c16b8636b7762f1ee5826da9fdc9ef92dbebe6ea`.
+- Baseline subject: `feat(workspace): add file watching and conflict handling`.
 - Step 10C baseline: `f878cb2cb904f2194a7dc5358d51395601600dff`.
 - Baseline subject: `feat(workspace): add autosave and crash recovery`.
 - Step 10B baseline: `a7f2c9ab0b61003c190b98a4ea35c81e9497affe`.
@@ -219,6 +224,49 @@ verification** per the handoff.
 Release-sensitive builds continue to use the official rustup toolchain. The
 Homebrew Rust installation remains present but is not used to produce Umark
 release artifacts.
+
+## Step 10D Source / Preview Split mode
+
+`DocumentViewMode` now represents Source, Preview, and Split. Each Ready UI
+session retains the same sole document entity, formal Source Editor, Native
+Preview, analysis session, persistence lifecycle, Recovery slot, and watcher
+identity across every transition. Split renders those existing entities side
+by side; it creates no second Rope, editor, Preview, parser, or complete source
+string. Theme changes reach both through the existing semantic theme path.
+
+The per-tab Source share defaults to 0.50 and clamps to 0.25–0.75. A draggable
+divider interprets pointer position in the central surface. The pure layout
+planner also enforces a 240 px logical minimum per pane. When the current width
+cannot fit both panes, only effective presentation falls back to the last
+focused pane (Source initially); requested Split and its ratio remain unchanged
+and return on widening. Ratios remain independent across tabs.
+
+Source editing keeps the accepted transaction, IME, Undo/Redo, Autosave,
+Recovery, watcher, and conflict paths. It never waits for Preview. Committed
+changes use the existing background analysis lane; pending work keeps last-good
+Preview, and generation/revision checks still reject stale completion. No
+bidirectional scroll synchronization is claimed.
+
+Outline activation in Split reveals the accepted heading in Preview and Source,
+focuses Source, and verifies `DocumentRevision` is unchanged. Source selection
+owns current heading in Source mode; Preview visibility owns Preview mode. In
+Split, focused Source is primary, otherwise Preview is primary, with a stable
+fallback to the other side.
+
+Application state advances to Version 3 with at most 100 unique file- or
+Recovery-identified view records. Each stores mode, last Split focus,
+normalized ratio, Source horizontal/vertical and semantic Preview scroll,
+directional selection with bias, and a current heading Source UTF-8 offset. Numeric input is
+finite/checked, Source offsets are projected to current UTF-8 boundaries, and
+Preview positions are clamped to the accepted Render Document. V1 and V2
+migrate with empty view records and thus Source defaults. No Markdown, Undo,
+Recovery payload, parse/render data, search result, clipboard value, or GPUI
+entity identity is persisted.
+
+Focused integration gates pass 149 Source Editor tests, 36 Preview tests, and
+159 UI tests. The complete Workspace gate passes 755 unit tests plus one
+doctest, warning-denied Rustdoc, and FFI F1 on arm64/macOS minos 14.0. Native
+and manual evidence remains explicitly pending in `docs/STEP_10D_HANDOFF.md`.
 
 ## Step 10C file watching and external conflicts
 
@@ -290,9 +338,10 @@ only updates lifecycle evidence and cannot reply twice. No callback,
 reconfiguration, probe, reload, or shutdown join performs filesystem I/O on the
 GPUI foreground thread.
 
-The final Step 10C automated, Rustdoc, FFI, commit, and manual evidence remains
-to be filled in `docs/STEP_10C_HANDOFF.md` after the complete gate. See
-`docs/FILE_WATCHING_AND_CONFLICTS.md` and ADR 026 for the contract.
+The final Step 10C automated/Rustdoc/FFI gate is accepted; its native/manual
+watcher and conflict evidence remains user-pending. See
+`docs/FILE_WATCHING_AND_CONFLICTS.md`, ADR 026, and
+`docs/STEP_10C_HANDOFF.md` for the contract and evidence.
 
 ## Step 10B Autosave, Untitled, and Crash Recovery
 
@@ -419,7 +468,8 @@ Source Editor together with one `DocumentAnalysisSession`, one persistent
 analysis updates the existing Preview with the shared Render Document and
 projects the same parse's Outline into a GPUI virtual list. Mode, theme, and
 tab switches do not recreate document/editor/Preview entities or mutate the
-document; Split remains disabled and WYSIWYG Edit remains absent.
+document. Step 10D subsequently adds Split over those same entities; WYSIWYG
+Edit remains absent.
 
 Real files schedule a committed snapshot only after their background UTF-8
 load is Ready. The editable development demo uses a 60 ms GPUI debounce and
@@ -601,9 +651,11 @@ macOS traffic lights and normal native window drag/control behavior; no fake
 controls, private AppKit calls, Swift host, or unsafe bridge were introduced.
 
 The Step 7 shell launched into an honest Welcome surface with file/outline
-placeholders. Step 8B replaces only the file/tree/tab/document placeholders;
-Edit/Preview/Split remains explicitly disabled and no heading, dirty state, or
-unsupported operation is fabricated. The 236 px left and 220 px right panels
+placeholders. Step 8B replaced only the file/tree/tab/document placeholders;
+its Edit/Preview/Split chrome remained explicitly disabled and no heading,
+dirty state, or unsupported operation was fabricated. Steps 9C and 10D later
+enable truthful Source/Preview/Split over real sessions without claiming
+WYSIWYG Edit. The 236 px left and 220 px right panels
 still resize within 180–420 px and restore their last expanded widths.
 Responsive layout retains temporary right-first and then left collapse
 without overwriting the user's manual visibility preference.
@@ -954,6 +1006,30 @@ staticlib and Swift Probe are arm64, the Probe platform is macOS, and minos is
 `umark-ffi -> umark-markdown -> umark-document` staticlib path; no FFI ABI
 changed.
 
+Step 10D adds no dependency or internal edge. Its final isolated FFI rebuild
+remains exactly F1, arm64, and macOS minos 14.0.
+
+## Step 10D quality gate
+
+| Validation | Result |
+|---|---|
+| Focused `umark-source-editor` suite | **149 passed, 0 failed** |
+| Focused `umark-preview` suite | **36 passed, 0 failed** |
+| Focused `umark-ui` suite | **159 passed, 0 failed** |
+| Mode/identity/divider/narrow/restore/Outline policies | **Covered by focused tests** |
+| Official rustup / GPUI revision / exact crate graph | **Passed** |
+| Workspace check / Rustfmt / all-target Clippy `-D warnings` | **Passed** |
+| Full Workspace tests | **755 unit + 1 doctest passed, 0 failed** |
+| Warning-denied Rustdoc | **Passed** |
+| 10 MiB Split | **Passed in the focused and complete Workspace gates** |
+| FFI staticlib / Swift Probe | **F1 / arm64 / macOS minos 14.0** |
+| Native/manual Split and restoration flows | **Needs user manual verification (pending)** |
+| `git diff --check` | **Passed** |
+
+The independent completion SHA will be the commit containing
+`docs/STEP_10D_HANDOFF.md`; resolve it with `git rev-parse HEAD^0` after the
+required Step 10D subject is committed.
+
 ## Step 10C quality gate
 
 | Validation | Result |
@@ -1041,6 +1117,10 @@ Step 10C commit is checked out.
 
 ## Documentation
 
+- Source / Preview Split contract: `docs/SPLIT_MODE.md`.
+- Source / Preview Split architecture decision:
+  `docs/adr/027-source-preview-split-mode.md`.
+- Step 10D handoff: `docs/STEP_10D_HANDOFF.md`.
 - File-watching and external-conflict contract:
   `docs/FILE_WATCHING_AND_CONFLICTS.md`.
 - File-watching and conflict architecture decision:
@@ -1118,20 +1198,20 @@ Step 10C commit is checked out.
 
 ## Remaining scope boundary
 
-Step 10C adds observation and conflict policy but not inode-based external move
-tracking, a second realtime tree index, Split, New File/Folder,
-Umark-controlled Rename/Move/Trash, expanded Finder operations, relative
-Markdown tab navigation, or Rich Editor. Restore V1 intentionally rejects
+Step 10D adds Source / Preview Split and Version 3 presentation restoration but
+not bidirectional scroll synchronization, WYSIWYG Edit, inode-based external
+move tracking, a second realtime tree index, New File/Folder, Umark-controlled
+Rename/Move/Trash, expanded Finder operations, relative Markdown tab
+navigation, or Rich Editor. Workspace Restore V1 intentionally rejects
 non-UTF-8 paths during JSON serialization rather than writing lossy identity.
-Literal Dock-menu and full Light/Macchiato visual acceptance remain
-user-manual, and Step 10C native watcher/conflict flows require their final
-recorded manual status.
+Literal Dock-menu and full Light/Macchiato/Split visual acceptance remain
+user-manual, and Step 10C native watcher/conflict flows retain their recorded
+manual status.
 
 Earlier editor, parser, document, and disk limitations remain as recorded in
 their handoffs.
 
-**Steps 10A and 10B have accepted independent commits. Step 10C implementation
-and documentation are present, but acceptance remains pending until every
-placeholder in its handoff is replaced by the final gate/commit evidence.
-Step 10D and Step 10E have not been entered; Step 11 remains outside the
-current scope.**
+**Steps 10A, 10B, and 10C have accepted independent commits. Step 10D
+implementation and focused tests are present; the complete gate and independent
+commit remain pending. Step 10E has not been entered; Step 11 remains outside
+the current scope.**

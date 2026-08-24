@@ -115,6 +115,14 @@ impl Element for SourceEditorElement {
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
+        // A persisted scroll offset may have been restored before the first
+        // layout, when the viewport height was not yet known. Clamp it against
+        // the real frame before planning or shaping any visible lines.
+        let total_lines = self.editor.read(cx).document().read(cx).len_lines();
+        self.editor.update(cx, |editor, editor_cx| {
+            editor.reclamp_vertical_scroll_to_viewport(total_lines, bounds.size.height, editor_cx);
+        });
+
         // Phase 1: snapshot every input that shapes this frame.
         let (palette, inputs, total_lines) = {
             let editor = self.editor.read(cx);
@@ -125,7 +133,6 @@ impl Element for SourceEditorElement {
                 let range = composition.current_range();
                 range.start().get()..range.end().get()
             });
-            let total = editor.document().read(cx).len_lines();
             let highlights = editor.highlight_spans().unwrap_or(&[]).to_vec();
             let (find_matches, find_current) = find_match_ranges(editor);
             (
@@ -146,7 +153,7 @@ impl Element for SourceEditorElement {
                     find_matches,
                     find_current,
                 },
-                total,
+                total_lines,
             )
         };
 
@@ -298,13 +305,21 @@ impl Element for SourceEditorElement {
             .zip(line_texts.iter())
             .filter(|(_, text)| text.degraded)
             .count();
-        self.editor.update(cx, |editor, _| {
-            let state = editor.state_mut();
-            state.last_layouts = laid_out.clone();
-            state.visible_range = planned;
-            state.last_layout_revision = inputs.revision;
-            state.viewport_bounds = Some(bounds);
-            state.degraded_lines = degraded_count;
+        let horizontal_content_width = laid_out
+            .iter()
+            .map(|laid| laid.shaped.width())
+            .fold(gpui::Pixels::ZERO, |widest, width| widest.max(width))
+            + TEXT_INSET_X * 2.;
+        self.editor.update(cx, |editor, cx| {
+            {
+                let state = editor.state_mut();
+                state.last_layouts = laid_out.clone();
+                state.visible_range = planned;
+                state.last_layout_revision = inputs.revision;
+                state.viewport_bounds = Some(bounds);
+                state.degraded_lines = degraded_count;
+            }
+            editor.reclamp_horizontal_scroll(horizontal_content_width, bounds.size.width, cx);
         });
 
         let current_line = inputs

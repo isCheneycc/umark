@@ -22,7 +22,9 @@ use umark_workspace::{
     DocumentSessionId, PreviewRevealRequest, TabDescriptor,
 };
 
-/// Per-tab product mode available during the Step 9 source/preview phase.
+use crate::split_layout::SplitRatio;
+
+/// Per-tab product presentation over the same Source and Preview entities.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub enum DocumentViewMode {
     /// Formal Source Editor surface.
@@ -30,6 +32,8 @@ pub enum DocumentViewMode {
     Source,
     /// Native GPUI Markdown Preview surface.
     Preview,
+    /// The existing Source and Preview entities side by side.
+    Split,
 }
 
 /// Monotonic accepted-document generation attached to Preview events.
@@ -779,6 +783,8 @@ pub struct UiDocumentSession {
     pub load_state: DocumentLoadState,
     analysis: DocumentAnalysisSession,
     view_mode: DocumentViewMode,
+    split_ratio: SplitRatio,
+    source_focused: bool,
     projected_revision: Option<DocumentRevision>,
     preview_generation: PreviewDocumentGeneration,
     outline_rows: Vec<DocumentOutlineEntry>,
@@ -798,6 +804,8 @@ impl UiDocumentSession {
             descriptor,
             load_state: DocumentLoadState::Loading(ticket),
             view_mode: DocumentViewMode::Source,
+            split_ratio: SplitRatio::default(),
+            source_focused: true,
             projected_revision: None,
             preview_generation: PreviewDocumentGeneration::INITIAL,
             outline_rows: Vec::new(),
@@ -828,6 +836,8 @@ impl UiDocumentSession {
                 session: Box::new(session),
             },
             view_mode: DocumentViewMode::Source,
+            split_ratio: SplitRatio::default(),
+            source_focused: true,
             projected_revision: None,
             preview_generation: PreviewDocumentGeneration::INITIAL,
             outline_rows: Vec::new(),
@@ -865,6 +875,8 @@ impl UiDocumentSession {
                 session: Box::new(session),
             },
             view_mode: DocumentViewMode::Source,
+            split_ratio: SplitRatio::default(),
+            source_focused: true,
             projected_revision: None,
             preview_generation: PreviewDocumentGeneration::INITIAL,
             outline_rows: Vec::new(),
@@ -975,13 +987,44 @@ impl UiDocumentSession {
         self.view_mode
     }
 
-    /// Switches between existing Source and Preview entities.
+    /// Switches presentation without replacing Source, Preview, or document entities.
     pub fn set_view_mode(&mut self, mode: DocumentViewMode) -> bool {
         if self.view_mode == mode {
             return false;
         }
         self.view_mode = mode;
         true
+    }
+
+    /// Returns this tab's persisted Source share for Split mode.
+    #[must_use]
+    pub const fn split_ratio(&self) -> SplitRatio {
+        self.split_ratio
+    }
+
+    /// Changes this tab's persisted Source share after product-range clamping.
+    pub fn set_split_ratio(&mut self, ratio: f32) -> bool {
+        let ratio = SplitRatio::new(ratio);
+        if self.split_ratio == ratio {
+            return false;
+        }
+        self.split_ratio = ratio;
+        true
+    }
+
+    /// Records whether this tab's Source editor owns keyboard focus.
+    pub fn set_source_focused(&mut self, focused: bool) -> bool {
+        if self.source_focused == focused {
+            return false;
+        }
+        self.source_focused = focused;
+        true
+    }
+
+    /// Returns whether Source currently owns keyboard focus.
+    #[must_use]
+    pub const fn source_focused(&self) -> bool {
+        self.source_focused
     }
 
     /// Refreshes cached Outline rows after one newly accepted successful parse.
@@ -1039,10 +1082,14 @@ impl UiDocumentSession {
 
     /// Returns current heading according to the tab's visible surface.
     #[must_use]
-    pub const fn current_heading(&self) -> Option<PreviewRevealRequest> {
+    pub fn current_heading(&self) -> Option<PreviewRevealRequest> {
         match self.view_mode {
             DocumentViewMode::Source => self.source_heading,
             DocumentViewMode::Preview => self.preview_heading,
+            DocumentViewMode::Split if self.source_focused => {
+                self.source_heading.or(self.preview_heading)
+            }
+            DocumentViewMode::Split => self.preview_heading.or(self.source_heading),
         }
     }
 
@@ -1222,7 +1269,8 @@ mod tests {
 
     use gpui::{AppContext, Context, IntoElement, Render, TestAppContext, Window, div};
     use umark_document::{FileContentHash, FileRevision, Selection};
-    use umark_theme::umark_light;
+    use umark_preview::PreviewScrollPosition;
+    use umark_theme::{catppuccin_macchiato, umark_light};
     use umark_workspace::{DocumentPersistenceState, SaveAcceptance, TabLocation};
 
     use super::*;
@@ -1418,9 +1466,15 @@ mod tests {
         assert_eq!(second.view_mode(), DocumentViewMode::Source);
         assert!(first.set_view_mode(DocumentViewMode::Preview));
         assert!(!first.set_view_mode(DocumentViewMode::Preview));
+        assert!(first.set_view_mode(DocumentViewMode::Split));
+        assert!(first.set_split_ratio(0.7));
+        assert!(!first.set_split_ratio(0.7));
+        assert!(first.set_view_mode(DocumentViewMode::Preview));
 
         assert_eq!(first.view_mode(), DocumentViewMode::Preview);
         assert_eq!(second.view_mode(), DocumentViewMode::Source);
+        assert_eq!(first.split_ratio().get(), 0.7);
+        assert_eq!(second.split_ratio().get(), 0.5);
         assert!(matches!(
             &first.load_state,
             DocumentLoadState::Loading(ticket) if ticket == &first_ticket
@@ -1510,6 +1564,11 @@ mod tests {
         assert_eq!(ui_session.current_heading(), Some(rows[1].reveal));
         assert!(ui_session.set_view_mode(DocumentViewMode::Preview));
         assert_eq!(ui_session.current_heading(), Some(rows[0].reveal));
+        assert!(ui_session.set_view_mode(DocumentViewMode::Split));
+        assert_eq!(ui_session.current_heading(), Some(rows[1].reveal));
+        assert!(!ui_session.set_source_focused(true));
+        assert!(ui_session.set_source_focused(false));
+        assert_eq!(ui_session.current_heading(), Some(rows[0].reveal));
         assert_eq!(document.revision(), original_revision);
         Ok(())
     }
@@ -1520,6 +1579,74 @@ mod tests {
     ) {
         run_ready_entity_identity_test(cx)
             .unwrap_or_else(|error| panic!("ready entity identity test failed: {error}"));
+    }
+
+    #[gpui::test]
+    fn ten_mib_split_keeps_one_document_editor_and_preview_entity(cx: &mut TestAppContext) {
+        let paragraph = format!("# 大文档 😀\n{}\n", "正文 content ".repeat(512));
+        let text = paragraph.repeat((10 * 1024 * 1024) / paragraph.len() + 1);
+        let (_harness, _cx) = cx.add_window_view(move |window, cx| {
+            let id = session(39).unwrap_or_else(|error| panic!("invalid test session: {error}"));
+            let descriptor = descriptor(id, "ten-mib.md");
+            let mut coordinator = DocumentLoadCoordinator::new()
+                .unwrap_or_else(|error| panic!("load coordinator failed: {error}"));
+            let ticket = spawned(
+                coordinator
+                    .prepare(id, canonical(&descriptor))
+                    .unwrap_or_else(|error| panic!("load preparation failed: {error}")),
+            )
+            .unwrap_or_else(|error| panic!("load ticket failed: {error}"));
+            let generation = ticket.generation();
+            let document = cx.new(|_| DocumentBuffer::from_text(&text));
+            let document_id = document.entity_id();
+            let editor_document = document.clone();
+            let editor = cx.new(|editor_cx| {
+                SourceEditor::new(editor_document, umark_light(), window, editor_cx)
+            });
+            let editor_id = editor.entity_id();
+            let preview = cx.new(|preview_cx| {
+                NativePreview::new(Arc::new(Default::default()), umark_light(), preview_cx)
+            });
+            let preview_id = preview.entity_id();
+            let file_revision = FileRevision::new(
+                FileContentHash::from_bytes([5; 32]),
+                u64::try_from(text.len())
+                    .unwrap_or_else(|error| panic!("fixture length conversion failed: {error}")),
+            );
+            let persistence = DocumentPersistenceSession::for_loaded_file(
+                id,
+                canonical(&descriptor),
+                file_revision,
+            )
+            .unwrap_or_else(|error| panic!("persistence fixture failed: {error}"));
+            let ready = ReadyDocumentSession::try_new(
+                &descriptor,
+                document,
+                editor,
+                preview,
+                persistence,
+                cx,
+            )
+            .unwrap_or_else(|error| panic!("ready fixture failed: {error}"));
+            let mut session = UiDocumentSession::loading(descriptor, ticket)
+                .unwrap_or_else(|error| panic!("loading fixture failed: {error}"));
+            assert_eq!(
+                session.apply_ready(generation, ready),
+                SessionTransition::Applied
+            );
+            assert!(session.set_view_mode(DocumentViewMode::Split));
+            let observation = observe_ready(&session, cx)
+                .unwrap_or_else(|error| panic!("ready observation failed: {error}"));
+            assert_eq!(observation.document_entity, document_id);
+            assert_eq!(observation.source_editor_entity, editor_id);
+            assert_eq!(observation.preview_entity, preview_id);
+            assert!(matches!(
+                &session.load_state,
+                DocumentLoadState::Ready { session, .. }
+                    if session.document().read(cx).len_bytes() >= 10 * 1024 * 1024
+            ));
+            ReadySessionHarness { session }
+        });
     }
 
     #[gpui::test]
@@ -1918,17 +2045,66 @@ mod tests {
         });
 
         let before = harness.read_with(cx, |harness, app| observe_ready(&harness.session, app))?;
+        let (source_editor, preview) = harness.read_with(cx, |harness, _| {
+            let DocumentLoadState::Ready { session, .. } = &harness.session.load_state else {
+                panic!("identity harness must remain ready");
+            };
+            (session.source_editor().clone(), session.preview().clone())
+        });
+        let preview_before = preview.read_with(cx, |preview, _| preview.capture_scroll_position());
+        source_editor.update(cx, |editor, cx| {
+            editor.restore_vertical_scroll_offset(24.0, cx);
+        });
+        let source_after_scroll =
+            source_editor.read_with(cx, |editor, _| editor.vertical_scroll_offset());
+        assert_eq!(
+            preview.read_with(cx, |preview, _| preview.capture_scroll_position()),
+            preview_before
+        );
+        preview.update(cx, |preview, cx| {
+            preview.restore_scroll_position(PreviewScrollPosition::new(3, 12.0), cx);
+        });
+        assert_eq!(
+            source_editor.read_with(cx, |editor, _| editor.vertical_scroll_offset()),
+            source_after_scroll
+        );
+
+        let macchiato = catppuccin_macchiato();
+        source_editor.update(cx, |editor, cx| {
+            editor.set_theme(macchiato.clone(), cx);
+        });
+        preview.update(cx, |preview, cx| {
+            preview.set_theme(macchiato.clone(), cx);
+        });
+        assert_eq!(
+            source_editor.read_with(cx, |editor, _| editor.resolved_theme_id().clone()),
+            macchiato.id.clone()
+        );
+        assert_eq!(
+            preview.read_with(cx, |preview, _| preview.resolved_theme_id().clone()),
+            macchiato.id.clone()
+        );
+        harness.update(cx, |harness, _| {
+            assert!(harness.session.set_view_mode(DocumentViewMode::Split));
+        });
+        let after_split =
+            harness.read_with(cx, |harness, app| observe_ready(&harness.session, app))?;
         harness.update(cx, |harness, _| {
             assert!(harness.session.set_view_mode(DocumentViewMode::Preview));
         });
         let after_preview =
             harness.read_with(cx, |harness, app| observe_ready(&harness.session, app))?;
         harness.update(cx, |harness, _| {
+            assert!(harness.session.set_view_mode(DocumentViewMode::Split));
+            assert!(harness.session.set_split_ratio(0.68));
             assert!(harness.session.set_view_mode(DocumentViewMode::Source));
         });
-        let after_source =
-            harness.read_with(cx, |harness, app| observe_ready(&harness.session, app))?;
+        let after_source = harness.read_with(cx, |harness, app| {
+            assert_eq!(harness.session.split_ratio().get(), 0.68);
+            observe_ready(&harness.session, app)
+        })?;
 
+        assert_eq!(before, after_split);
         assert_eq!(before, after_preview);
         assert_eq!(before, after_source);
         assert_eq!(

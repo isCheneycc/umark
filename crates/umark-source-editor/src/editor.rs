@@ -30,6 +30,14 @@ use crate::highlighting::{SyntaxCoordinator, SyntaxPreparation};
 use crate::navigation::{self, MoveDirection, VisualXProvider};
 use crate::search::{SearchCoordinator, SearchOptions, SearchPreparation, SearchQuery};
 
+pub(crate) fn normalize_restored_vertical_scroll_offset(requested: f32) -> Option<gpui::Pixels> {
+    requested.is_finite().then(|| gpui::px(requested.max(0.0)))
+}
+
+pub(crate) fn normalize_restored_horizontal_scroll_offset(requested: f32) -> Option<gpui::Pixels> {
+    requested.is_finite().then(|| gpui::px(requested.max(0.0)))
+}
+
 /// What an applied operation wants recorded after the buffer update closes.
 enum AppliedEffect {
     Committed(BridgeOutcome),
@@ -233,6 +241,78 @@ impl SourceEditor {
     #[must_use]
     pub const fn scroll_offset(&self) -> gpui::Pixels {
         self.state.scroll_offset
+    }
+
+    /// Returns the renderer-neutral vertical scroll offset in logical pixels.
+    ///
+    /// The returned value is always finite and non-negative. Presentation
+    /// state should persist this value instead of the GPUI `Pixels` wrapper.
+    #[must_use]
+    pub fn vertical_scroll_offset(&self) -> f32 {
+        f32::from(self.state.scroll_offset)
+    }
+
+    /// Returns the renderer-neutral horizontal scroll offset in logical pixels.
+    #[must_use]
+    pub fn horizontal_scroll_offset(&self) -> f32 {
+        f32::from(self.state.horizontal_scroll)
+    }
+
+    /// Restores a renderer-neutral vertical scroll offset.
+    ///
+    /// Non-finite input is rejected without changing the viewport. Finite
+    /// input is clamped to the current document extent. This method is safe
+    /// before the first layout: it uses a zero-height provisional viewport,
+    /// and prepaint clamps the retained position again once the real viewport
+    /// height is known.
+    ///
+    /// Returns `true` only when the effective position changed.
+    pub fn restore_vertical_scroll_offset(
+        &mut self,
+        requested: f32,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(requested) = normalize_restored_vertical_scroll_offset(requested) else {
+            self.state
+                .record_error("scroll restore", "vertical scroll offset must be finite");
+            cx.notify();
+            return false;
+        };
+        let total_lines = self.document.read(cx).len_lines();
+        let viewport_height = self
+            .state
+            .viewport_bounds
+            .map_or(gpui::Pixels::ZERO, |bounds| bounds.size.height);
+        let clamped = crate::layout::clamp_scroll(
+            requested,
+            total_lines,
+            self.state.editor_line_height(),
+            viewport_height,
+        );
+        self.set_vertical_scroll_offset(clamped, cx)
+    }
+
+    /// Restores a renderer-neutral horizontal no-wrap scroll offset.
+    ///
+    /// Non-finite input is rejected without mutation. A finite non-negative
+    /// request is retained provisionally; prepaint clamps it against content
+    /// measured for the restored vertical viewport before painting. This
+    /// ordering prevents an old frame's short visible lines from collapsing a
+    /// valid saved horizontal position.
+    pub fn restore_horizontal_scroll_offset(
+        &mut self,
+        requested: f32,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(requested) = normalize_restored_horizontal_scroll_offset(requested) else {
+            self.state.record_error(
+                "horizontal scroll restore",
+                "horizontal scroll offset must be finite",
+            );
+            cx.notify();
+            return false;
+        };
+        self.set_horizontal_scroll_offset(requested, cx)
     }
 
     /// Moves focus into the editor.
@@ -699,14 +779,14 @@ impl SourceEditor {
         let Some(bounds) = self.state.viewport_bounds else {
             return;
         };
-        self.state.scroll_offset = crate::layout::reveal_line_scroll(
+        let scroll_offset = crate::layout::reveal_line_scroll(
             self.state.scroll_offset,
             line_index,
             total_lines,
             self.state.editor_line_height(),
             bounds.size.height,
         );
-        cx.notify();
+        self.set_vertical_scroll_offset(scroll_offset, cx);
     }
 
     /// Scrolls by whole pages; positive is down.
@@ -726,7 +806,7 @@ impl SourceEditor {
             );
             viewport.vertical.offset = self.state.scroll_offset;
             viewport.scroll_pages(pages, total_lines, content_width);
-            self.state.scroll_offset = viewport.vertical.offset;
+            self.set_vertical_scroll_offset(viewport.vertical.offset, cx);
         }
         cx.notify();
     }
@@ -746,13 +826,102 @@ impl SourceEditor {
             .state
             .viewport_bounds
             .map_or(gpui::px(0.), |bounds| bounds.size.height);
-        self.state.scroll_offset = crate::layout::clamp_scroll(
+        let scroll_offset = crate::layout::clamp_scroll(
             self.state.scroll_offset - delta,
             total_lines,
             self.state.editor_line_height(),
             viewport_height,
         );
+        self.set_vertical_scroll_offset(scroll_offset, cx);
+    }
+
+    /// Re-clamps a provisional restore against the viewport used for this
+    /// frame. The element invokes this before planning visible lines so a
+    /// persisted bottom position cannot leave blank space after resize.
+    pub(crate) fn reclamp_vertical_scroll_to_viewport(
+        &mut self,
+        total_lines: usize,
+        viewport_height: gpui::Pixels,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let clamped = crate::layout::clamp_scroll(
+            self.state.scroll_offset,
+            total_lines,
+            self.state.editor_line_height(),
+            viewport_height,
+        );
+        self.set_vertical_scroll_offset(clamped, cx)
+    }
+
+    fn set_vertical_scroll_offset(
+        &mut self,
+        scroll_offset: gpui::Pixels,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let value = f32::from(scroll_offset);
+        if !value.is_finite() {
+            self.state.record_error(
+                "vertical scrolling",
+                "computed scroll offset was not finite",
+            );
+            cx.notify();
+            return false;
+        }
+        let scroll_offset = gpui::px(value.max(0.0));
+        if self.state.scroll_offset == scroll_offset {
+            return false;
+        }
+        self.state.scroll_offset = scroll_offset;
+        cx.emit(SourceEditorEvent::ScrollPositionChanged);
         cx.notify();
+        true
+    }
+
+    fn horizontal_content_width(&self) -> gpui::Pixels {
+        self.state
+            .last_layouts
+            .iter()
+            .map(|laid| laid.shaped.width())
+            .fold(gpui::Pixels::ZERO, |widest, width| widest.max(width))
+            + crate::selection_geometry::TEXT_INSET_X * 2.
+    }
+
+    fn set_horizontal_scroll_offset(
+        &mut self,
+        scroll_offset: gpui::Pixels,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let value = f32::from(scroll_offset);
+        if !value.is_finite() {
+            self.state.record_error(
+                "horizontal scrolling",
+                "computed horizontal scroll offset was not finite",
+            );
+            cx.notify();
+            return false;
+        }
+        let scroll_offset = gpui::px(value.max(0.0));
+        if self.state.horizontal_scroll == scroll_offset {
+            return false;
+        }
+        self.state.horizontal_scroll = scroll_offset;
+        cx.emit(SourceEditorEvent::ScrollPositionChanged);
+        cx.notify();
+        true
+    }
+
+    pub(crate) fn reclamp_horizontal_scroll(
+        &mut self,
+        content_width: gpui::Pixels,
+        viewport_width: gpui::Pixels,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let clamped = crate::viewport::clamp_horizontal(
+            self.state.horizontal_scroll,
+            content_width,
+            viewport_width,
+        );
+        self.set_horizontal_scroll_offset(clamped, cx)
     }
 
     /// Scrolls the selection into the visible viewport.
@@ -992,22 +1161,15 @@ impl SourceEditor {
     }
 
     fn scroll_horizontally_by(&mut self, delta: gpui::Pixels, cx: &mut Context<Self>) {
-        let content_width = self
-            .state
-            .last_layouts
-            .iter()
-            .map(|laid| laid.shaped.width())
-            .fold(gpui::px(0.), |a: gpui::Pixels, b: gpui::Pixels| a.max(b))
-            + crate::selection_geometry::TEXT_INSET_X * 2.;
         let Some(bounds) = self.state.viewport_bounds else {
             return;
         };
-        self.state.horizontal_scroll = crate::viewport::clamp_horizontal(
+        let clamped = crate::viewport::clamp_horizontal(
             self.state.horizontal_scroll - delta,
-            content_width,
+            self.horizontal_content_width(),
             bounds.size.width,
         );
-        cx.notify();
+        self.set_horizontal_scroll_offset(clamped, cx);
     }
 
     pub(crate) fn on_undo_action(

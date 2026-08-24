@@ -53,6 +53,7 @@ pub fn render_title_bar(
         ModeSwitcherHandlers {
             source: std::rc::Rc::new(|_, _, _| {}),
             preview: std::rc::Rc::new(|_, _, _| {}),
+            split: std::rc::Rc::new(|_, _, _| {}),
         },
         TitleBarHandlers {
             toggle_left: Rc::new(on_toggle_left),
