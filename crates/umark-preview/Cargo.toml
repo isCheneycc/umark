@@ -5,8 +5,12 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+gpui.workspace = true
 umark-render-model.workspace = true
 umark-theme.workspace = true
+
+[dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }
 
 [lints]
 workspace = true

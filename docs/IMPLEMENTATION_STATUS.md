@@ -2,23 +2,37 @@
 
 ## Current milestone
 
-M0 — Step 8B: Workspace Shell integration, read-only real-file sessions, and
-application-state restoration — **implementation and independent automated
-quality gate complete; native visual/system verification pending**
+M0 — Step 9A: native GPUI Markdown Preview renderer — **implementation and
+independent automated quality gate complete; Shell integration and native
+visual verification remain pending**
 
 ## Outcome
 
-> **Step 8B connects the accepted Workspace Core to the formal Shell through
-> public GPUI panels/drop APIs, background generation-checked scans and UTF-8
-> loads, virtualized real tree rows, canonical-path-deduplicated tabs, exactly
-> one document entity per Ready tab, and a fail-closed read-only Source Editor.
-> Versioned path-only application state restores theme, sidebars, Workspace,
-> expansion, tabs, and active tab through bounded atomic background storage.
-> No watcher, save/dirty/autosave, Preview, Outline data, or fake document
-> state is introduced. The complete locked automated gate and FFI F1 probe
-> pass. Native panels, menu interaction, visual behavior, and a normal-close
-> exit remain pending user verification because the raw Cargo executable could
-> not be addressed by the available computer-control surface.**
+> **Step 9A adds a native, read-only GPUI renderer over the existing
+> `Arc<RenderDocument>` authority. Locked GPUI's measured variable-height list
+> virtualizes top-level blocks, while bounded fallbacks prevent a single giant
+> paragraph, compound block, code fence, or table from forcing unbounded View
+> construction or shaping. Paragraphs, headings, lists/tasks, quotes, code,
+> tables, raw fallbacks, links, and image placeholders consume semantic theme
+> tokens. Preview never reparses Markdown, reads files, requests networks,
+> executes raw content, or uses a WebView. Its targeted test/Clippy/Rustdoc
+> gates pass; the full locked Workspace and FFI gates are recorded in the Step
+> 9A handoff before the independent commit. Step 9B owns analysis coordination,
+> and Step 9C owns Shell/Outline integration.**
+
+The prior milestone result remains accepted:
+
+- Step 8B connects the accepted Workspace Core to the formal Shell through
+  public GPUI panels/drop APIs, background generation-checked scans and UTF-8
+  loads, virtualized real tree rows, canonical-path-deduplicated tabs, exactly
+  one document entity per Ready tab, and a fail-closed read-only Source Editor.
+  Versioned path-only application state restores theme, sidebars, Workspace,
+  expansion, tabs, and active tab through bounded atomic background storage.
+  No watcher, save/dirty/autosave, Preview, Outline data, or fake document
+  state is introduced. The complete locked automated gate and FFI F1 probe
+  pass. Native panels, menu interaction, visual behavior, and a normal-close
+  exit remain pending user verification because the raw Cargo executable could
+  not be addressed by the available computer-control surface.
 
 The prior milestone result remains accepted:
 
@@ -106,6 +120,8 @@ The prior milestone results remain accepted:
 
 ## Baseline and locked environment
 
+- Step 9A baseline: `c8c2b5174938734394221b5a8ec2508eed3de173`.
+- Baseline subject: `feat(ui): integrate workspace file tree and document tabs`.
 - Step 8B baseline: `e06bee5aaff2ae2868daa97fda47440e8ffb535b`.
 - Baseline subject: `feat(workspace): add workspace tree and session core`.
 - Step 8A baseline: `a461f838ae123da5cc089e51162d9c15ae11cfe4`.
@@ -152,6 +168,39 @@ The prior milestone results remain accepted:
 Release-sensitive builds continue to use the official rustup toolchain. The
 Homebrew Rust installation remains present but is not used to produce Umark
 release artifacts.
+
+## Step 9A native Markdown Preview
+
+`umark-preview` now accepts only `Arc<RenderDocument>` plus `UmarkTheme` and
+renders native GPUI elements. Production dependencies are the locked GPUI,
+`umark-render-model`, and `umark-theme`; there is no document, Markdown parser,
+Workspace, filesystem, networking, HTML renderer, or WebView dependency. A
+source audit test locks this boundary, and real GPUI Entity subscriptions
+exercise visible-heading, classified-link, code-copy, and image-resource
+events.
+
+Locked GPUI `list`/`ListState` is the single runtime scroll and variable-height
+measurement authority. Only visible top-level blocks plus 480 px overdraw are
+created. Exact laid-out heading bounds support nested reveal and current-
+heading events. A separate pure Fenwick planner tests measurement replacement,
+bounded caching, overscan, width/theme invalidation, anchor preservation, and
+10 MiB-equivalent many-block planning without competing with runtime scroll
+coordinates.
+
+Native semantics cover paragraph and nested inline styles, H1–H6, bullet and
+ordered lists, read-only tasks, block quotes, code, aligned tables, thematic
+breaks, inert raw content, safe links, and image placeholders. Front matter is
+hidden by policy; raw HTML is displayed inertly; Mermaid/PlantUML remain an
+honest unsupported fallback. Links are classified and emitted without opening;
+images emit resource requests without path, disk, or network access. Giant
+paragraph/compound, code, and table blocks have explicit byte/node/line/row
+bounds, and giant code does not clone its full literal during render.
+
+The targeted gate passes with 28 Preview tests, all-target warning-denied
+Clippy, and warning-denied Rustdoc. The independent Step 9A full Workspace and
+FFI F1 gate is recorded in `docs/STEP_9A_HANDOFF.md`. Application integration,
+parse scheduling, Outline, local image decoding, language-specific code
+highlighting, and complete VoiceOver validation remain outside Step 9A.
 
 ## Step 8B Workspace Shell integration
 
