@@ -277,6 +277,25 @@ document and renderer-neutral model are the stable crate boundary.
 7. Update ADR 011, this document, `Cargo.lock`, and third-party notices in the
    same commit.
 
+## Attachment Core Dependencies
+
+Step 12A activates `umark-assets` without adding an internal Umark edge:
+
+```text
+umark-assets
+├── serde = 1.0.229 (derive)
+├── sha2 = 0.10.9
+└── thiserror = 2.0.20
+```
+
+All three exact packages were already locked for other Workspace crates, so
+the change adds no third-party package identity. Serde gives settings-facing
+policy enums stable persistence spelling, SHA-2 implements the opt-in
+content-hash name strategy while bytes already cross the bounded staging loop,
+and thiserror provides typed diagnostics. None introduces GPUI, AppKit, a
+renderer, an async runtime, or a network client. `umark-assets` remains
+executor-neutral and has no direct internal Umark dependency.
+
 ## Workspace Core Dependencies
 
 Step 8A selects four exact external dependencies for `umark-workspace`. Step
