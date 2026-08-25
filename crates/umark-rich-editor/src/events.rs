@@ -1,12 +1,13 @@
 //! Typed Rich Editor events.
 //!
-//! Events contain identities, revisions, and source geometry only. They
-//! deliberately never contain document text or renderer objects.
+//! Events contain identities, revisions, source geometry, and only explicitly
+//! bounded UI fields such as one simple-link destination. They never contain
+//! a complete document, Rope, parse tree, or renderer object.
 
 use umark_document::{DocumentRevision, Selection, SourceSpan};
 
 /// Observable changes emitted by the Rich Editor integration boundary.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum RichEditorEvent {
     /// Committed source bytes changed through the editor.
     DocumentChanged {
@@ -31,6 +32,12 @@ pub enum RichEditorEvent {
         /// Whether marked text remains active.
         active: bool,
     },
+    /// Collapsed-caret inline formatting was armed, activated, changed, or
+    /// cleared without exposing source text.
+    PendingInlineFormatChanged {
+        /// Complete renderer-neutral pending state, or `None` when cleared.
+        state: Option<crate::pending_format::PendingInlineFormat>,
+    },
     /// A newly accepted immutable parse rebuilt the projection.
     ProjectionChanged {
         /// Revision represented by the accepted projection.
@@ -46,6 +53,13 @@ pub enum RichEditorEvent {
     RequestEditInSplit {
         /// Exact source span to reveal after switching modes.
         source_span: SourceSpan,
+    },
+    /// The shell should present a URL editor for a new or exact existing link.
+    RequestLinkEdit {
+        /// Canonical source selection retained while the popover is open.
+        selection: Selection,
+        /// Exact existing simple-link descriptor, or `None` for creation.
+        existing: Option<crate::link::LinkEditDescriptor>,
     },
     /// The container should scroll the selection into view.
     RequestRevealSelection,

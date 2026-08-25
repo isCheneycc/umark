@@ -251,7 +251,7 @@ impl RichProjection {
         }
 
         if blocks.is_empty() {
-            blocks.push(synthetic_empty_block(Utf8Offset::new(0)));
+            blocks.push(synthetic_empty_block(Utf8Offset::new(document.len_bytes())));
         }
         if document_ends_with_line_break(document)? {
             blocks.push(synthetic_empty_block(Utf8Offset::new(document.len_bytes())));

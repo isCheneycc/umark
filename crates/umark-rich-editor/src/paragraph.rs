@@ -1,6 +1,6 @@
 //! Lossless paragraph and inline projection.
 
-use umark_document::{DocumentBuffer, SourceSpan, TextAnchor};
+use umark_document::{DocumentBuffer, SourceSpan, TextAnchor, Utf8Offset};
 use umark_markdown::{
     Editability, MarkerKind, MarkerMap, MarkerSpan, ParsedBlock, ParsedInline, ParsedInlineKind,
 };
@@ -452,14 +452,81 @@ fn project_delimited_leaf(
     {
         return project_raw_inline(document, parsed.span, builder, style_runs);
     }
-    builder.push_hidden(open.span)?;
     let content = SourceSpan::try_new(open.span.end(), close.span.start())?;
+    let padded_identity = inline_code_padded_identity_span(document, content, semantic)?;
+    if let Some(identity) = padded_identity {
+        builder.push_hidden(SourceSpan::try_new(open.span.start(), identity.start())?)?;
+        let start = builder.current_utf8();
+        project_semantic_leaf(document, identity, semantic, editable, builder)?;
+        let end = builder.current_utf8();
+        builder.push_hidden(SourceSpan::try_new(identity.end(), close.span.end())?)?;
+        push_style(style_runs, start, end, style)?;
+        return Ok(());
+    }
+    builder.push_hidden(open.span)?;
     let start = builder.current_utf8();
     project_semantic_leaf(document, content, semantic, editable, builder)?;
     let end = builder.current_utf8();
     builder.push_hidden(close.span)?;
     push_style(style_runs, start, end, style)?;
     Ok(())
+}
+
+fn inline_code_padded_identity_span(
+    document: &DocumentBuffer,
+    content: SourceSpan,
+    semantic: &str,
+) -> Result<Option<SourceSpan>, ProjectionError> {
+    if content.len_bytes() < 2 {
+        return Ok(None);
+    }
+    if !source_edge_is_ascii_space(document, content, true)?
+        || !source_edge_is_ascii_space(document, content, false)?
+    {
+        return Ok(None);
+    }
+    let Some(start) = content.start().get().checked_add(1) else {
+        return Err(ProjectionError::CoordinateOverflow);
+    };
+    let Some(end) = content.end().get().checked_sub(1) else {
+        return Err(ProjectionError::CoordinateUnderflow);
+    };
+    let identity = SourceSpan::try_new(Utf8Offset::new(start), Utf8Offset::new(end))?;
+    let leading =
+        document.slice_to_string(SourceSpan::try_new(content.start(), identity.start())?)?;
+    let trailing = document.slice_to_string(SourceSpan::try_new(identity.end(), content.end())?)?;
+    if leading == " " && trailing == " " && source_span_equals(document, identity, semantic)? {
+        Ok(Some(identity))
+    } else {
+        Ok(None)
+    }
+}
+
+fn source_edge_is_ascii_space(
+    document: &DocumentBuffer,
+    span: SourceSpan,
+    leading: bool,
+) -> Result<bool, ProjectionError> {
+    let boundary = if leading {
+        document.utf8_to_char(span.start())?
+    } else {
+        document.utf8_to_char(span.end())?
+    };
+    let character = if leading {
+        boundary
+    } else {
+        let Some(previous) = boundary.get().checked_sub(1) else {
+            return Ok(false);
+        };
+        umark_document::CharOffset::new(previous)
+    };
+    let start = document.char_to_utf8(character)?;
+    let next = character
+        .get()
+        .checked_add(1)
+        .ok_or(ProjectionError::CoordinateOverflow)?;
+    let end = document.char_to_utf8(umark_document::CharOffset::new(next))?;
+    Ok(document.slice_to_string(SourceSpan::try_new(start, end)?)? == " ")
 }
 
 #[allow(clippy::too_many_arguments)]

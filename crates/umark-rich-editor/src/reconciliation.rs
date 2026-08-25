@@ -10,7 +10,10 @@ use crate::projection::{
     ProjectionError, RichBlockKind, RichBlockProjection, RichProjection, RichStyleKind,
     RichStyleRun,
 };
-use crate::projection_map::{VisualSegmentKind, VisualSourceMapBuilder, transformed_source_span};
+use crate::projection_map::{
+    ReplacementVisualKind, ReplacementVisualPart, VisualSegmentKind, VisualSourceMapBuilder,
+    transformed_source_span,
+};
 use crate::visual_text_index::{VisualRange, VisualUtf8Offset, VisualUtf16Offset};
 
 /// Result of updating a projection immediately after one document operation.
@@ -36,33 +39,65 @@ pub enum OptimisticProjectionOutcome {
 
 /// Bounded pre-mutation evidence used to decide whether an optimistic patch
 /// can preserve parser-derived structure without guessing.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct OptimisticEditEvidence {
     edited_before: SourceSpan,
     structure_sensitive: bool,
+    replacement: Option<String>,
 }
 
 impl OptimisticEditEvidence {
     /// Classifies one committed replacement from its bounded removed and
     /// inserted fragments before the document mutation occurs.
     #[must_use]
-    pub(crate) fn committed(edited_before: SourceSpan, removed: &str, replacement: &str) -> Self {
+    pub(crate) fn committed(
+        edited_before: SourceSpan,
+        removed: &str,
+        replacement: &str,
+        context_requires_reparse: bool,
+    ) -> Self {
         Self {
             edited_before,
             // Removing even plain text can join parser delimiters that were
             // previously separated by the removed bytes. Without bounded
             // left/right parser context that edit must await a real parse.
-            structure_sensitive: !removed.is_empty() || markdown_structure_sensitive(replacement),
+            structure_sensitive: context_requires_reparse
+                || !removed.is_empty()
+                || markdown_structure_sensitive(replacement),
+            replacement: Some(replacement.to_owned()),
+        }
+    }
+
+    /// Classifies an explicit IME commit after transient marked text.
+    ///
+    /// Plain marked text is already represented by a bounded identity patch;
+    /// only prospective Markdown/GFM context requires reparsing. The exact
+    /// paragraph-start ATX rule remains identity-backed until its dedicated
+    /// post-commit projection step runs.
+    #[must_use]
+    pub(crate) fn composition_commit(
+        edited_before: SourceSpan,
+        replacement: &str,
+        context_requires_reparse: bool,
+        exact_heading_rule: bool,
+    ) -> Self {
+        let structure_sensitive = context_requires_reparse
+            || (!exact_heading_rule && markdown_structure_sensitive(replacement));
+        Self {
+            edited_before,
+            structure_sensitive,
+            replacement: Some(replacement.to_owned()),
         }
     }
 
     /// Marked text remains an identity projection until the explicit commit;
     /// parsing and structural interpretation are deliberately deferred.
     #[must_use]
-    pub(crate) const fn transient(edited_before: SourceSpan) -> Self {
+    pub(crate) fn transient(edited_before: SourceSpan, replacement: &str) -> Self {
         Self {
             edited_before,
             structure_sensitive: false,
+            replacement: Some(replacement.to_owned()),
         }
     }
 
@@ -72,6 +107,7 @@ impl OptimisticEditEvidence {
         Self {
             edited_before,
             structure_sensitive: true,
+            replacement: None,
         }
     }
 }
@@ -102,6 +138,9 @@ fn markdown_structure_sensitive(text: &str) -> bool {
                 | b'&'
                 | b';'
                 | b'.'
+                | b'#'
+                | b'@'
+                | b'/'
         )
     })
 }
@@ -144,10 +183,12 @@ pub(crate) fn apply_optimistic_edit(
     edited_before: SourceSpan,
     outcome: &TransactionOutcome,
 ) -> Result<OptimisticProjectionOutcome, ProjectionError> {
+    let replacement_span = transformed_source_span(outcome.anchor_transform(), edited_before)?;
+    let replacement = document.slice_to_string(replacement_span)?;
     apply_optimistic_edit_with_evidence(
         current,
         document,
-        OptimisticEditEvidence::transient(edited_before),
+        OptimisticEditEvidence::transient(edited_before, &replacement),
         outcome,
     )
 }
@@ -172,7 +213,7 @@ pub(crate) fn apply_optimistic_edit_with_evidence(
             parsed: outcome.revision_after(),
         });
     }
-    if !outcome.is_changed() {
+    if !outcome.is_changed() && !evidence.structure_sensitive {
         return Ok(OptimisticProjectionOutcome::Unchanged(current.clone()));
     }
 
@@ -185,6 +226,7 @@ pub(crate) fn apply_optimistic_edit_with_evidence(
             .filter_map(|(index, block)| {
                 (outcome.changed_edit_count() == 1
                     && !evidence.structure_sensitive
+                    && evidence.replacement.is_some()
                     && block.permits_identity_editing()
                     && block
                         .visual_map
@@ -214,7 +256,7 @@ pub(crate) fn apply_optimistic_edit_with_evidence(
             transformed = if pending {
                 pending_block(document, transformed)?
             } else {
-                optimistic_identity_block(document, transformed)?
+                patch_identity_replacement(block, transformed, document, &evidence, outcome)?
             };
         }
         blocks.push(transformed);
@@ -470,71 +512,138 @@ fn transform_block_geometry(
     Ok(transformed)
 }
 
-fn optimistic_identity_block(
+fn patch_identity_replacement(
+    original: &RichBlockProjection,
+    mut transformed: RichBlockProjection,
     document: &DocumentBuffer,
-    mut block: RichBlockProjection,
+    evidence: &OptimisticEditEvidence,
+    outcome: &TransactionOutcome,
 ) -> Result<RichBlockProjection, ProjectionError> {
-    let had_separator = block.visual_map.has_block_separator();
-    let mut builder = VisualSourceMapBuilder::new();
-    match block.kind {
-        RichBlockKind::Paragraph | RichBlockKind::SyntheticEmpty => {
-            block.kind = RichBlockKind::Paragraph;
-            let content = match block.content_span {
-                Some(content) => content,
-                None => block.source_span,
-            };
-            if block.source_span.start() < content.start() {
-                builder.push_hidden(SourceSpan::try_new(
-                    block.source_span.start(),
-                    content.start(),
-                )?)?;
-            }
-            if content.is_empty() {
-                builder.push_empty_identity(TextAnchor::before(content.start()));
-            } else {
-                let _ =
-                    builder.push_source(document, content, VisualSegmentKind::EditableIdentity)?;
-            }
-            if content.end() < block.source_span.end() {
-                builder
-                    .push_hidden(SourceSpan::try_new(content.end(), block.source_span.end())?)?;
-            }
-        }
-        RichBlockKind::Heading(_) => {
-            let Some(content) = block.content_span else {
-                builder.push_hidden(block.source_span)?;
-                builder.push_empty_identity(TextAnchor::after(block.source_span.end()));
-                block.visual_map = finish_with_optional_separator(
-                    builder,
-                    block.source_span.end(),
-                    had_separator,
-                )?;
-                replace_block_style(&mut block);
-                return Ok(block);
-            };
-            if block.source_span.start() < content.start() {
-                builder.push_hidden(SourceSpan::try_new(
-                    block.source_span.start(),
-                    content.start(),
-                )?)?;
-            }
-            if content.is_empty() {
-                builder.push_empty_identity(TextAnchor::before(content.start()));
-            } else {
-                let _ =
-                    builder.push_source(document, content, VisualSegmentKind::EditableIdentity)?;
-            }
-            if content.end() < block.source_span.end() {
-                builder
-                    .push_hidden(SourceSpan::try_new(content.end(), block.source_span.end())?)?;
-            }
-        }
-        _ => return pending_block(document, block),
+    let replacement =
+        evidence
+            .replacement
+            .as_deref()
+            .ok_or_else(|| ProjectionError::ZipperMismatch {
+                node_id: original.node_id,
+                reason: "identity patch omitted its bounded replacement".to_owned(),
+            })?;
+    let edit = umark_document::TextEdit::new(evidence.edited_before, replacement);
+    let parts = [vec![ReplacementVisualPart {
+        start: 0,
+        end: replacement.len(),
+        kind: ReplacementVisualKind::Identity,
+    }]
+    .into_boxed_slice()];
+    transformed.visual_map = original.visual_map.apply_inline_replacements(
+        document,
+        outcome.anchor_transform(),
+        core::slice::from_ref(&edit),
+        &parts,
+    )?;
+    transformed.style_runs = migrate_identity_styles(
+        original,
+        evidence.edited_before,
+        replacement.len(),
+        outcome.selection_before().head.bias,
+    )?;
+    if transformed.kind == RichBlockKind::SyntheticEmpty && !replacement.is_empty() {
+        transformed.kind = RichBlockKind::Paragraph;
+        transformed.content_span = Some(transformed.source_span);
     }
-    block.visual_map =
-        finish_with_optional_separator(builder, block.source_span.end(), had_separator)?;
-    replace_block_style(&mut block);
-    Ok(block)
+    if transformed.style_runs.is_empty() && transformed.visual_map.len_utf8().get() != 0 {
+        let visual_end = transformed
+            .visual_map
+            .len_utf8()
+            .get()
+            .checked_sub(usize::from(transformed.visual_map.has_block_separator()))
+            .ok_or(ProjectionError::CoordinateUnderflow)?;
+        if visual_end != 0 {
+            let kind = match transformed.kind {
+                RichBlockKind::Heading(level) => RichStyleKind::Heading(level),
+                _ => RichStyleKind::Paragraph,
+            };
+            transformed.style_runs.push(RichStyleRun {
+                range: VisualRange::try_new(
+                    VisualUtf8Offset::new(0),
+                    VisualUtf8Offset::new(visual_end),
+                )?,
+                kind,
+            });
+        }
+    }
+    Ok(transformed)
+}
+
+fn migrate_identity_styles(
+    block: &RichBlockProjection,
+    replaced: SourceSpan,
+    replacement_len: usize,
+    insertion_bias: AnchorBias,
+) -> Result<Vec<RichStyleRun>, ProjectionError> {
+    let start = block
+        .visual_map
+        .source_boundary_to_visual_utf8(replaced.start(), AnchorBias::After)
+        .ok_or_else(|| ProjectionError::ZipperMismatch {
+            node_id: block.node_id,
+            reason: "identity patch start is not visually mapped".to_owned(),
+        })?;
+    let end = block
+        .visual_map
+        .source_boundary_to_visual_utf8(replaced.end(), AnchorBias::Before)
+        .ok_or_else(|| ProjectionError::ZipperMismatch {
+            node_id: block.node_id,
+            reason: "identity patch end is not visually mapped".to_owned(),
+        })?;
+    let removed = end
+        .get()
+        .checked_sub(start.get())
+        .ok_or(ProjectionError::CoordinateUnderflow)?;
+    block
+        .style_runs
+        .iter()
+        .copied()
+        .map(|run| {
+            let run_start = run.range.start();
+            let run_end = run.range.end();
+            let insertion_at_end_extends = replaced.is_empty()
+                && insertion_bias == AnchorBias::After
+                && run_end == start
+                && run_start < run_end;
+            let (next_start, next_end) =
+                if run_end < start || (run_end == start && !insertion_at_end_extends) {
+                    (run_start, run_end)
+                } else if insertion_at_end_extends || (run_start <= start && end <= run_end) {
+                    (run_start, shift_visual(run_end, removed, replacement_len)?)
+                } else if run_start >= end {
+                    (
+                        shift_visual(run_start, removed, replacement_len)?,
+                        shift_visual(run_end, removed, replacement_len)?,
+                    )
+                } else {
+                    return Err(ProjectionError::ZipperMismatch {
+                        node_id: block.node_id,
+                        reason: "identity patch partially overlaps a style run".to_owned(),
+                    });
+                };
+            Ok(RichStyleRun {
+                range: VisualRange::try_new(next_start, next_end)?,
+                kind: run.kind,
+            })
+        })
+        .collect()
+}
+
+fn shift_visual(
+    offset: VisualUtf8Offset,
+    removed: usize,
+    inserted: usize,
+) -> Result<VisualUtf8Offset, ProjectionError> {
+    offset
+        .get()
+        .checked_sub(removed)
+        .and_then(|value| value.checked_add(inserted))
+        .map(VisualUtf8Offset::new)
+        .ok_or(ProjectionError::CoordinateOverflow)
 }
 
 fn pending_block(
@@ -570,24 +679,6 @@ fn finish_with_optional_separator(
         map.append_block_separator(TextAnchor::after(source_end))?;
     }
     Ok(map)
-}
-
-fn replace_block_style(block: &mut RichBlockProjection) {
-    let visual_end =
-        block.visual_map.len_utf8().get() - usize::from(block.visual_map.has_block_separator());
-    block.style_runs.clear();
-    if visual_end == 0 {
-        return;
-    }
-    let kind = match block.kind {
-        RichBlockKind::Heading(level) => RichStyleKind::Heading(level),
-        _ => RichStyleKind::Paragraph,
-    };
-    if let Ok(range) =
-        VisualRange::try_new(VisualUtf8Offset::new(0), VisualUtf8Offset::new(visual_end))
-    {
-        block.style_runs.push(RichStyleRun { range, kind });
-    }
 }
 
 /// Creates the canonical forward-affinity scroll anchor for a source position.

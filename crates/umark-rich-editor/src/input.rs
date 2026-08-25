@@ -41,6 +41,13 @@ pub enum RichInputError {
         /// Rejected canonical source span.
         span: SourceSpan,
     },
+    /// Ordinary input would change parser-proven inline delimiter flanking.
+    ReplacementWouldInvalidateStructure {
+        /// Rejected canonical source span.
+        span: SourceSpan,
+    },
+    /// A core formatting plan disagreed with its own transaction metadata.
+    FormattingPlanMismatch,
 }
 
 impl core::fmt::Display for RichInputError {
@@ -57,6 +64,13 @@ impl core::fmt::Display for RichInputError {
             }
             Self::SourceSpanNotEditable { span } => {
                 write!(formatter, "source span {span:?} is not identity-editable")
+            }
+            Self::ReplacementWouldInvalidateStructure { span } => write!(
+                formatter,
+                "replacement at source span {span:?} would invalidate inline Markdown structure"
+            ),
+            Self::FormattingPlanMismatch => {
+                formatter.write_str("formatting plan selection metadata mismatch")
             }
         }
     }
@@ -103,8 +117,13 @@ pub(crate) enum RichInputOutcome {
         edited_before: SourceSpan,
         /// Bounded evidence captured before mutation for optimistic safety.
         evidence: crate::reconciliation::OptimisticEditEvidence,
+        /// Optional parser-proven inline patch associated with this exact
+        /// transaction.
+        inline_patch: Option<crate::formatting::InlineProjectionPatch>,
+        /// Exact post-transaction pending state for `ApplyPending`.
+        pending_after: Option<crate::pending_format::PendingInlineFormat>,
         /// Document-owned transaction result.
-        outcome: TransactionOutcome,
+        outcome: Box<TransactionOutcome>,
     },
     /// Empty marked text arrived without an active composition.
     IgnoredNoActiveComposition,
@@ -178,9 +197,20 @@ pub(crate) fn replace_committed(
     )?;
     let range = selection.ordered_span();
     authorize_identity_span(document, projection, range)?;
+    authorize_structure_safe_replacement(document, projection, range, replacement)?;
+    let context_requires_reparse = crate::clipboard::replacement_context_requires_reparse(
+        document,
+        projection,
+        range,
+        replacement,
+    );
     let removed = document.slice_to_string(range)?;
-    let evidence =
-        crate::reconciliation::OptimisticEditEvidence::committed(range, &removed, replacement);
+    let evidence = crate::reconciliation::OptimisticEditEvidence::committed(
+        range,
+        &removed,
+        replacement,
+        context_requires_reparse,
+    );
     let after = collapsed_after(range, replacement)?;
     let transaction = EditTransaction::try_new(
         [TextEdit::new(range, replacement)],
@@ -192,7 +222,9 @@ pub(crate) fn replace_committed(
     Ok(RichInputOutcome::Transaction {
         edited_before: range,
         evidence,
-        outcome: document.apply_transaction(transaction)?,
+        outcome: Box::new(document.apply_transaction(transaction)?),
+        inline_patch: None,
+        pending_after: None,
     })
 }
 
@@ -224,7 +256,9 @@ pub(crate) fn replace_source_span(
     Ok(RichInputOutcome::Transaction {
         edited_before: range,
         evidence,
-        outcome: document.apply_transaction(transaction)?,
+        outcome: Box::new(document.apply_transaction(transaction)?),
+        inline_patch: None,
+        pending_after: None,
     })
 }
 
@@ -265,14 +299,24 @@ pub(crate) fn replace_marked(
     match action {
         MarkedTextAction::Ignore => Ok(RichInputOutcome::IgnoredNoActiveComposition),
         MarkedTextAction::Cancel => {
-            let edited_before = document
+            let (edited_before, restored) = document
                 .composition()
-                .map(|composition| composition.current_range())
+                .map(|composition| {
+                    (
+                        composition.current_range(),
+                        composition.original_text().to_owned(),
+                    )
+                })
                 .ok_or(RichInputError::NoActiveComposition)?;
             Ok(RichInputOutcome::Transaction {
                 edited_before,
-                evidence: crate::reconciliation::OptimisticEditEvidence::transient(edited_before),
-                outcome: document.cancel_composition(document.revision())?,
+                evidence: crate::reconciliation::OptimisticEditEvidence::transient(
+                    edited_before,
+                    &restored,
+                ),
+                outcome: Box::new(document.cancel_composition(document.revision())?),
+                inline_patch: None,
+                pending_after: None,
             })
         }
         MarkedTextAction::Begin | MarkedTextAction::Update => {
@@ -291,6 +335,7 @@ pub(crate) fn replace_marked(
                 .ordered_span()
             };
             authorize_identity_span(document, projection, range)?;
+            authorize_locally_structure_safe_replacement(document, projection, range, replacement)?;
             let after =
                 relative_source_selection(replacement, range.start(), relative_selection_utf16)?;
             let transient = TransientEdit::new(
@@ -305,8 +350,13 @@ pub(crate) fn replace_marked(
             };
             Ok(RichInputOutcome::Transaction {
                 edited_before: range,
-                evidence: crate::reconciliation::OptimisticEditEvidence::transient(range),
-                outcome,
+                evidence: crate::reconciliation::OptimisticEditEvidence::transient(
+                    range,
+                    replacement,
+                ),
+                outcome: Box::new(outcome),
+                inline_patch: None,
+                pending_after: None,
             })
         }
     }
@@ -331,9 +381,21 @@ pub(crate) fn commit_marked(
             .ok_or(RichInputError::NoActiveComposition)?,
     };
     authorize_identity_span(document, projection, range)?;
-    let removed = document.slice_to_string(range)?;
-    let evidence =
-        crate::reconciliation::OptimisticEditEvidence::committed(range, &removed, replacement);
+    authorize_locally_structure_safe_replacement(document, projection, range, replacement)?;
+    let context_requires_reparse = crate::clipboard::replacement_context_requires_reparse(
+        document,
+        projection,
+        range,
+        replacement,
+    );
+    let exact_heading_rule =
+        composition_commit_is_exact_heading_rule(projection, range, replacement);
+    let evidence = crate::reconciliation::OptimisticEditEvidence::composition_commit(
+        range,
+        replacement,
+        context_requires_reparse,
+        exact_heading_rule,
+    );
     let after = collapsed_after(range, replacement)?;
     let edit = TransientEdit::new(
         TextEdit::new(range, replacement),
@@ -343,7 +405,74 @@ pub(crate) fn commit_marked(
     Ok(RichInputOutcome::Transaction {
         edited_before: range,
         evidence,
-        outcome: document.commit_composition(edit)?,
+        outcome: Box::new(document.commit_composition(edit)?),
+        inline_patch: None,
+        pending_after: None,
+    })
+}
+
+/// Applies one pure formatting plan as exactly one document history unit.
+pub(crate) fn apply_formatting_plan(
+    document: &mut DocumentBuffer,
+    plan: crate::formatting::FormattingPlan,
+) -> Result<RichInputOutcome, RichInputError> {
+    if plan.transaction.selection_after() != plan.selection_after {
+        return Err(RichInputError::FormattingPlanMismatch);
+    }
+    let edited_before = plan.optimistic_patch.affected_source();
+    let evidence = crate::reconciliation::OptimisticEditEvidence::structural(edited_before);
+    let pending_after = plan.pending_after;
+    let outcome = document.apply_transaction(plan.transaction)?;
+    Ok(RichInputOutcome::Transaction {
+        edited_before,
+        evidence,
+        inline_patch: Some(plan.optimistic_patch),
+        pending_after,
+        outcome: Box::new(outcome),
+    })
+}
+
+/// Commits an armed pending-format plan through the active IME composition as
+/// one original-to-final history item. The adapter interprets no Markdown; it
+/// only proves the planner issued one replacement for the composition's exact
+/// original range.
+pub(crate) fn commit_formatting_composition(
+    document: &mut DocumentBuffer,
+    plan: crate::formatting::FormattingPlan,
+) -> Result<RichInputOutcome, RichInputError> {
+    if plan.transaction.selection_after() != plan.selection_after {
+        return Err(RichInputError::FormattingPlanMismatch);
+    }
+    let composition = document
+        .composition()
+        .ok_or(RichInputError::NoActiveComposition)?;
+    let current_range = composition.current_range();
+    let edits = plan.transaction.edits();
+    let [planned] = edits else {
+        return Err(RichInputError::FormattingPlanMismatch);
+    };
+    if planned.range() != current_range
+        || plan.transaction.selection_before() != composition.selection_current()
+        || plan.transaction.expected_revision() != composition.revision_current()
+        || plan.transaction.kind() != EditKind::CompositionCommit
+        || plan.optimistic_patch.affected_source() != current_range
+    {
+        return Err(RichInputError::FormattingPlanMismatch);
+    }
+    let replacement = planned.replacement().to_owned();
+    let edit = TransientEdit::new(
+        TextEdit::new(current_range, replacement),
+        plan.selection_after,
+        document.revision(),
+    );
+    let pending_after = plan.pending_after;
+    let outcome = document.commit_composition(edit)?;
+    Ok(RichInputOutcome::Transaction {
+        edited_before: current_range,
+        evidence: crate::reconciliation::OptimisticEditEvidence::structural(current_range),
+        inline_patch: Some(plan.optimistic_patch),
+        pending_after,
+        outcome: Box::new(outcome),
     })
 }
 
@@ -394,6 +523,50 @@ fn authorize_identity_span(
         }
     }
     Err(RichInputError::SourceSpanNotEditable { span })
+}
+
+fn authorize_structure_safe_replacement(
+    document: &DocumentBuffer,
+    projection: &RichProjection,
+    span: SourceSpan,
+    replacement: &str,
+) -> Result<(), RichInputError> {
+    if crate::clipboard::replacement_is_structure_safe(document, projection, span, replacement) {
+        Ok(())
+    } else {
+        Err(RichInputError::ReplacementWouldInvalidateStructure { span })
+    }
+}
+
+fn authorize_locally_structure_safe_replacement(
+    document: &DocumentBuffer,
+    projection: &RichProjection,
+    span: SourceSpan,
+    replacement: &str,
+) -> Result<(), RichInputError> {
+    if crate::clipboard::replacement_is_locally_structure_safe(
+        document,
+        projection,
+        span,
+        replacement,
+    ) {
+        Ok(())
+    } else {
+        Err(RichInputError::ReplacementWouldInvalidateStructure { span })
+    }
+}
+
+fn composition_commit_is_exact_heading_rule(
+    projection: &RichProjection,
+    range: SourceSpan,
+    replacement: &str,
+) -> bool {
+    crate::input_rules::heading_trigger(replacement).is_some()
+        && projection.blocks().iter().any(|block| {
+            block.kind == crate::projection::RichBlockKind::Paragraph
+                && block.source_span.start() == range.start()
+                && block.visual_map.contains_editable_source_span(range)
+        })
 }
 
 fn authorize_parser_block_span(

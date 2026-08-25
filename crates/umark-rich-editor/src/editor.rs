@@ -54,6 +54,8 @@ pub enum RichEditorError {
     },
     /// A background parse was presented while marked text was transient.
     CompositionActive,
+    /// Pure lossless formatting planning rejected the current source context.
+    FormattingRejected(crate::formatting::FormattingIssue),
 }
 
 impl core::fmt::Display for RichEditorError {
@@ -77,6 +79,11 @@ impl core::fmt::Display for RichEditorError {
             ),
             Self::CompositionActive => formatter.write_str(
                 "cannot accept a committed rich projection during input-method composition",
+            ),
+            Self::FormattingRejected(issue) => write!(
+                formatter,
+                "{} rejected: {} ({:?})",
+                issue.operation, issue.reason, issue.source_span
             ),
         }
     }
@@ -119,6 +126,7 @@ pub struct RichEditor {
     document: Entity<DocumentBuffer>,
     parsed: Option<Arc<ParsedDocument>>,
     projection: Option<RichProjection>,
+    pending_composition_template: Option<crate::formatting::PendingCompositionTemplate>,
     state: crate::editor_state::RichEditorState,
     drag_anchor: Option<TextAnchor>,
     _subscriptions: [Subscription; 2],
@@ -158,6 +166,7 @@ impl RichEditor {
             document,
             parsed: None,
             projection: None,
+            pending_composition_template: None,
             state: crate::editor_state::RichEditorState::new(focus_handle, theme, selection),
             drag_anchor: None,
             _subscriptions: [focus_subscription, blur_subscription],
@@ -260,6 +269,9 @@ impl RichEditor {
         self.parsed = Some(parsed);
         self.projection = Some(projection);
         self.state.selection = selection;
+        if let Some(pending) = self.state.pending_inline_format {
+            self.set_pending_inline_format(pending.retained_for_selection(selection), cx);
+        }
         self.state.pending_reparse = false;
         self.state.reset_blocks(block_count);
         if let Some(scroll) = reconciled_scroll
@@ -297,6 +309,7 @@ impl RichEditor {
         self.state.read_only = read_only;
         if read_only {
             self.drag_anchor = None;
+            self.set_pending_inline_format(None, cx);
         }
         cx.notify();
         true
@@ -312,6 +325,426 @@ impl RichEditor {
     #[must_use]
     pub const fn selection(&self) -> Selection {
         self.state.selection
+    }
+
+    /// Current collapsed-caret inline formatting state.
+    #[must_use]
+    pub const fn pending_inline_format(
+        &self,
+    ) -> Option<crate::pending_format::PendingInlineFormat> {
+        self.state.pending_inline_format
+    }
+
+    fn set_pending_inline_format(
+        &mut self,
+        state: Option<crate::pending_format::PendingInlineFormat>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if state.is_none() {
+            self.pending_composition_template = None;
+        }
+        if self.state.pending_inline_format == state {
+            return false;
+        }
+        self.state.pending_inline_format = state;
+        cx.emit(RichEditorEvent::PendingInlineFormatChanged { state });
+        cx.notify();
+        true
+    }
+
+    /// Toggles one inline format at a collapsed caret or delegates a selected
+    /// range to the lossless formatting planner.
+    pub fn toggle_inline_format(
+        &mut self,
+        kind: crate::pending_format::PendingInlineFormatKind,
+        cx: &mut Context<Self>,
+    ) {
+        if let Err(error) = self.try_toggle_inline_format(kind, cx) {
+            self.record_error("toggle inline format", error, cx);
+        }
+    }
+
+    fn try_toggle_inline_format(
+        &mut self,
+        kind: crate::pending_format::PendingInlineFormatKind,
+        cx: &mut Context<Self>,
+    ) -> Result<(), RichEditorError> {
+        self.require_mutable("toggle inline format")?;
+        if self.document.read(cx).composition().is_some() {
+            return Err(RichEditorError::CompositionActive);
+        }
+        let selection = self.state.selection;
+        if !selection.is_collapsed() {
+            let command = match kind {
+                crate::pending_format::PendingInlineFormatKind::Bold => {
+                    crate::formatting::FormattingCommand::ToggleBold
+                }
+                crate::pending_format::PendingInlineFormatKind::Italic => {
+                    crate::formatting::FormattingCommand::ToggleItalic
+                }
+                crate::pending_format::PendingInlineFormatKind::Strikethrough => {
+                    crate::formatting::FormattingCommand::ToggleStrikethrough
+                }
+                crate::pending_format::PendingInlineFormatKind::InlineCode => {
+                    crate::formatting::FormattingCommand::ToggleInlineCode
+                }
+            };
+            self.set_pending_inline_format(None, cx);
+            let _ = self.apply_formatting_command(selection, command, cx)?;
+            return Ok(());
+        }
+        let caret = selection.head.offset;
+        let projection = self.require_projection()?;
+        let block_index = projection
+            .block_for_source(caret)
+            .ok_or(RichEditorError::ProjectionPending)?;
+        let block = projection
+            .block(block_index)
+            .ok_or(RichEditorError::ProjectionPending)?;
+        let caret_span = SourceSpan::empty_at(caret);
+        if !block.permits_identity_editing()
+            || !block.visual_map.contains_editable_source_span(caret_span)
+            || crate::virtualization::fallback_for_source_len(block.source_span.len_bytes())
+                .is_some()
+        {
+            return Err(RichEditorError::UnsupportedStructure {
+                operation: "pending inline formatting",
+                source_span: block.source_span,
+            });
+        }
+        let state =
+            match self.state.pending_inline_format {
+                Some(current) => current.toggled(kind, caret).map_err(|_| {
+                    RichEditorError::UnsupportedStructure {
+                        operation: "inline code cannot be combined with Markdown inline formatting",
+                        source_span: caret_span,
+                    }
+                })?,
+                None => Some(crate::pending_format::PendingInlineFormat::new(kind, caret)),
+            };
+        self.set_pending_inline_format(state, cx);
+        self.state.clear_error();
+        Ok(())
+    }
+
+    fn apply_formatting_command(
+        &mut self,
+        selection: Selection,
+        command: crate::formatting::FormattingCommand,
+        cx: &mut Context<Self>,
+    ) -> Result<bool, RichEditorError> {
+        if self.document.read(cx).composition().is_some() {
+            return Err(RichEditorError::CompositionActive);
+        }
+        let parsed = self
+            .parsed
+            .as_ref()
+            .ok_or(RichEditorError::ProjectionPending)?
+            .clone();
+        let snapshot = self.document.read(cx).snapshot();
+        let decision =
+            crate::formatting::FormattingPlanner::plan(&snapshot, &parsed, selection, command);
+        self.apply_formatting_decision(decision, cx)
+    }
+
+    fn apply_formatting_decision(
+        &mut self,
+        decision: crate::formatting::FormattingDecision,
+        cx: &mut Context<Self>,
+    ) -> Result<bool, RichEditorError> {
+        match decision {
+            crate::formatting::FormattingDecision::Applicable(plan) => {
+                let outcome = self.document.update(cx, |document, _| {
+                    crate::input::apply_formatting_plan(document, plan)
+                })?;
+                self.finish_input(outcome, cx)?;
+                Ok(true)
+            }
+            crate::formatting::FormattingDecision::NoOp => Ok(false),
+            crate::formatting::FormattingDecision::RequiresSplit(issue)
+            | crate::formatting::FormattingDecision::AmbiguousMarkers(issue) => {
+                if let Some(source_span) = issue.source_span {
+                    cx.emit(RichEditorEvent::RequestEditInSplit { source_span });
+                }
+                Err(RichEditorError::FormattingRejected(issue))
+            }
+            crate::formatting::FormattingDecision::InvalidSelection(issue) => {
+                Err(RichEditorError::FormattingRejected(issue))
+            }
+        }
+    }
+
+    fn validate_formatting_decision(
+        &mut self,
+        decision: crate::formatting::FormattingDecision,
+        cx: &mut Context<Self>,
+    ) -> Result<(), RichEditorError> {
+        match decision {
+            crate::formatting::FormattingDecision::Applicable(_)
+            | crate::formatting::FormattingDecision::NoOp => Ok(()),
+            crate::formatting::FormattingDecision::RequiresSplit(issue)
+            | crate::formatting::FormattingDecision::AmbiguousMarkers(issue) => {
+                if let Some(source_span) = issue.source_span {
+                    cx.emit(RichEditorEvent::RequestEditInSplit { source_span });
+                }
+                Err(RichEditorError::FormattingRejected(issue))
+            }
+            crate::formatting::FormattingDecision::InvalidSelection(issue) => {
+                Err(RichEditorError::FormattingRejected(issue))
+            }
+        }
+    }
+
+    fn prepare_pending_composition(
+        &mut self,
+        selection: Selection,
+        pending: crate::pending_format::PendingInlineFormat,
+        cx: &mut Context<Self>,
+    ) -> Result<crate::formatting::PendingCompositionTemplate, RichEditorError> {
+        let parsed = self
+            .parsed
+            .as_ref()
+            .ok_or(RichEditorError::ProjectionPending)?;
+        let snapshot = self.document.read(cx).snapshot();
+        match crate::formatting::FormattingPlanner::begin_pending_composition(
+            &snapshot, parsed, selection, pending,
+        ) {
+            crate::formatting::PendingCompositionPreparation::Prepared(template) => Ok(template),
+            crate::formatting::PendingCompositionPreparation::RequiresSplit(issue) => {
+                if let Some(source_span) = issue.source_span {
+                    cx.emit(RichEditorEvent::RequestEditInSplit { source_span });
+                }
+                Err(RichEditorError::FormattingRejected(issue))
+            }
+            crate::formatting::PendingCompositionPreparation::InvalidSelection(issue) => {
+                Err(RichEditorError::FormattingRejected(issue))
+            }
+        }
+    }
+
+    fn verify_pending_composition_template(
+        &self,
+        template: crate::formatting::PendingCompositionTemplate,
+        cx: &App,
+    ) -> Result<(), RichEditorError> {
+        let document = self.document.read(cx);
+        let composition = document
+            .composition()
+            .ok_or(RichInputError::NoActiveComposition)?;
+        if composition.original_range() != template.original_range()
+            || composition.selection_before() != template.selection_before()
+            || composition.revision_started() != template.revision_started()
+            || composition.revision_current() != document.revision()
+        {
+            return Err(RichEditorError::FormattingRejected(
+                crate::formatting::FormattingIssue {
+                    operation: "pending composition format",
+                    reason: "active composition no longer matches its bounded template",
+                    source_span: Some(composition.current_range()),
+                },
+            ));
+        }
+        Ok(())
+    }
+
+    /// Cancels marked text and pending formatting without inserting markers.
+    pub fn cancel_inline_input(&mut self, cx: &mut Context<Self>) {
+        self.set_pending_inline_format(None, cx);
+        if self.document.read(cx).composition().is_none() {
+            self.state.clear_error();
+            return;
+        }
+        let result = (|| {
+            self.require_mutable("cancel inline input")?;
+            let projection = self.require_projection()?.clone();
+            let selection = self.state.selection;
+            let outcome = self.document.update(cx, |document, _| {
+                crate::input::replace_marked(document, &projection, selection, None, "", None)
+            })?;
+            self.finish_input(outcome, cx)
+        })();
+        if let Err(error) = result {
+            self.record_error("cancel inline input", error, cx);
+        }
+    }
+
+    /// Requests the shell's link editor using only exact parsed marker data.
+    pub fn request_link_edit(&mut self, cx: &mut Context<Self>) {
+        let result = (|| {
+            self.require_mutable("edit link")?;
+            if self.document.read(cx).composition().is_some() {
+                return Err(RichEditorError::CompositionActive);
+            }
+            let selection = self.state.selection;
+            let parsed = self
+                .parsed
+                .as_ref()
+                .ok_or(RichEditorError::ProjectionPending)?;
+            let snapshot = self.document.read(cx).snapshot();
+            let existing = match crate::link::describe_link(&snapshot, parsed, selection) {
+                Ok(existing) => existing,
+                Err(_) => {
+                    let source_span = selection.ordered_span();
+                    cx.emit(RichEditorEvent::RequestEditInSplit { source_span });
+                    return Err(RichEditorError::UnsupportedStructure {
+                        operation: "link marker geometry",
+                        source_span,
+                    });
+                }
+            };
+            if selection.is_collapsed() && existing.is_none() {
+                return Err(RichEditorError::UnsupportedStructure {
+                    operation: "new link requires visible selected text",
+                    source_span: selection.ordered_span(),
+                });
+            }
+            cx.emit(RichEditorEvent::RequestLinkEdit {
+                selection,
+                existing,
+            });
+            Ok::<(), RichEditorError>(())
+        })();
+        match result {
+            Ok(()) => self.state.clear_error(),
+            Err(error) => self.record_error("edit link", error, cx),
+        }
+    }
+
+    /// Confirms one link edit against the exact selection and descriptor that
+    /// produced the shell request. Empty destinations are explicit cancel.
+    pub fn confirm_link_edit(
+        &mut self,
+        selection: Selection,
+        existing: Option<&crate::link::LinkEditDescriptor>,
+        destination: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if destination.is_empty() {
+            self.state.clear_error();
+            return true;
+        }
+        let result = (|| {
+            self.require_mutable("confirm link edit")?;
+            if self.state.selection != selection {
+                return Err(RichEditorError::FormattingRejected(
+                    crate::formatting::FormattingIssue {
+                        operation: "confirm link edit",
+                        reason: "link selection changed while the editor was open",
+                        source_span: Some(selection.ordered_span()),
+                    },
+                ));
+            }
+            if self.document.read(cx).composition().is_some() {
+                return Err(RichEditorError::CompositionActive);
+            }
+            let parsed = self
+                .parsed
+                .as_ref()
+                .ok_or(RichEditorError::ProjectionPending)?
+                .clone();
+            let snapshot = self.document.read(cx).snapshot();
+            let current =
+                crate::link::describe_link(&snapshot, &parsed, selection).map_err(|_| {
+                    RichEditorError::UnsupportedStructure {
+                        operation: "link changed or became ambiguous before confirmation",
+                        source_span: selection.ordered_span(),
+                    }
+                })?;
+            if current.as_ref() != existing {
+                return Err(RichEditorError::FormattingRejected(
+                    crate::formatting::FormattingIssue {
+                        operation: "confirm link edit",
+                        reason: "link descriptor is stale",
+                        source_span: Some(selection.ordered_span()),
+                    },
+                ));
+            }
+            let command = match existing {
+                Some(_) => crate::formatting::FormattingCommand::UpdateLinkDestination {
+                    destination: destination.to_owned(),
+                },
+                None => crate::formatting::FormattingCommand::CreateLink {
+                    destination: destination.to_owned(),
+                },
+            };
+            self.set_pending_inline_format(None, cx);
+            let _ = self.apply_formatting_command(selection, command, cx)?;
+            Ok::<(), RichEditorError>(())
+        })();
+        match result {
+            Ok(()) => {
+                self.state.clear_error();
+                true
+            }
+            Err(error) => {
+                self.record_error("confirm link edit", error, cx);
+                false
+            }
+        }
+    }
+
+    /// Removes one exact simple inline link while preserving its label bytes.
+    /// Stale selection or marker geometry fails closed without mutation.
+    pub fn remove_link(
+        &mut self,
+        selection: Selection,
+        existing: &crate::link::LinkEditDescriptor,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let result = (|| {
+            self.require_mutable("remove link")?;
+            if self.state.selection != selection {
+                return Err(RichEditorError::FormattingRejected(
+                    crate::formatting::FormattingIssue {
+                        operation: "remove link",
+                        reason: "link selection changed while the editor was open",
+                        source_span: Some(selection.ordered_span()),
+                    },
+                ));
+            }
+            if self.document.read(cx).composition().is_some() {
+                return Err(RichEditorError::CompositionActive);
+            }
+            let parsed = self
+                .parsed
+                .as_ref()
+                .ok_or(RichEditorError::ProjectionPending)?
+                .clone();
+            let snapshot = self.document.read(cx).snapshot();
+            let current =
+                crate::link::describe_link(&snapshot, &parsed, selection).map_err(|_| {
+                    RichEditorError::UnsupportedStructure {
+                        operation: "link changed or became ambiguous before removal",
+                        source_span: selection.ordered_span(),
+                    }
+                })?;
+            if current.as_ref() != Some(existing) {
+                return Err(RichEditorError::FormattingRejected(
+                    crate::formatting::FormattingIssue {
+                        operation: "remove link",
+                        reason: "link descriptor is stale",
+                        source_span: Some(selection.ordered_span()),
+                    },
+                ));
+            }
+            self.set_pending_inline_format(None, cx);
+            let _ = self.apply_formatting_command(
+                selection,
+                crate::formatting::FormattingCommand::RemoveLink,
+                cx,
+            )?;
+            Ok::<(), RichEditorError>(())
+        })();
+        match result {
+            Ok(()) => {
+                self.state.clear_error();
+                true
+            }
+            Err(error) => {
+                self.record_error("remove link", error, cx);
+                false
+            }
+        }
     }
 
     /// Moves platform focus into the Rich Editor.
@@ -402,6 +835,9 @@ impl RichEditor {
             return Ok(false);
         }
         self.state.selection = selection;
+        if let Some(pending) = self.state.pending_inline_format {
+            self.set_pending_inline_format(pending.retained_for_selection(selection), cx);
+        }
         cx.emit(RichEditorEvent::SelectionChanged { selection });
         cx.emit(RichEditorEvent::RequestRevealSelection);
         cx.notify();
@@ -443,6 +879,51 @@ impl RichEditor {
         self.require_mutable("committed input")?;
         let projection = self.require_projection()?.clone();
         let selection = self.state.selection;
+        if let Some(pending) = self.state.pending_inline_format {
+            if replacement.contains('\r') || replacement.contains('\n') {
+                self.set_pending_inline_format(None, cx);
+            } else if matches!(
+                pending.phase(),
+                crate::pending_format::PendingInlineFormatPhase::Armed { .. }
+            ) {
+                let planned_selection = crate::input::resolve_visual_selection(
+                    self.document.read(cx),
+                    &projection,
+                    requested_visual_utf16,
+                    selection,
+                )?;
+                let _ = self.apply_formatting_command(
+                    planned_selection,
+                    crate::formatting::FormattingCommand::ApplyPending {
+                        pending,
+                        replacement: replacement.to_owned(),
+                        input_kind: crate::formatting::PendingFormatInputKind::Ordinary,
+                    },
+                    cx,
+                )?;
+                return Ok(());
+            } else {
+                let planned_selection = crate::input::resolve_visual_selection(
+                    self.document.read(cx),
+                    &projection,
+                    requested_visual_utf16,
+                    selection,
+                )?;
+                let range = planned_selection.ordered_span();
+                let decision =
+                    crate::formatting::FormattingPlanner::plan_active_pending_replacement(
+                        pending,
+                        range,
+                        range,
+                        planned_selection,
+                        self.document.read(cx).revision(),
+                        replacement,
+                        crate::formatting::PendingFormatInputKind::Ordinary,
+                    );
+                let _ = self.apply_formatting_decision(decision, cx)?;
+                return Ok(());
+            }
+        }
         let outcome = self.document.update(cx, |document, _| {
             crate::input::replace_committed(
                 document,
@@ -517,6 +998,96 @@ impl RichEditor {
         self.require_mutable("marked input")?;
         let projection = self.require_projection()?.clone();
         let selection = self.state.selection;
+        let action = crate::ime::classify_marked_text(
+            self.document.read(cx).composition().is_some(),
+            replacement.is_empty(),
+        );
+        if let Some(pending) = self.state.pending_inline_format.filter(|pending| {
+            matches!(
+                pending.phase(),
+                crate::pending_format::PendingInlineFormatPhase::Active { .. }
+            )
+        }) {
+            let decision = match action {
+                crate::ime::MarkedTextAction::Begin => {
+                    let planned_selection = crate::input::resolve_visual_selection(
+                        self.document.read(cx),
+                        &projection,
+                        requested_visual_utf16.clone(),
+                        selection,
+                    )?;
+                    let range = planned_selection.ordered_span();
+                    Some(
+                        crate::formatting::FormattingPlanner::plan_active_pending_replacement(
+                            pending,
+                            range,
+                            range,
+                            planned_selection,
+                            self.document.read(cx).revision(),
+                            replacement,
+                            crate::formatting::PendingFormatInputKind::CompositionCommit,
+                        ),
+                    )
+                }
+                crate::ime::MarkedTextAction::Update => {
+                    let document = self.document.read(cx);
+                    let composition = document
+                        .composition()
+                        .ok_or(RichInputError::NoActiveComposition)?;
+                    Some(
+                        crate::formatting::FormattingPlanner::plan_active_pending_replacement(
+                            pending,
+                            composition.original_range(),
+                            composition.current_range(),
+                            composition.selection_current(),
+                            composition.revision_current(),
+                            replacement,
+                            crate::formatting::PendingFormatInputKind::CompositionCommit,
+                        ),
+                    )
+                }
+                crate::ime::MarkedTextAction::Cancel | crate::ime::MarkedTextAction::Ignore => None,
+            };
+            if let Some(decision) = decision {
+                self.validate_formatting_decision(decision, cx)?;
+            }
+        }
+        let prepared_template = match action {
+            crate::ime::MarkedTextAction::Begin => {
+                self.pending_composition_template = None;
+                match self.state.pending_inline_format {
+                    Some(pending)
+                        if matches!(
+                            pending.phase(),
+                            crate::pending_format::PendingInlineFormatPhase::Armed { .. }
+                        ) =>
+                    {
+                        Some(self.prepare_pending_composition(selection, pending, cx)?)
+                    }
+                    _ => None,
+                }
+            }
+            crate::ime::MarkedTextAction::Update => {
+                if let Some(template) = self.pending_composition_template {
+                    self.verify_pending_composition_template(template, cx)?;
+                } else if self.state.pending_inline_format.is_some_and(|pending| {
+                    matches!(
+                        pending.phase(),
+                        crate::pending_format::PendingInlineFormatPhase::Armed { .. }
+                    )
+                }) {
+                    return Err(RichEditorError::FormattingRejected(
+                        crate::formatting::FormattingIssue {
+                            operation: "pending composition format",
+                            reason: "active composition has no bounded formatting template",
+                            source_span: Some(selection.ordered_span()),
+                        },
+                    ));
+                }
+                None
+            }
+            crate::ime::MarkedTextAction::Cancel | crate::ime::MarkedTextAction::Ignore => None,
+        };
         let outcome = self.document.update(cx, |document, _| {
             crate::input::replace_marked(
                 document,
@@ -527,7 +1098,17 @@ impl RichEditor {
                 relative_selection_utf16,
             )
         })?;
-        self.finish_input(outcome, cx)
+        if let Some(template) = prepared_template {
+            self.pending_composition_template = Some(template);
+        }
+        self.finish_input(outcome, cx)?;
+        if matches!(
+            action,
+            crate::ime::MarkedTextAction::Cancel | crate::ime::MarkedTextAction::Ignore
+        ) {
+            self.set_pending_inline_format(None, cx);
+        }
+        Ok(())
     }
 
     /// Commits the active composition from `replace_text_in_range`.
@@ -551,6 +1132,129 @@ impl RichEditor {
         self.require_mutable("composition commit")?;
         let projection = self.require_projection()?.clone();
         let selection = self.state.selection;
+        if let Some(template) = self.pending_composition_template {
+            self.verify_pending_composition_template(template, cx)?;
+            let decision = {
+                let document = self.document.read(cx);
+                let composition = document
+                    .composition()
+                    .ok_or(RichInputError::NoActiveComposition)?;
+                template.finalize(
+                    composition.current_range(),
+                    composition.selection_current(),
+                    composition.revision_current(),
+                    replacement,
+                )
+            };
+            let outcome = match decision {
+                crate::formatting::FormattingDecision::Applicable(plan) => {
+                    self.document.update(cx, |document, _| {
+                        crate::input::commit_formatting_composition(document, plan)
+                    })?
+                }
+                crate::formatting::FormattingDecision::NoOp => {
+                    self.document.update(cx, |document, _| {
+                        crate::input::replace_marked(
+                            document,
+                            &projection,
+                            selection,
+                            None,
+                            "",
+                            None,
+                        )
+                    })?
+                }
+                crate::formatting::FormattingDecision::RequiresSplit(issue)
+                | crate::formatting::FormattingDecision::AmbiguousMarkers(issue) => {
+                    if let Some(source_span) = issue.source_span {
+                        cx.emit(RichEditorEvent::RequestEditInSplit { source_span });
+                    }
+                    return Err(RichEditorError::FormattingRejected(issue));
+                }
+                crate::formatting::FormattingDecision::InvalidSelection(issue) => {
+                    return Err(RichEditorError::FormattingRejected(issue));
+                }
+            };
+            self.pending_composition_template = None;
+            self.finish_input(outcome, cx)?;
+            if replacement.is_empty() {
+                self.set_pending_inline_format(None, cx);
+            }
+            return Ok(());
+        }
+
+        if self.state.pending_inline_format.is_some_and(|pending| {
+            matches!(
+                pending.phase(),
+                crate::pending_format::PendingInlineFormatPhase::Armed { .. }
+            )
+        }) {
+            return Err(RichEditorError::FormattingRejected(
+                crate::formatting::FormattingIssue {
+                    operation: "pending composition format",
+                    reason: "active composition has no bounded formatting template",
+                    source_span: Some(selection.ordered_span()),
+                },
+            ));
+        }
+        let active_pending = self.state.pending_inline_format.filter(|pending| {
+            matches!(
+                pending.phase(),
+                crate::pending_format::PendingInlineFormatPhase::Active { .. }
+            )
+        });
+        if let Some(pending) = active_pending {
+            let decision = {
+                let document = self.document.read(cx);
+                let composition = document
+                    .composition()
+                    .ok_or(RichInputError::NoActiveComposition)?;
+                crate::formatting::FormattingPlanner::plan_active_pending_replacement(
+                    pending,
+                    composition.original_range(),
+                    composition.current_range(),
+                    composition.selection_current(),
+                    composition.revision_current(),
+                    replacement,
+                    crate::formatting::PendingFormatInputKind::CompositionCommit,
+                )
+            };
+            let outcome = match decision {
+                crate::formatting::FormattingDecision::Applicable(plan) => {
+                    self.document.update(cx, |document, _| {
+                        crate::input::commit_formatting_composition(document, plan)
+                    })?
+                }
+                crate::formatting::FormattingDecision::NoOp => {
+                    self.document.update(cx, |document, _| {
+                        crate::input::replace_marked(
+                            document,
+                            &projection,
+                            selection,
+                            None,
+                            "",
+                            None,
+                        )
+                    })?
+                }
+                crate::formatting::FormattingDecision::RequiresSplit(issue)
+                | crate::formatting::FormattingDecision::AmbiguousMarkers(issue) => {
+                    if let Some(source_span) = issue.source_span {
+                        cx.emit(RichEditorEvent::RequestEditInSplit { source_span });
+                    }
+                    return Err(RichEditorError::FormattingRejected(issue));
+                }
+                crate::formatting::FormattingDecision::InvalidSelection(issue) => {
+                    return Err(RichEditorError::FormattingRejected(issue));
+                }
+            };
+            self.finish_input(outcome, cx)?;
+            if replacement.is_empty() {
+                self.set_pending_inline_format(None, cx);
+            }
+            return Ok(());
+        }
+
         let outcome = self.document.update(cx, |document, _| {
             crate::input::commit_marked(
                 document,
@@ -618,6 +1322,7 @@ impl RichEditor {
             self.record_error(operation, error, cx);
             return;
         }
+        self.set_pending_inline_format(None, cx);
         let result = self
             .document
             .update(cx, |document, _| crate::input::history(document, direction));
@@ -641,6 +1346,8 @@ impl RichEditor {
             RichInputOutcome::Transaction {
                 edited_before: _,
                 evidence,
+                inline_patch,
+                pending_after,
                 outcome,
             } => {
                 let selection = outcome.selection_after();
@@ -649,12 +1356,20 @@ impl RichEditor {
                 if outcome.is_changed()
                     && let Some(current) = self.projection.take()
                 {
-                    let optimistic = crate::reconciliation::apply_optimistic_edit_with_evidence(
-                        &current,
-                        self.document.read(cx),
-                        evidence,
-                        &outcome,
-                    );
+                    let optimistic = match inline_patch.as_ref() {
+                        Some(patch) => crate::formatting::apply_inline_projection_patch(
+                            &current,
+                            self.document.read(cx),
+                            patch,
+                            &outcome,
+                        ),
+                        None => crate::reconciliation::apply_optimistic_edit_with_evidence(
+                            &current,
+                            self.document.read(cx),
+                            evidence,
+                            &outcome,
+                        ),
+                    };
                     match optimistic {
                         Ok(optimistic) => {
                             self.projection = Some(optimistic.into_projection());
@@ -666,6 +1381,15 @@ impl RichEditor {
                     }
                 }
                 self.state.selection = selection;
+                if inline_patch.as_ref().is_some_and(|patch| {
+                    matches!(
+                        patch.kind(),
+                        crate::formatting::InlineProjectionPatchKind::ActivatePending(_)
+                            | crate::formatting::InlineProjectionPatchKind::ExtendPending(_)
+                    )
+                }) {
+                    self.set_pending_inline_format(pending_after, cx);
+                }
                 self.state.layout_revision = revision;
                 self.state.layouts.clear();
                 self.state.caret_bounds = None;
@@ -851,15 +1575,19 @@ impl RichEditor {
         let block = projection
             .block(block_index)
             .ok_or(RichEditorError::ProjectionPending)?;
-        let range = if !selection.is_collapsed() {
+        let (range, parser_proven_structural) = if !selection.is_collapsed() {
             let range = selection.ordered_span();
-            if !block.visual_map.contains_editable_source_span(range) {
+            if !crate::clipboard::deletion_is_structure_safe(
+                self.document.read(cx),
+                &projection,
+                range,
+            ) {
                 return Err(RichEditorError::UnsupportedStructure {
                     operation: "delete selection",
                     source_span: range,
                 });
             }
-            range
+            (range, false)
         } else {
             let content = effective_content_span(block);
             let caret = selection.head.offset;
@@ -867,12 +1595,15 @@ impl RichEditor {
                 && matches!(block.kind, RichBlockKind::Heading(_))
                 && caret == content.start()
             {
-                block
-                    .heading_prefix_edit_span()
-                    .ok_or(RichEditorError::UnsupportedStructure {
-                        operation: "heading backspace",
-                        source_span: block.source_span,
-                    })?
+                (
+                    block.heading_prefix_edit_span().ok_or(
+                        RichEditorError::UnsupportedStructure {
+                            operation: "heading backspace",
+                            source_span: block.source_span,
+                        },
+                    )?,
+                    true,
+                )
             } else {
                 let fragment = self.document.read(cx).slice_to_string(content)?;
                 let grapheme = if forward {
@@ -881,12 +1612,29 @@ impl RichEditor {
                     crate::cursor::grapheme_before(&fragment, content, caret)
                 };
                 match grapheme {
-                    Ok(Some(range)) => range,
+                    Ok(Some(range)) => (range, false),
                     Ok(None) => return Ok(()),
                     Err(error) => return Err(RichEditorError::Cursor(error)),
                 }
             }
         };
+        if !parser_proven_structural
+            && !crate::clipboard::deletion_is_structure_safe(
+                self.document.read(cx),
+                &projection,
+                range,
+            )
+        {
+            return Err(RichEditorError::UnsupportedStructure {
+                operation: if selection.is_collapsed() {
+                    "delete grapheme"
+                } else {
+                    "delete selection"
+                },
+                source_span: range,
+            });
+        }
+        self.set_pending_inline_format(None, cx);
         self.apply_parser_authorized_edit(&projection, block_index, range, "", EditKind::Rich, cx)
     }
 
@@ -899,6 +1647,7 @@ impl RichEditor {
 
     fn try_insert_newline(&mut self, cx: &mut Context<Self>) -> Result<(), RichEditorError> {
         self.require_mutable("insert newline")?;
+        self.set_pending_inline_format(None, cx);
         let projection = self.require_projection()?.clone();
         let selection = self.state.selection;
         let block_index = projection
@@ -1032,7 +1781,22 @@ impl RichEditor {
         self.require_mutable("cut")?;
         let projection = self.require_projection()?.clone();
         let selection = self.state.selection;
-        let staged = crate::clipboard::stage_cut(self.document.read(cx), &projection, selection)?;
+        let staged =
+            match crate::clipboard::stage_cut(self.document.read(cx), &projection, selection) {
+                Ok(staged) => staged,
+                Err(crate::clipboard::RichClipboardError::CutNotIdentityEditable {
+                    span,
+                    copy,
+                }) => {
+                    let clipboard = crate::clipboard::GpuiClipboard::new(cx);
+                    crate::clipboard::write_staged(&clipboard, &copy)?;
+                    return Err(
+                        crate::clipboard::RichClipboardError::CutNotIdentityEditable { span, copy }
+                            .into(),
+                    );
+                }
+                Err(error) => return Err(error.into()),
+            };
         let Some(staged) = staged else {
             return Ok(());
         };
@@ -1041,6 +1805,7 @@ impl RichEditor {
         let block_index = projection
             .block_for_source(staged.source_span().start())
             .ok_or(RichEditorError::ProjectionPending)?;
+        self.set_pending_inline_format(None, cx);
         self.apply_parser_authorized_edit(
             &projection,
             block_index,
@@ -1065,6 +1830,41 @@ impl RichEditor {
         let Some(text) = text else {
             return Ok(());
         };
+        if let Some(pending) = self.state.pending_inline_format {
+            if text.contains('\r') || text.contains('\n') {
+                self.set_pending_inline_format(None, cx);
+            } else if matches!(
+                pending.phase(),
+                crate::pending_format::PendingInlineFormatPhase::Armed { .. }
+            ) {
+                let selection = self.state.selection;
+                let _ = self.apply_formatting_command(
+                    selection,
+                    crate::formatting::FormattingCommand::ApplyPending {
+                        pending,
+                        replacement: text,
+                        input_kind: crate::formatting::PendingFormatInputKind::Paste,
+                    },
+                    cx,
+                )?;
+                return Ok(());
+            } else {
+                let selection = self.state.selection;
+                let range = selection.ordered_span();
+                let decision =
+                    crate::formatting::FormattingPlanner::plan_active_pending_replacement(
+                        pending,
+                        range,
+                        range,
+                        selection,
+                        self.document.read(cx).revision(),
+                        &text,
+                        crate::formatting::PendingFormatInputKind::Paste,
+                    );
+                let _ = self.apply_formatting_decision(decision, cx)?;
+                return Ok(());
+            }
+        }
         let projection = self.require_projection()?.clone();
         let selection = self.state.selection;
         let outcome = self.document.update(cx, |document, _| {
@@ -1077,7 +1877,8 @@ impl RichEditor {
                 EditKind::Paste,
             )
         })?;
-        self.finish_input(outcome, cx)
+        self.finish_input(outcome, cx)?;
+        Ok(())
     }
 
     pub(crate) fn record_input_handler_error(
@@ -1384,7 +2185,49 @@ impl Render for RichEditor {
                     .on_action(cx.listener(|editor, _: &crate::actions::RichPaste, _, cx| {
                         editor.paste(cx);
                     }))
+                    .on_action(
+                        cx.listener(|editor, _: &crate::actions::RichToggleBold, _, cx| {
+                            editor.toggle_inline_format(
+                                crate::pending_format::PendingInlineFormatKind::Bold,
+                                cx,
+                            );
+                        }),
+                    )
+                    .on_action(cx.listener(
+                        |editor, _: &crate::actions::RichToggleItalic, _, cx| {
+                            editor.toggle_inline_format(
+                                crate::pending_format::PendingInlineFormatKind::Italic,
+                                cx,
+                            );
+                        },
+                    ))
+                    .on_action(cx.listener(
+                        |editor, _: &crate::actions::RichToggleStrikethrough, _, cx| {
+                            editor.toggle_inline_format(
+                                crate::pending_format::PendingInlineFormatKind::Strikethrough,
+                                cx,
+                            );
+                        },
+                    ))
+                    .on_action(cx.listener(
+                        |editor, _: &crate::actions::RichToggleInlineCode, _, cx| {
+                            editor.toggle_inline_format(
+                                crate::pending_format::PendingInlineFormatKind::InlineCode,
+                                cx,
+                            );
+                        },
+                    ))
+                    .on_action(
+                        cx.listener(|editor, _: &crate::actions::RichEditLink, _, cx| {
+                            editor.request_link_edit(cx);
+                        }),
+                    )
             })
+            .on_action(
+                cx.listener(|editor, _: &crate::actions::RichCancel, _, cx| {
+                    editor.cancel_inline_input(cx);
+                }),
+            )
             .on_action(
                 cx.listener(|editor, _: &crate::actions::RichMoveLeft, _, cx| {
                     editor.move_horizontal(false, false, cx);

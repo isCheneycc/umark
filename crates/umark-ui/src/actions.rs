@@ -80,6 +80,8 @@ actions!(
     [
         /// Opens the source-driven Rich Editor development surface.
         ShowRichEditorDevelopment,
+        /// Cancels the Debug Rich Editor's modal link edit surface.
+        CancelRichLinkEdit,
         /// Requests the same native AppKit termination path used by Dock Quit.
         RequestNativeTermination,
     ]
@@ -89,6 +91,9 @@ actions!(
 pub const SHELL_KEY_CONTEXT: &str = "UmarkShell";
 /// Key context installed only while the real workspace tree has focus.
 pub const WORKSPACE_TREE_KEY_CONTEXT: &str = "UmarkWorkspaceTree";
+/// Key context installed only while the Debug Rich Editor link overlay is visible.
+#[cfg(debug_assertions)]
+pub const RICH_LINK_EDIT_KEY_CONTEXT: &str = "UmarkRichLinkEdit";
 
 /// A testable description of one registered shell shortcut.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -177,6 +182,12 @@ pub fn init(cx: &mut App) {
             Some(WORKSPACE_TREE_KEY_CONTEXT),
         ),
     ]);
+    #[cfg(debug_assertions)]
+    cx.bind_keys([KeyBinding::new(
+        "escape",
+        CancelRichLinkEdit,
+        Some(RICH_LINK_EDIT_KEY_CONTEXT),
+    )]);
 }
 
 #[cfg(test)]

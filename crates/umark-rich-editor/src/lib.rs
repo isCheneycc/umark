@@ -16,13 +16,16 @@ pub mod formatting;
 pub mod heading;
 pub mod hit_test;
 pub mod ime;
+pub mod inline_code;
 pub mod input;
 /// GPUI platform-text input bridge.
 pub mod input_handler;
 pub mod input_rules;
 pub mod keymap;
+pub mod link;
 pub mod list;
 pub mod paragraph;
+pub mod pending_format;
 /// Source-aware visual projection.
 pub mod projection;
 /// Exact mappings between visual and source positions.
@@ -43,6 +46,15 @@ pub mod visual_text_index;
 
 pub use editor::{RichEditor, RichEditorError};
 pub use events::RichEditorEvent;
+pub use formatting::{
+    FormattingCommand, FormattingDecision, FormattingPlan, FormattingPlanner,
+    InlineProjectionPatch, PendingCompositionPreparation, PendingCompositionTemplate,
+    PendingFormatInputKind, apply_inline_projection_patch,
+};
+pub use link::LinkEditDescriptor;
+pub use pending_format::{
+    PendingInlineFormat, PendingInlineFormatKind, PendingInlineFormatPhase, PendingInlineFormatSet,
+};
 pub use projection::{RichBlockKind, RichBlockProjection, RichProjection};
 pub use projection_map::{VisualSegment, VisualSegmentKind, VisualSourceMap};
 pub use visual_text_index::{
@@ -54,3 +66,6 @@ mod projection_tests;
 
 #[cfg(test)]
 mod input_tests;
+
+#[cfg(test)]
+mod formatting_tests;

@@ -4,9 +4,12 @@
 //! an immutable staging phase and a later transaction; callers must complete
 //! the single clipboard write before applying deletion.
 
-use umark_document::{DocumentBuffer, Selection, SourceSpan, TransactionError};
+use umark_document::{
+    CharOffset, DocumentBuffer, Selection, SourceSpan, TransactionError, Utf8Offset,
+};
 
-use crate::projection::{ProjectionError, RichProjection};
+use crate::projection::{ProjectionError, RichBlockKind, RichProjection};
+use crate::projection_map::{VisualSegment, VisualSegmentKind, VisualSource};
 
 /// A fallible clipboard writer used to prove cut atomicity in tests.
 pub trait ClipboardWrite {
@@ -58,6 +61,8 @@ pub enum RichClipboardError {
     CutNotIdentityEditable {
         /// Requested canonical source span.
         span: SourceSpan,
+        /// Already staged visible text for the required copy-only fallback.
+        copy: StagedCopy,
     },
     /// The platform clipboard write failed before any source mutation.
     WriteFailed(String),
@@ -72,7 +77,7 @@ impl core::fmt::Display for RichClipboardError {
             Self::CompositionActive => {
                 formatter.write_str("clipboard operation unavailable during composition")
             }
-            Self::CutNotIdentityEditable { span } => {
+            Self::CutNotIdentityEditable { span, .. } => {
                 write!(
                     formatter,
                     "cut range {span:?} is not wholly identity-editable"
@@ -95,6 +100,18 @@ impl From<ProjectionError> for RichClipboardError {
 impl From<TransactionError> for RichClipboardError {
     fn from(error: TransactionError) -> Self {
         Self::Transaction(error)
+    }
+}
+
+impl RichClipboardError {
+    /// Returns marker-free text that must still be copied when structural
+    /// deletion is rejected.
+    #[must_use]
+    pub const fn copy_only_fallback(&self) -> Option<&StagedCopy> {
+        match self {
+            Self::CutNotIdentityEditable { copy, .. } => Some(copy),
+            _ => None,
+        }
     }
 }
 
@@ -168,16 +185,503 @@ pub fn stage_cut(
         return Ok(None);
     };
     let source_span = selection.ordered_span();
-    let editable = projection.blocks().iter().any(|block| {
-        block.permits_identity_editing()
-            && crate::virtualization::fallback_for_source_len(block.source_span.len_bytes())
-                .is_none()
-            && block.visual_map.contains_editable_source_span(source_span)
-    });
-    if !editable {
-        return Err(RichClipboardError::CutNotIdentityEditable { span: source_span });
+    if !deletion_is_structure_safe(document, projection, source_span) {
+        return Err(RichClipboardError::CutNotIdentityEditable {
+            span: source_span,
+            copy,
+        });
     }
     Ok(Some(StagedCut { copy, source_span }))
+}
+
+/// Proves a deletion preserves every inline delimiter boundary in its block.
+///
+/// The range must be one exact editable-identity segment. Marker-adjacent
+/// edges preserve their whitespace/punctuation class, and all other identity
+/// source in the owning block must be free of literal Markdown delimiter
+/// bytes. Parser-proven markers are separate hidden segments and therefore do
+/// not trigger this conservative whole-block gate. This prevents a deletion
+/// from pairing previously literal remote delimiters.
+#[must_use]
+pub(crate) fn deletion_is_structure_safe(
+    document: &DocumentBuffer,
+    projection: &RichProjection,
+    source_span: SourceSpan,
+) -> bool {
+    !source_span.is_empty() && replacement_is_structure_safe(document, projection, source_span, "")
+}
+
+/// Proves one ordinary identity replacement cannot change inline-delimiter
+/// flanking before the next accepted parse.
+///
+/// This is the single pre-mutation guard shared by typing, paste, IME, Delete,
+/// and Cut. Structural commands bypass it only through an exact parser-proven
+/// source span.
+#[must_use]
+pub(crate) fn replacement_is_structure_safe(
+    document: &DocumentBuffer,
+    projection: &RichProjection,
+    source_span: SourceSpan,
+    replacement: &str,
+) -> bool {
+    replacement_is_structure_safe_inner(document, projection, source_span, replacement, true)
+}
+
+pub(crate) fn replacement_is_locally_structure_safe(
+    document: &DocumentBuffer,
+    projection: &RichProjection,
+    source_span: SourceSpan,
+    replacement: &str,
+) -> bool {
+    replacement_is_structure_safe_inner(document, projection, source_span, replacement, false)
+}
+
+fn replacement_is_structure_safe_inner(
+    document: &DocumentBuffer,
+    projection: &RichProjection,
+    source_span: SourceSpan,
+    replacement: &str,
+    require_stable_block_context: bool,
+) -> bool {
+    if source_span.is_empty() {
+        let mut insertion_surfaces = projection.blocks().iter().filter_map(|block| {
+            if !block.permits_identity_editing()
+                || crate::virtualization::fallback_for_source_len(block.source_span.len_bytes())
+                    .is_some()
+            {
+                return None;
+            }
+            block
+                .visual_map
+                .segments()
+                .iter()
+                .enumerate()
+                .find_map(|(index, segment)| {
+                    matches!(
+                        segment.source(),
+                        VisualSource::Anchor(anchor)
+                            if segment.kind() == VisualSegmentKind::EditableIdentity
+                                && anchor.offset == source_span.start()
+                    )
+                    .then_some((block, index))
+                })
+        });
+        if let Some((block, index)) = insertion_surfaces.next() {
+            if insertion_surfaces.next().is_some() {
+                return false;
+            }
+            let segments = block.visual_map.segments();
+            let inline_before = index
+                .checked_sub(1)
+                .and_then(|previous| segments.get(previous))
+                .is_some_and(|segment| is_inline_marker(block, segment));
+            let inline_after = segments
+                .get(index.saturating_add(1))
+                .is_some_and(|segment| is_inline_marker(block, segment));
+            return !inline_before && !inline_after;
+        }
+    }
+    let mut candidates = projection.blocks().iter().filter_map(|block| {
+        if !block.permits_identity_editing()
+            || crate::virtualization::fallback_for_source_len(block.source_span.len_bytes())
+                .is_some()
+        {
+            return None;
+        }
+        block
+            .visual_map
+            .segments()
+            .iter()
+            .enumerate()
+            .find_map(|(index, segment)| {
+                let VisualSource::Span(identity_span) = segment.source() else {
+                    return None;
+                };
+                (segment.kind() == VisualSegmentKind::EditableIdentity
+                    && identity_span.contains_inclusive_end(source_span.start())
+                    && identity_span.contains_inclusive_end(source_span.end()))
+                .then_some((block, index, identity_span))
+            })
+    });
+    let Some((block, index, identity_span)) = candidates.next() else {
+        return false;
+    };
+    if candidates.next().is_some() {
+        return false;
+    }
+    let segments = block.visual_map.segments();
+    let inline_before = index
+        .checked_sub(1)
+        .and_then(|previous| segments.get(previous))
+        .is_some_and(|segment| is_inline_marker(block, segment));
+    let inline_after = segments
+        .get(index.saturating_add(1))
+        .is_some_and(|segment| is_inline_marker(block, segment));
+    if inline_before
+        && source_span.start() == identity_span.start()
+        && !boundary_is_preserved(
+            char_at(document, identity_span.start()),
+            replacement.chars().next().or_else(|| {
+                (source_span.end() < identity_span.end())
+                    .then(|| char_at(document, source_span.end()))
+                    .flatten()
+            }),
+        )
+    {
+        return false;
+    }
+    if inline_after
+        && source_span.end() == identity_span.end()
+        && !boundary_is_preserved(
+            char_before(document, identity_span.end()),
+            replacement.chars().next_back().or_else(|| {
+                (source_span.start() > identity_span.start())
+                    .then(|| char_before(document, source_span.start()))
+                    .flatten()
+            }),
+        )
+    {
+        return false;
+    }
+    if require_stable_block_context
+        && !source_span.is_empty()
+        && source_span.start() == block.source_span.start()
+        && replacement_exposes_line_indentation(document, source_span, replacement)
+    {
+        return false;
+    }
+    source_span.is_empty()
+        || !require_stable_block_context
+        || block_identity_context_is_stable(document, block, source_span)
+}
+
+/// Returns whether the current identity token requires a matching parse after
+/// an otherwise-authorized committed replacement.
+#[must_use]
+pub(crate) fn replacement_context_requires_reparse(
+    document: &DocumentBuffer,
+    projection: &RichProjection,
+    source_span: SourceSpan,
+    replacement: &str,
+) -> bool {
+    let replacement_starts_indent = replacement
+        .chars()
+        .next()
+        .is_some_and(|character| matches!(character, ' ' | '\t'));
+    let line_start = document
+        .utf8_to_line(source_span.start())
+        .and_then(|line| document.line_start_utf8(line));
+    match line_start {
+        Ok(line_start) => {
+            let leading = SourceSpan::try_new(line_start, source_span.start());
+            if leading.is_ok_and(|span| {
+                source_span_is_ascii_indent(document, span)
+                    && (!span.is_empty() || replacement_starts_indent)
+            }) {
+                return true;
+            }
+        }
+        Err(_) => return true,
+    }
+    let mut candidates = projection.blocks().iter().flat_map(|block| {
+        block
+            .visual_map
+            .segments()
+            .iter()
+            .enumerate()
+            .filter_map(move |(index, segment)| {
+                let VisualSource::Span(identity) = segment.source() else {
+                    return None;
+                };
+                (segment.kind() == VisualSegmentKind::EditableIdentity
+                    && identity.contains_inclusive_end(source_span.start())
+                    && identity.contains_inclusive_end(source_span.end()))
+                .then_some((block, index, identity))
+            })
+    });
+    let Some((block, index, identity)) = candidates.next() else {
+        return false;
+    };
+    if candidates.next().is_some() {
+        return true;
+    }
+    let segments = block.visual_map.segments();
+    let mut identity_start = identity.start();
+    let mut left = index;
+    while let Some(previous_index) = left.checked_sub(1) {
+        let Some(previous) = segments.get(previous_index).and_then(identity_segment_span) else {
+            break;
+        };
+        if previous.end() != identity_start {
+            break;
+        }
+        identity_start = previous.start();
+        left = previous_index;
+    }
+    let mut identity_end = identity.end();
+    let mut right = index;
+    while let Some(next) = segments
+        .get(right.saturating_add(1))
+        .and_then(identity_segment_span)
+    {
+        if next.start() != identity_end {
+            break;
+        }
+        identity_end = next.end();
+        right = right.saturating_add(1);
+    }
+    let mut start = source_span.start();
+    while start > identity_start {
+        let Some(previous) = previous_char_start(document, start) else {
+            return true;
+        };
+        let Some(character) = char_at(document, previous) else {
+            return true;
+        };
+        if character.is_whitespace() {
+            break;
+        }
+        start = previous;
+    }
+    let mut end = source_span.end();
+    while end < identity_end {
+        let Some(character) = char_at(document, end) else {
+            return true;
+        };
+        if character.is_whitespace() {
+            break;
+        }
+        let Some(next) = next_char_end(document, end) else {
+            return true;
+        };
+        end = next;
+    }
+    let Ok(token) = SourceSpan::try_new(start, end) else {
+        return true;
+    };
+    let prefix = SourceSpan::try_new(token.start(), source_span.start()).ok();
+    let suffix = SourceSpan::try_new(source_span.end(), token.end()).ok();
+    prefix
+        .into_iter()
+        .chain(suffix)
+        .any(|ambient| source_span_contains_sensitive(document, ambient))
+}
+
+fn source_span_is_ascii_indent(document: &DocumentBuffer, span: SourceSpan) -> bool {
+    let mut cursor = span.start().get();
+    while cursor < span.end().get() {
+        let Ok((chunk, chunk_start)) = document.chunk_at_utf8(Utf8Offset::new(cursor)) else {
+            return false;
+        };
+        let Some(local_start) = cursor.checked_sub(chunk_start.get()) else {
+            return false;
+        };
+        let Some(chunk_end) = chunk_start.get().checked_add(chunk.len()) else {
+            return false;
+        };
+        let source_end = chunk_end.min(span.end().get());
+        let Some(local_end) = source_end.checked_sub(chunk_start.get()) else {
+            return false;
+        };
+        let Some(fragment) = chunk.get(local_start..local_end) else {
+            return false;
+        };
+        if fragment.is_empty() || fragment.bytes().any(|byte| !matches!(byte, b' ' | b'\t')) {
+            return false;
+        }
+        cursor = source_end;
+    }
+    true
+}
+
+fn identity_segment_span(segment: &crate::projection_map::VisualSegment) -> Option<SourceSpan> {
+    match segment.source() {
+        VisualSource::Span(span) if segment.kind() == VisualSegmentKind::EditableIdentity => {
+            Some(span)
+        }
+        VisualSource::Span(_) | VisualSource::Anchor(_) => None,
+    }
+}
+
+fn replacement_exposes_line_indentation(
+    document: &DocumentBuffer,
+    replaced: SourceSpan,
+    replacement: &str,
+) -> bool {
+    replacement
+        .chars()
+        .next()
+        .or_else(|| char_at(document, replaced.end()))
+        .is_some_and(|character| matches!(character, ' ' | '\t'))
+}
+
+fn block_identity_context_is_stable(
+    document: &DocumentBuffer,
+    block: &crate::projection::RichBlockProjection,
+    replaced: SourceSpan,
+) -> bool {
+    block.visual_map.segments().iter().all(|segment| {
+        let VisualSource::Span(span) = segment.source() else {
+            return true;
+        };
+        if segment.kind() != VisualSegmentKind::EditableIdentity {
+            return true;
+        }
+        let before = SourceSpan::try_new(span.start(), span.end().min(replaced.start())).ok();
+        let after = SourceSpan::try_new(span.start().max(replaced.end()), span.end()).ok();
+        before
+            .into_iter()
+            .chain(after)
+            .all(|part| !source_span_contains_sensitive(document, part))
+    })
+}
+
+fn source_span_contains_sensitive(document: &DocumentBuffer, span: SourceSpan) -> bool {
+    let mut cursor = span.start().get();
+    while cursor < span.end().get() {
+        let Ok((chunk, chunk_start)) = document.chunk_at_utf8(Utf8Offset::new(cursor)) else {
+            return true;
+        };
+        let Some(local_start) = cursor.checked_sub(chunk_start.get()) else {
+            return true;
+        };
+        let Some(chunk_end) = chunk_start.get().checked_add(chunk.len()) else {
+            return true;
+        };
+        let source_end = chunk_end.min(span.end().get());
+        let Some(local_end) = source_end.checked_sub(chunk_start.get()) else {
+            return true;
+        };
+        let Some(fragment) = chunk.get(local_start..local_end) else {
+            return true;
+        };
+        if fragment.bytes().any(markdown_literal_byte_is_sensitive) {
+            return true;
+        }
+        if fragment.is_empty() {
+            return true;
+        }
+        cursor = source_end;
+    }
+    false
+}
+
+fn markdown_literal_byte_is_sensitive(byte: u8) -> bool {
+    matches!(
+        byte,
+        b'\\'
+            | b'`'
+            | b'*'
+            | b'_'
+            | b'~'
+            | b'['
+            | b']'
+            | b'('
+            | b')'
+            | b'<'
+            | b'>'
+            | b'!'
+            | b'&'
+            | b';'
+            | b'@'
+            | b'.'
+            | b':'
+            | b'/'
+            | b'|'
+            | b'-'
+            | b'+'
+            | b'='
+            | b'#'
+    )
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum BoundaryClass {
+    Whitespace,
+    AsciiPunctuation,
+    Word,
+    Other,
+}
+
+fn boundary_class(character: Option<char>) -> Option<BoundaryClass> {
+    character.map(|character| {
+        if character.is_whitespace() {
+            BoundaryClass::Whitespace
+        } else if character.is_ascii_punctuation() {
+            BoundaryClass::AsciiPunctuation
+        } else if character.is_alphanumeric() {
+            BoundaryClass::Word
+        } else {
+            BoundaryClass::Other
+        }
+    })
+}
+
+fn boundary_is_preserved(before: Option<char>, after: Option<char>) -> bool {
+    match (boundary_class(before), boundary_class(after)) {
+        (Some(BoundaryClass::Other), _) | (_, Some(BoundaryClass::Other)) => false,
+        (Some(before), Some(after)) => before == after,
+        (None, _) | (_, None) => false,
+    }
+}
+
+fn is_inline_marker(
+    block: &crate::projection::RichBlockProjection,
+    segment: &VisualSegment,
+) -> bool {
+    if segment.kind() != VisualSegmentKind::HiddenMarker {
+        return false;
+    }
+    if segment.marker_kind() == Some(umark_markdown::MarkerKind::HeadingPrefix) {
+        return false;
+    }
+    if matches!(block.kind, RichBlockKind::Heading(_))
+        && block.heading_prefix_edit_span().is_some_and(|prefix| {
+            matches!(
+                segment.source(),
+                VisualSource::Span(span)
+                    if prefix.start() <= span.start() && span.end() <= prefix.end()
+            )
+        })
+    {
+        return false;
+    }
+    true
+}
+
+fn char_at(document: &DocumentBuffer, offset: Utf8Offset) -> Option<char> {
+    let character = document.utf8_to_char(offset).ok()?;
+    if character.get() >= document.len_chars() {
+        return None;
+    }
+    let next = character.get().checked_add(1)?;
+    let end = document.char_to_utf8(CharOffset::new(next)).ok()?;
+    document
+        .slice_to_string(SourceSpan::try_new(offset, end).ok()?)
+        .ok()?
+        .chars()
+        .next()
+}
+
+fn char_before(document: &DocumentBuffer, offset: Utf8Offset) -> Option<char> {
+    let character = document.utf8_to_char(offset).ok()?;
+    let previous = character.get().checked_sub(1)?;
+    char_at(
+        document,
+        document.char_to_utf8(CharOffset::new(previous)).ok()?,
+    )
+}
+
+fn previous_char_start(document: &DocumentBuffer, offset: Utf8Offset) -> Option<Utf8Offset> {
+    let character = document.utf8_to_char(offset).ok()?;
+    let previous = character.get().checked_sub(1)?;
+    document.char_to_utf8(CharOffset::new(previous)).ok()
+}
+
+fn next_char_end(document: &DocumentBuffer, offset: Utf8Offset) -> Option<Utf8Offset> {
+    let character = document.utf8_to_char(offset).ok()?;
+    let next = character.get().checked_add(1)?;
+    document.char_to_utf8(CharOffset::new(next)).ok()
 }
 
 /// Writes a prepared payload once. Cut callers invoke this before applying

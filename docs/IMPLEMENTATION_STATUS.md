@@ -2,31 +2,38 @@
 
 ## Current milestone
 
-M0 — Step 11A: Source-driven Rich Projection, Paragraph, Heading, and Native
-Input — **implementation and final independent automated gate pass;
+M0 — Step 11B: Lossless Inline Markdown Formatting — **implementation,
+adversarial projection gate, and final automated gate pass;
 native/manual interaction evidence remains pending**
 
 ## Outcome
 
-> **Step 11A adds a source-driven Rich Editor over exactly one injected
-> `Entity<DocumentBuffer>`. Typed visual UTF-8/UTF-16 maps preserve exact
-> source boundaries while hiding Markdown markers, Paragraph and conservative
-> ATX H1-H6 surfaces edit through formal document transactions, and the GPUI
-> input bridge handles exact IME callback state, candidate geometry,
-> grapheme-safe movement, pointer selection, clipboard ordering, Undo/Redo,
-> reconciliation, and bounded variable-height virtualization. Unsupported,
-> read-only, and giant structures fail closed to an explicit Split request;
-> no second Rope, parser, full-document materialization, or Rich serialization
-> authority is introduced. The Debug Developer menu now contains a separate
-> Rich Editor demo backed by one analysis session. Native IME/candidate-window
-> interaction remains pending manual verification. The final gate passes 63
-> Rich Editor tests, 187 UI tests, and 901 unit tests plus one doctest across
-> the Workspace, warning-denied Clippy/Rustdoc, locked dependency checks, and
-> FFI F1 (arm64, macOS minos 14.0). A clean public native termination request
-> completed final state flush and Cargo exited 0. Step 11B inline formatting,
-> Step 11C block editing, and Step 11D product-mode integration remain absent.**
+> **Step 11B adds pure, exact-source Bold, Italic, Strike, Inline Code, simple
+> Link, pending-format, IME-commit, and plain-text clipboard operations over the
+> sole injected `Entity<DocumentBuffer>`. Existing marker spelling is retained,
+> every applicable command is one formal history unit, and missing, ambiguous,
+> remote-sibling, or CommonMark-reassociating marker evidence fails closed to
+> Split before mutation. Optimistic projection geometry was adversarially
+> compared with fresh accepted parses across curated, nested, GFM, line-prefix,
+> Link, Code, Pending, IME, and Cut matrices without a remaining mismatch. The
+> whole-block proof is a depth-capped, allocation-free, linear Parsed/Render
+> lockstep traversal plus one marker scan; a 2,000-sibling diagnostic improved
+> from roughly 1,375 ms to 4.66 ms. No second Rope, full Markdown copy, Rich AST
+> serializer, synchronous parse, or duplicate history exists. The final gate
+> passes 133 Rich Editor tests, 191 UI tests, and 975 unit tests plus one doctest
+> across the Workspace, warning-denied Clippy/Rustdoc, locked dependency and
+> crate-graph checks, and FFI F1 (arm64, macOS minos 14.0). Native visual,
+> Chinese IME, candidate-window, and pointer interaction remain pending manual
+> verification. Step 11C block editing and Step 11D product-mode integration
+> remain absent.**
 
 The prior milestone results remain accepted:
+
+- Step 11A provides the source-driven Rich projection, exact virtual
+  UTF-8/UTF-16 mapping, Paragraph and ATX H1-H6 editing, native input/IME
+  bridge, grapheme-safe selection, optimistic reconciliation, and bounded
+  virtualization over one document entity. Its accepted handoff remains
+  `docs/STEP_11A_HANDOFF.md`.
 
 > **Step 10E adds renderer-neutral background New Markdown File, New Folder,
 > Rename, and Move jobs with native path identity, strict Workspace containment,
@@ -190,6 +197,8 @@ verification** per the handoff.
 
 ## Baseline and locked environment
 
+- Step 11B baseline: `c319cd72d5dbd1db90b69bab0e56d807c13e5a8c`.
+- Baseline subject: `feat(rich-editor): add paragraph and heading editing`.
 - Step 11A baseline: `dc3c6d15612da4b69b32be8aa0fb9a25b71505bf`.
 - Baseline subject: `feat(workspace): add file operations and Finder integration`.
 - Step 10E baseline: `b4a0c4331a5734ace92c35abe5058c5dfb0ee8ee`.
@@ -1340,12 +1349,12 @@ Step 10C commit is checked out.
 
 ## Remaining scope boundary
 
-Step 11A adds the source-driven Rich Editor projection, paragraph and
-conservative ATX-heading editing, native input/IME geometry, viewport planning,
-and a Debug-only development surface. It does not add inline formatting,
-inline code or link editing, lists, quotes, code blocks, tables, image editing,
-formal product Edit mode, Preview/Split integration, or Rich Editor file
-lifecycle. Those remain sequenced work for Steps 11B through 11D.
+Step 11B adds lossless inline formatting, simple Link editing, pending format,
+plain-text clipboard behavior, and conservative marker-topology proof over the
+Step 11A Rich Editor. It does not yet add lists, tasks, quotes, fenced-code
+editing, tables, raw/image fallbacks, formal product Edit mode, Preview/Split
+integration, or Rich Editor file lifecycle. Those remain sequenced work for
+Steps 11C and 11D.
 
 Workspace Restore V1 intentionally rejects non-UTF-8 paths during JSON
 serialization rather than writing lossy identity. Literal Dock-menu and full
@@ -1355,7 +1364,7 @@ Step 10C native watcher/conflict flows retain their recorded manual status.
 Earlier editor, parser, document, and disk limitations remain as recorded in
 their handoffs.
 
-**Steps 10A through 10E have accepted independent commits. Step 11A's complete
-implementation and automated acceptance evidence are recorded in
-`docs/STEP_11A_HANDOFF.md`; its accepted commit is resolved through the
-documented Git query. Step 11B is the next allowed scope.**
+**Steps 10A through 10E and Step 11A have accepted independent commits. Step
+11B's complete implementation and automated acceptance evidence are recorded
+in `docs/STEP_11B_HANDOFF.md`; its accepted commit is resolved through the
+documented Git query. Step 11C is the next allowed scope.**

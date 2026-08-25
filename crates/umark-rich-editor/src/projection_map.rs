@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use umark_document::{
     AnchorBias, AnchorTransform, AnchorTransformError, DocumentBuffer, DocumentError, SourceSpan,
-    TextAnchor, Utf8Offset, Utf16Offset,
+    TextAnchor, TextEdit, Utf8Offset, Utf16Offset,
 };
 use umark_markdown::MarkerKind;
 
@@ -42,6 +42,23 @@ enum SegmentText {
     SourceSlice,
     Owned(Arc<str>),
     Empty,
+}
+
+/// How a bounded formatting replacement appears before the parser catches up.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ReplacementVisualKind {
+    /// Canonical replacement bytes remain visible and editable.
+    Identity,
+    /// Proven Markdown delimiters remain in source but are hidden.
+    Hidden,
+}
+
+/// One ordered byte subrange of a replacement with exact visual behavior.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct ReplacementVisualPart {
+    pub(crate) start: usize,
+    pub(crate) end: usize,
+    pub(crate) kind: ReplacementVisualKind,
 }
 
 /// One exact, non-overlapping segment in a block's virtual text.
@@ -320,6 +337,352 @@ impl VisualSourceMap {
         Ok(transformed)
     }
 
+    /// Rebuilds only this block-local map from exact transaction and planner
+    /// evidence. No Markdown bytes are interpreted here.
+    pub(crate) fn apply_inline_replacements(
+        &self,
+        document: &DocumentBuffer,
+        transform: &AnchorTransform,
+        edits: &[TextEdit],
+        replacement_parts: &[Box<[ReplacementVisualPart]>],
+    ) -> Result<Self, VisualMapError> {
+        if edits.len() != replacement_parts.len() {
+            return Err(VisualMapError::InvalidSegmentSource);
+        }
+        let mut builder = VisualSourceMapBuilder::new();
+        let mut consumed = vec![false; edits.len()];
+        let mut separator = None;
+        for segment in &self.segments {
+            if segment.kind == VisualSegmentKind::BlockSeparator {
+                separator = Some(segment.clone());
+                continue;
+            }
+            match segment.source {
+                VisualSource::Span(span) => {
+                    append_patched_span_segment(
+                        &mut builder,
+                        document,
+                        transform,
+                        segment,
+                        span,
+                        edits,
+                        replacement_parts,
+                        &mut consumed,
+                    )?;
+                }
+                VisualSource::Anchor(anchor) => {
+                    let mut replaced_anchor = false;
+                    for (index, edit) in edits.iter().enumerate() {
+                        if !consumed[index]
+                            && edit.range().is_empty()
+                            && edit.range().start() == anchor.offset
+                        {
+                            append_replacement(
+                                &mut builder,
+                                document,
+                                transform,
+                                edit,
+                                &replacement_parts[index],
+                            )?;
+                            consumed[index] = true;
+                            replaced_anchor = true;
+                        }
+                    }
+                    if !replaced_anchor {
+                        let transformed = transform.transform_anchor(anchor)?;
+                        append_segment(
+                            &mut builder,
+                            document,
+                            segment,
+                            VisualSource::Anchor(transformed),
+                        )?;
+                    }
+                }
+            }
+        }
+        for (index, edit) in edits.iter().enumerate() {
+            if consumed[index] {
+                continue;
+            }
+            append_replacement(
+                &mut builder,
+                document,
+                transform,
+                edit,
+                &replacement_parts[index],
+            )?;
+            consumed[index] = true;
+        }
+        if let Some(separator) = separator {
+            let source = match separator.source {
+                VisualSource::Anchor(anchor) => {
+                    VisualSource::Anchor(transform.transform_anchor(anchor)?)
+                }
+                VisualSource::Span(_) => return Err(VisualMapError::InvalidSegmentSource),
+            };
+            append_segment(&mut builder, document, &separator, source)?;
+        }
+        Ok(builder.finish())
+    }
+
+    /// Replaces one complete post-transaction semantic source region with a
+    /// source-backed identity segment.
+    ///
+    /// Inline-code removal uses this only after exact parser markers have been
+    /// deleted. The complete former code content then becomes literal Rich
+    /// text, including any source spaces that CommonMark omitted semantically.
+    pub(crate) fn replace_complete_source_with_identity(
+        &self,
+        document: &DocumentBuffer,
+        source_span: SourceSpan,
+    ) -> Result<Self, VisualMapError> {
+        if source_span.is_empty() {
+            return Err(VisualMapError::InvalidSegmentSource);
+        }
+        let mut builder = VisualSourceMapBuilder::new();
+        let mut inserted = false;
+        for segment in &self.segments {
+            match segment.source {
+                VisualSource::Span(span)
+                    if segment.kind == VisualSegmentKind::EditableIdentity
+                        && span.start() <= source_span.start()
+                        && source_span.end() <= span.end() =>
+                {
+                    append_segment(&mut builder, document, segment, segment.source)?;
+                    inserted = true;
+                }
+                VisualSource::Span(span)
+                    if span.end() <= source_span.start() || span.start() >= source_span.end() =>
+                {
+                    append_segment(&mut builder, document, segment, segment.source)?;
+                }
+                VisualSource::Span(span)
+                    if source_span.start() <= span.start() && span.end() <= source_span.end() =>
+                {
+                    if !inserted {
+                        let _ = builder.push_source(
+                            document,
+                            source_span,
+                            VisualSegmentKind::EditableIdentity,
+                        )?;
+                        inserted = true;
+                    }
+                }
+                VisualSource::Span(_) => return Err(VisualMapError::InvalidSegmentSource),
+                VisualSource::Anchor(anchor)
+                    if source_span.contains_inclusive_end(anchor.offset)
+                        && segment.kind != VisualSegmentKind::BlockSeparator =>
+                {
+                    return Err(VisualMapError::InvalidSegmentSource);
+                }
+                VisualSource::Anchor(_) => {
+                    append_segment(&mut builder, document, segment, segment.source)?;
+                }
+            }
+        }
+        if !inserted {
+            return Err(VisualMapError::InvalidSegmentSource);
+        }
+        Ok(builder.finish())
+    }
+
+    /// Repartitions the two exact three-asterisk delimiter runs produced when
+    /// emphasis is added around an existing equal-range strong span.
+    ///
+    /// CommonMark assigns the opening run as `*` + `**` and the closing run as
+    /// `**` + `*`, regardless of which command produced the combined run. The
+    /// optimistic replacement path otherwise preserves the old two-byte
+    /// marker beside the newly inserted one-byte marker, which reverses that
+    /// parser-owned geometry. This helper changes only the two bounded hidden
+    /// runs proven by the caller and leaves every visible segment untouched.
+    pub(crate) fn repartition_equal_range_asterisk_markers(
+        &self,
+        document: &DocumentBuffer,
+        opening_inserted: SourceSpan,
+        closing_inserted: SourceSpan,
+    ) -> Result<Self, VisualMapError> {
+        let Some(opening_new) = self.hidden_segment_index(opening_inserted) else {
+            return Ok(self.clone());
+        };
+        let Some(opening_old) = opening_new.checked_sub(1) else {
+            return Ok(self.clone());
+        };
+        let Some(closing_new) = self.hidden_segment_index(closing_inserted) else {
+            return Ok(self.clone());
+        };
+        let Some(closing_old) = closing_new.checked_add(1) else {
+            return Ok(self.clone());
+        };
+        let Some(opening_old_span) = self.hidden_source_span(opening_old) else {
+            return Ok(self.clone());
+        };
+        let Some(closing_old_span) = self.hidden_source_span(closing_old) else {
+            return Ok(self.clone());
+        };
+        if opening_old_span.end() != opening_inserted.start()
+            || opening_old_span.len_bytes() != 2
+            || opening_inserted.len_bytes() != 1
+            || closing_inserted.end() != closing_old_span.start()
+            || closing_inserted.len_bytes() != 1
+            || closing_old_span.len_bytes() != 2
+        {
+            return Ok(self.clone());
+        }
+        let opening = SourceSpan::try_new(opening_old_span.start(), opening_inserted.end())?;
+        let closing = SourceSpan::try_new(closing_inserted.start(), closing_old_span.end())?;
+        if document.slice_to_string(opening)? != "***"
+            || document.slice_to_string(closing)? != "***"
+        {
+            return Ok(self.clone());
+        }
+
+        let opening_split = Utf8Offset::new(opening.start().get().checked_add(1).ok_or(
+            VisualMapError::LengthOverflow {
+                coordinate: "UTF-8",
+            },
+        )?);
+        let closing_split = Utf8Offset::new(closing.start().get().checked_add(2).ok_or(
+            VisualMapError::LengthOverflow {
+                coordinate: "UTF-8",
+            },
+        )?);
+        let mut builder = VisualSourceMapBuilder::new();
+        for (index, segment) in self.segments.iter().enumerate() {
+            if index == opening_old {
+                builder.push_hidden(SourceSpan::try_new(opening.start(), opening_split)?)?;
+                builder.push_hidden(SourceSpan::try_new(opening_split, opening.end())?)?;
+            } else if index == opening_new || index == closing_old {
+                continue;
+            } else if index == closing_new {
+                builder.push_hidden(SourceSpan::try_new(closing.start(), closing_split)?)?;
+                builder.push_hidden(SourceSpan::try_new(closing_split, closing.end())?)?;
+            } else {
+                append_segment(&mut builder, document, segment, segment.source)?;
+            }
+        }
+        Ok(builder.finish())
+    }
+
+    /// Coalesces only adjacent, source-contiguous untyped hidden syntax.
+    ///
+    /// Destination replacement can split one parser-owned hidden link suffix
+    /// into preserved punctuation, replacement bytes, and closing punctuation.
+    /// The accepted parse represents that same suffix as one segment. Typed
+    /// block markers and deliberately split inline-format markers are retained.
+    pub(crate) fn coalesce_untyped_hidden_source_within(
+        &self,
+        document: &DocumentBuffer,
+        scope: SourceSpan,
+    ) -> Result<Self, VisualMapError> {
+        let mut builder = VisualSourceMapBuilder::new();
+        let mut index = 0usize;
+        while let Some(segment) = self.segments.get(index) {
+            let VisualSource::Span(mut combined) = segment.source else {
+                append_segment(&mut builder, document, segment, segment.source)?;
+                index = index.saturating_add(1);
+                continue;
+            };
+            if segment.kind != VisualSegmentKind::HiddenMarker
+                || segment.marker_kind.is_some()
+                || scope.start() > combined.start()
+                || combined.end() > scope.end()
+            {
+                append_segment(&mut builder, document, segment, segment.source)?;
+                index = index.saturating_add(1);
+                continue;
+            }
+            let mut next_index = index.saturating_add(1);
+            while let Some(next) = self.segments.get(next_index) {
+                let VisualSource::Span(next_span) = next.source else {
+                    break;
+                };
+                if next.kind != VisualSegmentKind::HiddenMarker
+                    || next.marker_kind.is_some()
+                    || combined.end() != next_span.start()
+                    || scope.start() > next_span.start()
+                    || next_span.end() > scope.end()
+                {
+                    break;
+                }
+                combined = SourceSpan::try_new(combined.start(), next_span.end())?;
+                next_index = next_index.saturating_add(1);
+            }
+            builder.push_hidden(combined)?;
+            index = next_index;
+        }
+        Ok(builder.finish())
+    }
+
+    fn hidden_segment_index(&self, requested: SourceSpan) -> Option<usize> {
+        self.segments.iter().position(|segment| {
+            segment.kind == VisualSegmentKind::HiddenMarker
+                && segment.source == VisualSource::Span(requested)
+        })
+    }
+
+    fn hidden_source_span(&self, index: usize) -> Option<SourceSpan> {
+        self.segments.get(index).and_then(|segment| {
+            (segment.kind == VisualSegmentKind::HiddenMarker)
+                .then_some(segment.source)
+                .and_then(|source| match source {
+                    VisualSource::Span(span) => Some(span),
+                    VisualSource::Anchor(_) => None,
+                })
+        })
+    }
+
+    /// Maps an exact pre-transaction source boundary without reading text.
+    pub(crate) fn source_boundary_to_visual_utf8(
+        &self,
+        offset: Utf8Offset,
+        bias: AnchorBias,
+    ) -> Option<VisualUtf8Offset> {
+        let mut candidate = None;
+        for segment in &self.segments {
+            match segment.source {
+                VisualSource::Span(span) if span.contains_inclusive_end(offset) => {
+                    let mapped = match segment.kind {
+                        VisualSegmentKind::EditableIdentity
+                        | VisualSegmentKind::SyntheticReadOnly => VisualUtf8Offset::new(
+                            segment
+                                .visual_utf8
+                                .start()
+                                .get()
+                                .checked_add(offset.get().checked_sub(span.start().get())?)?,
+                        ),
+                        VisualSegmentKind::AtomicSemantic => {
+                            if offset == span.start() || bias == AnchorBias::Before {
+                                segment.visual_utf8.start()
+                            } else {
+                                segment.visual_utf8.end()
+                            }
+                        }
+                        VisualSegmentKind::HiddenMarker => match bias {
+                            AnchorBias::Before => segment.visual_utf8.start(),
+                            AnchorBias::After => segment.visual_utf8.end(),
+                        },
+                        VisualSegmentKind::BlockSeparator => continue,
+                    };
+                    candidate = Some(mapped);
+                    if bias == AnchorBias::Before {
+                        return candidate;
+                    }
+                }
+                VisualSource::Anchor(anchor) if anchor.offset == offset => {
+                    candidate = Some(match bias {
+                        AnchorBias::Before => segment.visual_utf8.start(),
+                        AnchorBias::After => segment.visual_utf8.end(),
+                    });
+                    if bias == AnchorBias::Before {
+                        return candidate;
+                    }
+                }
+                VisualSource::Span(_) | VisualSource::Anchor(_) => {}
+            }
+        }
+        candidate
+    }
+
     pub(crate) fn append_block_separator(
         &mut self,
         anchor: TextAnchor,
@@ -336,6 +699,170 @@ impl VisualSourceMap {
         *self = builder.finish();
         Ok(())
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_patched_span_segment(
+    builder: &mut VisualSourceMapBuilder,
+    document: &DocumentBuffer,
+    transform: &AnchorTransform,
+    segment: &VisualSegment,
+    span: SourceSpan,
+    edits: &[TextEdit],
+    replacement_parts: &[Box<[ReplacementVisualPart]>],
+    consumed: &mut [bool],
+) -> Result<(), VisualMapError> {
+    let mut cursor = span.start();
+    for (index, edit) in edits.iter().enumerate() {
+        if consumed[index]
+            || edit.range().start() < span.start()
+            || edit.range().start() > span.end()
+            || edit.range().end() > span.end()
+        {
+            continue;
+        }
+        if cursor < edit.range().start() {
+            append_preserved_source(
+                builder,
+                document,
+                transform,
+                segment,
+                SourceSpan::try_new(cursor, edit.range().start())?,
+            )?;
+        }
+        append_replacement(
+            builder,
+            document,
+            transform,
+            edit,
+            &replacement_parts[index],
+        )?;
+        cursor = edit.range().end();
+        consumed[index] = true;
+    }
+    if cursor < span.end() {
+        append_preserved_source(
+            builder,
+            document,
+            transform,
+            segment,
+            SourceSpan::try_new(cursor, span.end())?,
+        )?;
+    } else if cursor == span.start() && span.is_empty() && !consumed.iter().any(|value| *value) {
+        append_preserved_source(builder, document, transform, segment, span)?;
+    }
+    Ok(())
+}
+
+fn append_preserved_source(
+    builder: &mut VisualSourceMapBuilder,
+    document: &DocumentBuffer,
+    transform: &AnchorTransform,
+    segment: &VisualSegment,
+    span: SourceSpan,
+) -> Result<(), VisualMapError> {
+    if span.is_empty() {
+        return Ok(());
+    }
+    let start = transform
+        .transform_anchor(TextAnchor::after(span.start()))?
+        .offset;
+    let end = transform
+        .transform_anchor(TextAnchor::before(span.end()))?
+        .offset;
+    if start >= end {
+        return Ok(());
+    }
+    if matches!(segment.text, SegmentText::Owned(_)) {
+        let original = match segment.source {
+            VisualSource::Span(original) => original,
+            VisualSource::Anchor(_) => return Err(VisualMapError::InvalidSegmentSource),
+        };
+        if span != original {
+            let _ = builder.push_source(
+                document,
+                SourceSpan::try_new(start, end)?,
+                VisualSegmentKind::EditableIdentity,
+            )?;
+            return Ok(());
+        }
+    }
+    append_segment(
+        builder,
+        document,
+        segment,
+        VisualSource::Span(SourceSpan::try_new(start, end)?),
+    )
+}
+
+fn append_replacement(
+    builder: &mut VisualSourceMapBuilder,
+    document: &DocumentBuffer,
+    transform: &AnchorTransform,
+    edit: &TextEdit,
+    parts: &[ReplacementVisualPart],
+) -> Result<(), VisualMapError> {
+    let replacement_start = transform
+        .transform_anchor(TextAnchor::before(edit.range().start()))?
+        .offset;
+    let mut cursor = 0usize;
+    for part in parts {
+        if part.start != cursor || part.start > part.end || part.end > edit.replacement_len_bytes()
+        {
+            return Err(VisualMapError::InvalidSegmentSource);
+        }
+        let start = replacement_start.get().checked_add(part.start).ok_or(
+            VisualMapError::LengthOverflow {
+                coordinate: "UTF-8",
+            },
+        )?;
+        let end = replacement_start.get().checked_add(part.end).ok_or(
+            VisualMapError::LengthOverflow {
+                coordinate: "UTF-8",
+            },
+        )?;
+        let span = SourceSpan::try_new(Utf8Offset::new(start), Utf8Offset::new(end))?;
+        match part.kind {
+            ReplacementVisualKind::Identity => {
+                if span.is_empty() {
+                    builder.push_empty_identity(TextAnchor::after(span.start()));
+                } else {
+                    let _ =
+                        builder.push_source(document, span, VisualSegmentKind::EditableIdentity)?;
+                }
+            }
+            ReplacementVisualKind::Hidden => builder.push_hidden(span)?,
+        }
+        cursor = part.end;
+    }
+    if cursor != edit.replacement_len_bytes() {
+        return Err(VisualMapError::InvalidSegmentSource);
+    }
+    Ok(())
+}
+
+fn append_segment(
+    builder: &mut VisualSourceMapBuilder,
+    document: &DocumentBuffer,
+    segment: &VisualSegment,
+    source: VisualSource,
+) -> Result<(), VisualMapError> {
+    match (&segment.text, source, segment.kind) {
+        (SegmentText::SourceSlice, VisualSource::Span(span), kind) => {
+            let _ = builder.push_source(document, span, kind)?;
+        }
+        (SegmentText::Owned(text), source, kind) => {
+            let _ = builder.push_owned(source, kind, text)?;
+        }
+        (SegmentText::Empty, VisualSource::Span(span), VisualSegmentKind::HiddenMarker) => {
+            builder.push_hidden_with_marker(span, segment.marker_kind)?;
+        }
+        (SegmentText::Empty, VisualSource::Anchor(anchor), VisualSegmentKind::EditableIdentity) => {
+            builder.push_empty_identity(anchor);
+        }
+        _ => return Err(VisualMapError::InvalidSegmentSource),
+    }
+    Ok(())
 }
 
 pub(crate) struct VisualSourceMapBuilder {
@@ -383,6 +910,44 @@ impl VisualSourceMapBuilder {
         document.utf8_to_char(span.end())?;
         let start_utf16 = document.utf8_to_utf16(span.start())?.get();
         let end_utf16 = document.utf8_to_utf16(span.end())?.get();
+        if kind == VisualSegmentKind::EditableIdentity
+            && !span.is_empty()
+            && let Some(previous) = self.segments.last_mut()
+            && previous.kind == VisualSegmentKind::EditableIdentity
+            && previous.text == SegmentText::SourceSlice
+            && let VisualSource::Span(previous_span) = previous.source
+            && previous_span.end() == span.start()
+        {
+            let appended_start = self.utf8_cursor;
+            let utf8_end = self.utf8_cursor.checked_add(span.len_bytes()).ok_or(
+                VisualMapError::LengthOverflow {
+                    coordinate: "UTF-8",
+                },
+            )?;
+            let utf16_end = self
+                .utf16_cursor
+                .checked_add(end_utf16 - start_utf16)
+                .ok_or(VisualMapError::LengthOverflow {
+                    coordinate: "UTF-16",
+                })?;
+            previous.source =
+                VisualSource::Span(SourceSpan::try_new(previous_span.start(), span.end())?);
+            previous.visual_utf8 = VisualRange::try_new(
+                previous.visual_utf8.start(),
+                VisualUtf8Offset::new(utf8_end),
+            )?;
+            previous.visual_utf16 = VisualRange::try_new(
+                previous.visual_utf16.start(),
+                VisualUtf16Offset::new(utf16_end),
+            )?;
+            self.utf8_cursor = utf8_end;
+            self.utf16_cursor = utf16_end;
+            return VisualRange::try_new(
+                VisualUtf8Offset::new(appended_start),
+                VisualUtf8Offset::new(utf8_end),
+            )
+            .map_err(VisualMapError::from);
+        }
         self.push(
             VisualSource::Span(span),
             kind,

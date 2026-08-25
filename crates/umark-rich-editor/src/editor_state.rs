@@ -90,6 +90,8 @@ pub struct RichEditorState {
     pub theme: UmarkTheme,
     /// Whether all mutation callbacks fail closed.
     pub read_only: bool,
+    /// Collapsed-caret inline format waiting for or extending committed text.
+    pub pending_inline_format: Option<crate::pending_format::PendingInlineFormat>,
     /// Projection cannot accept structure-sensitive edits until a matching
     /// committed parse arrives.
     pub pending_reparse: bool,
@@ -119,6 +121,7 @@ impl RichEditorState {
             focus_handle,
             theme,
             read_only: false,
+            pending_inline_format: None,
             pending_reparse: true,
             scroll_y: Pixels::ZERO,
             viewport_bounds: None,

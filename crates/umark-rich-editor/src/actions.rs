@@ -35,6 +35,18 @@ actions!(
         RichCut,
         /// Paste plain text into the editable selection.
         RichPaste,
+        /// Toggle strong emphasis or arm it at a collapsed caret.
+        RichToggleBold,
+        /// Toggle emphasis or arm it at a collapsed caret.
+        RichToggleItalic,
+        /// Toggle strikethrough or arm it at a collapsed caret.
+        RichToggleStrikethrough,
+        /// Toggle inline code or arm it at a collapsed caret.
+        RichToggleInlineCode,
+        /// Request creation or editing of an inline link.
+        RichEditLink,
+        /// Cancel active composition or pending inline formatting.
+        RichCancel,
         /// Ask the shell to reveal unsupported syntax in Split mode.
         RichEditInSplit,
     ]
@@ -59,6 +71,10 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("cmd-c", RichCopy, Some(KEY_CONTEXT)),
         KeyBinding::new("cmd-x", RichCut, Some(KEY_CONTEXT)),
         KeyBinding::new("cmd-v", RichPaste, Some(KEY_CONTEXT)),
+        KeyBinding::new("cmd-b", RichToggleBold, Some(KEY_CONTEXT)),
+        KeyBinding::new("cmd-i", RichToggleItalic, Some(KEY_CONTEXT)),
+        KeyBinding::new("cmd-k", RichEditLink, Some(KEY_CONTEXT)),
+        KeyBinding::new("escape", RichCancel, Some(KEY_CONTEXT)),
         KeyBinding::new("cmd-alt-enter", RichEditInSplit, Some(KEY_CONTEXT)),
     ]);
 }

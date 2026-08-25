@@ -1,4 +1,4 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 use umark_document::{
     AnchorBias, DocumentBuffer, DocumentMetadata, EditKind, HistoryDirection, LineEnding,
@@ -6,7 +6,14 @@ use umark_document::{
 };
 use umark_markdown::{MarkdownOptions, ParsedDocument, parse_snapshot};
 
+use crate::formatting::{
+    FormattingCommand, FormattingDecision, FormattingPlanner, PendingCompositionPreparation,
+    PendingFormatInputKind, apply_inline_projection_patch,
+};
 use crate::input::{RichInputError, RichInputOutcome};
+use crate::pending_format::{
+    PendingInlineFormat, PendingInlineFormatKind, PendingInlineFormatPhase,
+};
 use crate::projection::{RichBlockKind, RichProjection};
 use crate::reconciliation::{
     OptimisticProjectionOutcome, apply_heading_trigger, apply_optimistic_edit,
@@ -42,7 +49,7 @@ fn transaction_parts(
             edited_before,
             outcome,
             ..
-        } => (edited_before, outcome),
+        } => (edited_before, *outcome),
         other => panic!("expected transaction outcome, got {other:?}"),
     }
 }
@@ -63,6 +70,54 @@ fn apply_platform_outcome(
     }
 }
 
+fn formatting_plan(decision: FormattingDecision) -> crate::formatting::FormattingPlan {
+    match decision {
+        FormattingDecision::Applicable(plan) => plan,
+        other => panic!("expected applicable formatting plan, got {other:?}"),
+    }
+}
+
+fn apply_rich_input_outcome(
+    projection: &RichProjection,
+    document: &DocumentBuffer,
+    outcome: RichInputOutcome,
+) -> (RichProjection, Selection, Option<PendingInlineFormat>) {
+    let RichInputOutcome::Transaction {
+        evidence,
+        inline_patch,
+        pending_after,
+        outcome,
+        ..
+    } = outcome
+    else {
+        panic!("expected rich transaction outcome")
+    };
+    let selection = outcome.selection_after();
+    let optimistic = match inline_patch {
+        Some(patch) => apply_inline_projection_patch(projection, document, &patch, &outcome),
+        None => apply_optimistic_edit_with_evidence(projection, document, evidence, &outcome),
+    };
+    let projection = match optimistic {
+        Ok(value) => value.into_projection(),
+        Err(error) => panic!("rich optimistic outcome: {error}"),
+    };
+    (projection, selection, pending_after)
+}
+
+fn projected_text(projection: &RichProjection, document: &DocumentBuffer) -> String {
+    let range = match crate::visual_text_index::VisualRange::try_new(
+        crate::visual_text_index::VisualUtf16Offset::new(0),
+        projection.visual_index().len_utf16(),
+    ) {
+        Ok(range) => range,
+        Err(error) => panic!("test visual range: {error}"),
+    };
+    match projection.text_for_visual_utf16_range(document, range) {
+        Ok(text) => text,
+        Err(error) => panic!("test projected text: {error}"),
+    }
+}
+
 #[test]
 fn platform_bridge_uses_visual_utf16_not_source_bytes() {
     let mut document = DocumentBuffer::from_text("A😀中");
@@ -77,6 +132,74 @@ fn platform_bridge_uses_visual_utf16_not_source_bytes() {
     );
     assert!(outcome.is_ok());
     assert_eq!(document.materialize_text(), "A🙂中");
+}
+
+#[test]
+fn ordinary_input_rejects_inline_delimiter_boundary_changes_before_mutation() {
+    for (source, range, replacement, kind) in [
+        ("**bold**", span(2, 2), " ", EditKind::Rich),
+        ("**bold**", span(6, 6), " ", EditKind::Paste),
+        ("**bold**", span(2, 3), " ", EditKind::Rich),
+        ("_bold_", span(1, 1), " ", EditKind::Rich),
+        ("_bold_", span(5, 5), " ", EditKind::Paste),
+        ("_😀x_", span(1, 5), "🙂", EditKind::Rich),
+        ("_e\u{301}x_", span(1, 1), "\u{301}", EditKind::Paste),
+    ] {
+        let mut document = DocumentBuffer::from_text(source);
+        let projection = project(&document);
+        let revision = document.revision();
+        let selection = Selection::new(
+            TextAnchor::before(range.start()),
+            TextAnchor::after(range.end()),
+        );
+        assert!(matches!(
+            crate::input::replace_committed(
+                &mut document,
+                &projection,
+                selection,
+                None,
+                replacement,
+                kind,
+            ),
+            Err(RichInputError::ReplacementWouldInvalidateStructure { .. })
+        ));
+        assert_eq!(document.materialize_text(), source);
+        assert_eq!(document.revision(), revision);
+    }
+
+    let mut safe = DocumentBuffer::from_text("**bold**");
+    let safe_projection = project(&safe);
+    assert!(
+        crate::input::replace_committed(
+            &mut safe,
+            &safe_projection,
+            collapsed(4),
+            None,
+            "x",
+            EditKind::Rich,
+        )
+        .is_ok()
+    );
+    assert_eq!(safe.materialize_text(), "**boxld**");
+
+    let mut safe_unicode = DocumentBuffer::from_text("_a😀b_");
+    let safe_unicode_projection = project(&safe_unicode);
+    let safe_unicode_selection = Selection::new(
+        TextAnchor::before(Utf8Offset::new(2)),
+        TextAnchor::after(Utf8Offset::new(6)),
+    );
+    assert!(
+        crate::input::replace_committed(
+            &mut safe_unicode,
+            &safe_unicode_projection,
+            safe_unicode_selection,
+            None,
+            "🙂",
+            EditKind::Rich,
+        )
+        .is_ok()
+    );
+    assert_eq!(safe_unicode.materialize_text(), "_a🙂b_");
 }
 
 #[test]
@@ -124,6 +247,268 @@ fn optimistic_patch_requires_non_structural_empty_insertion() {
             apply_platform_outcome(&projection, &document, outcome),
             OptimisticProjectionOutcome::PendingReparse { .. }
         ));
+    }
+
+    let mut heading_paste = DocumentBuffer::new();
+    let heading_projection = project(&heading_paste);
+    let paste = match crate::input::replace_committed(
+        &mut heading_paste,
+        &heading_projection,
+        collapsed(0),
+        None,
+        "# h",
+        EditKind::Paste,
+    ) {
+        Ok(value) => value,
+        Err(error) => panic!("heading paste must enter pending reparse: {error}"),
+    };
+    let optimistic = apply_platform_outcome(&heading_projection, &heading_paste, paste);
+    assert!(matches!(
+        optimistic,
+        OptimisticProjectionOutcome::PendingReparse { .. }
+    ));
+    let fresh = project(&heading_paste);
+    assert!(matches!(
+        fresh.blocks()[0].kind,
+        RichBlockKind::Heading(umark_render_model::HeadingLevel::H1)
+    ));
+}
+
+#[test]
+fn committed_autolink_completion_is_allowed_but_requires_reparse() {
+    for (source, offset, replacement, kind) in [
+        ("foo@bar.", 8usize, "com", EditKind::Rich),
+        ("www.", 4usize, "example.com", EditKind::Paste),
+    ] {
+        let mut document = DocumentBuffer::from_text(source);
+        let projection = project(&document);
+        let result = crate::input::replace_committed(
+            &mut document,
+            &projection,
+            collapsed(offset),
+            Some(offset..offset),
+            replacement,
+            kind,
+        );
+        let outcome = match result {
+            Ok(outcome) => outcome,
+            Err(error) => panic!("autolink completion must remain editable: {error}"),
+        };
+        assert!(matches!(
+            apply_platform_outcome(&projection, &document, outcome),
+            OptimisticProjectionOutcome::PendingReparse { .. }
+        ));
+        let fresh = project(&document);
+        assert!(
+            fresh.blocks()[0]
+                .visual_map
+                .segments()
+                .iter()
+                .any(|segment| segment.kind()
+                    == crate::projection_map::VisualSegmentKind::SyntheticReadOnly)
+        );
+    }
+
+    let mut ime = DocumentBuffer::from_text("foo@bar.");
+    let projection = project(&ime);
+    let marked = match crate::input::replace_marked(
+        &mut ime,
+        &projection,
+        collapsed(8),
+        Some(8..8),
+        "co",
+        Some(2..2),
+    ) {
+        Ok(outcome) => outcome,
+        Err(error) => panic!("autolink marked text must begin: {error}"),
+    };
+    let projection = apply_platform_outcome(&projection, &ime, marked).into_projection();
+    let committed =
+        match crate::input::commit_marked(&mut ime, &projection, collapsed(10), None, "com") {
+            Ok(outcome) => outcome,
+            Err(error) => panic!("autolink marked text must commit: {error}"),
+        };
+    assert!(matches!(
+        apply_platform_outcome(&projection, &ime, committed),
+        OptimisticProjectionOutcome::PendingReparse { .. }
+    ));
+    assert_eq!(ime.materialize_text(), "foo@bar.com");
+
+    let mut unrelated = DocumentBuffer::from_text("sentence. plain");
+    let projection = project(&unrelated);
+    let outcome = match crate::input::replace_committed(
+        &mut unrelated,
+        &projection,
+        collapsed(15),
+        Some(15..15),
+        "x",
+        EditKind::Rich,
+    ) {
+        Ok(outcome) => outcome,
+        Err(error) => panic!("unrelated punctuation must not disable bounded patching: {error}"),
+    };
+    assert!(matches!(
+        apply_platform_outcome(&projection, &unrelated, outcome),
+        OptimisticProjectionOutcome::Patched { .. }
+    ));
+}
+
+#[test]
+fn ime_replacement_keeps_ambient_gfm_context_and_heading_shortcut_fail_closed() {
+    for (marked_text, final_text, expected_heading) in [("a", "a ", false), ("#", "# ", true)] {
+        let mut document = DocumentBuffer::from_text("xwww.example.com");
+        let projection = project(&document);
+        let marked = match crate::input::replace_marked(
+            &mut document,
+            &projection,
+            collapsed(0),
+            Some(0..1),
+            marked_text,
+            Some(marked_text.len()..marked_text.len()),
+        ) {
+            Ok(outcome) => outcome,
+            Err(error) => panic!("ambient-context marked text must begin: {error}"),
+        };
+        let projection = apply_platform_outcome(&projection, &document, marked).into_projection();
+        let committed = match crate::input::commit_marked(
+            &mut document,
+            &projection,
+            collapsed(marked_text.len()),
+            None,
+            final_text,
+        ) {
+            Ok(outcome) => outcome,
+            Err(error) => panic!("ambient-context marked text must commit: {error}"),
+        };
+        assert!(matches!(
+            apply_platform_outcome(&projection, &document, committed),
+            OptimisticProjectionOutcome::PendingReparse { .. }
+        ));
+        let fresh = project(&document);
+        if expected_heading {
+            assert!(matches!(
+                fresh.blocks()[0].kind,
+                RichBlockKind::Heading(umark_render_model::HeadingLevel::H1)
+            ));
+        }
+        assert!(
+            fresh.blocks()[0]
+                .visual_map
+                .segments()
+                .iter()
+                .any(|segment| segment.kind()
+                    == crate::projection_map::VisualSegmentKind::SyntheticReadOnly)
+        );
+    }
+}
+
+#[test]
+fn line_start_whitespace_and_plain_structure_completion_require_reparse() {
+    for (source, offset, replacement, kind) in [
+        ("x", 0usize, " ", EditKind::Rich),
+        ("x", 0usize, "  ", EditKind::Paste),
+        ("x", 0usize, "   ", EditKind::Rich),
+        ("x", 0usize, "    ", EditKind::Paste),
+        ("x", 0usize, "\t", EditKind::Rich),
+        ("", 0usize, "   ", EditKind::Paste),
+        ("ww.example.com", 0usize, "w", EditKind::Rich),
+        ("ttps://example.com", 0usize, "h", EditKind::Paste),
+        (". item", 0usize, "1", EditKind::Rich),
+        ("-item", 1usize, " ", EditKind::Paste),
+        ("#heading", 1usize, " ", EditKind::Rich),
+    ] {
+        let mut document = DocumentBuffer::from_text(source);
+        let projection = project(&document);
+        let context_requires_reparse = crate::clipboard::replacement_context_requires_reparse(
+            &document,
+            &projection,
+            umark_document::SourceSpan::empty_at(Utf8Offset::new(offset)),
+            replacement,
+        );
+        let outcome = match crate::input::replace_committed(
+            &mut document,
+            &projection,
+            collapsed(offset),
+            Some(offset..offset),
+            replacement,
+            kind,
+        ) {
+            Ok(outcome) => outcome,
+            Err(error) => panic!("structural completion must remain editable: {error}"),
+        };
+        assert!(
+            matches!(
+                apply_platform_outcome(&projection, &document, outcome),
+                OptimisticProjectionOutcome::PendingReparse { .. }
+            ),
+            "source {source:?}, replacement {replacement:?}, context={context_requires_reparse}"
+        );
+        let _ = project(&document);
+    }
+
+    for (source, source_offset, replacement) in [
+        (" x", 1usize, "   "),
+        ("  x", 2usize, "  "),
+        ("   x", 3usize, " "),
+        ("   x", 3usize, "\t"),
+        ("    ", 4usize, "x"),
+        ("\t", 1usize, "x"),
+    ] {
+        let mut document = DocumentBuffer::from_text(source);
+        let projection = project(&document);
+        let outcome = match crate::input::replace_committed(
+            &mut document,
+            &projection,
+            collapsed(source_offset),
+            None,
+            replacement,
+            EditKind::Paste,
+        ) {
+            Ok(outcome) => outcome,
+            Err(error) => panic!(
+                "leading indent completion {source:?} + {replacement:?} must remain editable: {error}"
+            ),
+        };
+        assert!(matches!(
+            apply_platform_outcome(&projection, &document, outcome),
+            OptimisticProjectionOutcome::PendingReparse { .. }
+        ));
+        let _ = project(&document);
+    }
+
+    for replacement in [" ", "   ", "    ", "\t"] {
+        let mut document = DocumentBuffer::from_text("x");
+        let projection = project(&document);
+        let marked = match crate::input::replace_marked(
+            &mut document,
+            &projection,
+            collapsed(0),
+            Some(0..0),
+            replacement,
+            Some(replacement.encode_utf16().count()..replacement.encode_utf16().count()),
+        ) {
+            Ok(outcome) => outcome,
+            Err(error) => panic!("line-start marked text must begin: {error}"),
+        };
+        let projection = apply_platform_outcome(&projection, &document, marked).into_projection();
+        let committed = match crate::input::commit_marked(
+            &mut document,
+            &projection,
+            collapsed(replacement.len()),
+            None,
+            replacement,
+        ) {
+            Ok(outcome) => outcome,
+            Err(error) => panic!("line-start marked text must commit: {error}"),
+        };
+        assert!(
+            matches!(
+                apply_platform_outcome(&projection, &document, committed),
+                OptimisticProjectionOutcome::PendingReparse { .. }
+            ),
+            "IME replacement {replacement:?}"
+        );
+        let _ = project(&document);
     }
 }
 
@@ -337,6 +722,337 @@ fn marked_text_begin_update_cancel_is_transient_and_exact() {
 }
 
 #[test]
+fn pending_bold_wraps_once_then_active_plain_text_extends() {
+    let mut document = DocumentBuffer::new();
+    let parsed = parse(&document);
+    let projection = match RichProjection::build(&document, &parsed) {
+        Ok(value) => value,
+        Err(error) => panic!("initial pending projection: {error}"),
+    };
+    let pending = PendingInlineFormat::new(PendingInlineFormatKind::Bold, Utf8Offset::new(0));
+    let plan = formatting_plan(FormattingPlanner::plan(
+        &document.snapshot(),
+        &parsed,
+        collapsed(0),
+        FormattingCommand::ApplyPending {
+            pending,
+            replacement: "中".to_owned(),
+            input_kind: PendingFormatInputKind::Ordinary,
+        },
+    ));
+    let first = match crate::input::apply_formatting_plan(&mut document, plan) {
+        Ok(value) => value,
+        Err(error) => panic!("pending bold input: {error}"),
+    };
+    let (projection, selection, active) = apply_rich_input_outcome(&projection, &document, first);
+    let active = match active {
+        Some(value) => value,
+        None => panic!("pending bold must activate"),
+    };
+    assert_eq!(document.materialize_text(), "**中**");
+    assert_eq!(projected_text(&projection, &document), "中");
+    assert_eq!(document.undo_history().undo_len(), 1);
+    assert_eq!(
+        active.phase(),
+        PendingInlineFormatPhase::Active {
+            content_span: match umark_document::SourceSpan::try_new(
+                Utf8Offset::new(2),
+                Utf8Offset::new(5),
+            ) {
+                Ok(value) => value,
+                Err(error) => panic!("active content span: {error}"),
+            }
+        }
+    );
+
+    let paste_plan = formatting_plan(FormattingPlanner::plan_active_pending_replacement(
+        active,
+        selection.ordered_span(),
+        selection.ordered_span(),
+        selection,
+        document.revision(),
+        "文",
+        PendingFormatInputKind::Paste,
+    ));
+    let paste = match crate::input::apply_formatting_plan(&mut document, paste_plan) {
+        Ok(value) => value,
+        Err(error) => panic!("active pending paste: {error}"),
+    };
+    let (projection, selection, active) = apply_rich_input_outcome(&projection, &document, paste);
+    let active = match active {
+        Some(value) => value,
+        None => panic!("active pending range must extend"),
+    };
+    assert_eq!(document.materialize_text(), "**中文**");
+    assert_eq!(projected_text(&projection, &document), "中文");
+    assert_eq!(document.undo_history().undo_len(), 2);
+    assert!(matches!(
+        active.phase(),
+        PendingInlineFormatPhase::Active { content_span }
+            if content_span.start() == Utf8Offset::new(2)
+                && content_span.end() == Utf8Offset::new(8)
+    ));
+    let revision = document.revision();
+    assert!(matches!(
+        FormattingPlanner::plan_active_pending_replacement(
+            active,
+            selection.ordered_span(),
+            selection.ordered_span(),
+            selection,
+            revision,
+            "*",
+            PendingFormatInputKind::Ordinary,
+        ),
+        FormattingDecision::RequiresSplit(_)
+    ));
+    assert_eq!(document.revision(), revision);
+    assert_eq!(document.materialize_text(), "**中文**");
+
+    let undo_paste = document.undo();
+    assert!(matches!(undo_paste, Ok(Some(_))));
+    assert_eq!(document.materialize_text(), "**中**");
+    let undo_format = document.undo();
+    assert!(matches!(undo_format, Ok(Some(_))));
+    assert_eq!(document.materialize_text(), "");
+    let redo_format = document.redo();
+    assert!(matches!(redo_format, Ok(Some(_))));
+    assert_eq!(document.materialize_text(), "**中**");
+}
+
+#[test]
+fn pending_italic_ime_marks_plain_then_commits_one_formatted_history_unit() {
+    let mut document = DocumentBuffer::new();
+    let parsed = parse(&document);
+    let mut projection = match RichProjection::build(&document, &parsed) {
+        Ok(value) => value,
+        Err(error) => panic!("initial IME projection: {error}"),
+    };
+    let pending = PendingInlineFormat::new(PendingInlineFormatKind::Italic, Utf8Offset::new(0));
+    let template = match FormattingPlanner::begin_pending_composition(
+        &document.snapshot(),
+        &parsed,
+        collapsed(0),
+        pending,
+    ) {
+        PendingCompositionPreparation::Prepared(value) => value,
+        other => panic!("pending IME preparation: {other:?}"),
+    };
+
+    let begin = match crate::input::replace_marked(
+        &mut document,
+        &projection,
+        collapsed(0),
+        Some(0..0),
+        "中",
+        Some(1..1),
+    ) {
+        Ok(value) => value,
+        Err(error) => panic!("pending IME begin: {error}"),
+    };
+    let (next, selection, _) = apply_rich_input_outcome(&projection, &document, begin);
+    projection = next;
+    assert_eq!(document.materialize_text(), "中");
+    assert_eq!(document.undo_history().undo_len(), 0);
+    assert!(document.composition().is_some());
+
+    let update = match crate::input::replace_marked(
+        &mut document,
+        &projection,
+        selection,
+        None,
+        "中文",
+        Some(2..2),
+    ) {
+        Ok(value) => value,
+        Err(error) => panic!("pending IME update: {error}"),
+    };
+    let (next, _, _) = apply_rich_input_outcome(&projection, &document, update);
+    projection = next;
+    assert_eq!(document.materialize_text(), "中文");
+    assert_eq!(document.undo_history().undo_len(), 0);
+    let composition = match document.composition() {
+        Some(value) => value,
+        None => panic!("composition must remain active before commit"),
+    };
+    assert_eq!(composition.original_range(), template.original_range());
+    assert_eq!(composition.revision_started(), template.revision_started());
+    assert_eq!(composition.selection_before(), template.selection_before());
+    let plan = formatting_plan(template.finalize(
+        composition.current_range(),
+        composition.selection_current(),
+        composition.revision_current(),
+        "中文",
+    ));
+    let commit = match crate::input::commit_formatting_composition(&mut document, plan) {
+        Ok(value) => value,
+        Err(error) => panic!("pending IME commit: {error}"),
+    };
+    let (projection, selection, active) = apply_rich_input_outcome(&projection, &document, commit);
+    assert_eq!(document.materialize_text(), "*中文*");
+    assert_eq!(projected_text(&projection, &document), "中文");
+    assert!(document.composition().is_none());
+    assert_eq!(document.undo_history().undo_len(), 1);
+    assert_eq!(selection.head.offset, Utf8Offset::new(7));
+    assert!(matches!(
+        active.map(PendingInlineFormat::phase),
+        Some(PendingInlineFormatPhase::Active { content_span })
+            if content_span.start() == Utf8Offset::new(1)
+                && content_span.end() == Utf8Offset::new(7)
+    ));
+    let active = match active {
+        Some(value) => value,
+        None => panic!("pending IME format must remain active"),
+    };
+    let marked = match crate::input::replace_marked(
+        &mut document,
+        &projection,
+        selection,
+        Some(2..2),
+        "人民",
+        Some(2..2),
+    ) {
+        Ok(value) => value,
+        Err(error) => panic!("active pending IME begin: {error}"),
+    };
+    let (projection, _, _) = apply_rich_input_outcome(&projection, &document, marked);
+    assert_eq!(document.materialize_text(), "*中文人民*");
+    assert_eq!(document.undo_history().undo_len(), 1);
+    let composition = match document.composition() {
+        Some(value) => value,
+        None => panic!("active pending composition must exist"),
+    };
+    let active_plan = formatting_plan(FormattingPlanner::plan_active_pending_replacement(
+        active,
+        composition.original_range(),
+        composition.current_range(),
+        composition.selection_current(),
+        composition.revision_current(),
+        "人民",
+        PendingFormatInputKind::CompositionCommit,
+    ));
+    let active_commit =
+        match crate::input::commit_formatting_composition(&mut document, active_plan) {
+            Ok(value) => value,
+            Err(error) => panic!("active pending IME commit: {error}"),
+        };
+    let (projection, _, active) = apply_rich_input_outcome(&projection, &document, active_commit);
+    assert_eq!(document.materialize_text(), "*中文人民*");
+    assert_eq!(projected_text(&projection, &document), "中文人民");
+    assert_eq!(document.undo_history().undo_len(), 2);
+    assert!(matches!(
+        active.map(PendingInlineFormat::phase),
+        Some(PendingInlineFormatPhase::Active { content_span })
+            if content_span.start() == Utf8Offset::new(1)
+                && content_span.end() == Utf8Offset::new(13)
+    ));
+    assert!(matches!(document.undo(), Ok(Some(_))));
+    assert_eq!(document.materialize_text(), "*中文*");
+    assert!(matches!(document.undo(), Ok(Some(_))));
+    assert_eq!(document.materialize_text(), "");
+}
+
+#[test]
+fn active_pending_ime_rejects_unsafe_marked_text_before_mutation() {
+    let mut document = DocumentBuffer::from_text("**中**");
+    let mut projection = project(&document);
+    let active = match PendingInlineFormat::new(PendingInlineFormatKind::Bold, Utf8Offset::new(0))
+        .activated(Utf8Offset::new(0), span(2, 5))
+    {
+        Some(value) => value,
+        None => panic!("test bold range must activate"),
+    };
+    let caret = collapsed(5);
+    let revision = document.revision();
+    assert!(matches!(
+        FormattingPlanner::plan_active_pending_replacement(
+            active,
+            caret.ordered_span(),
+            caret.ordered_span(),
+            caret,
+            revision,
+            "*",
+            PendingFormatInputKind::CompositionCommit,
+        ),
+        FormattingDecision::RequiresSplit(_)
+    ));
+    assert_eq!(document.materialize_text(), "**中**");
+    assert_eq!(document.revision(), revision);
+    assert!(document.composition().is_none());
+
+    let safe_begin = FormattingPlanner::plan_active_pending_replacement(
+        active,
+        caret.ordered_span(),
+        caret.ordered_span(),
+        caret,
+        document.revision(),
+        "人",
+        PendingFormatInputKind::CompositionCommit,
+    );
+    assert!(matches!(safe_begin, FormattingDecision::Applicable(_)));
+    let marked = match crate::input::replace_marked(
+        &mut document,
+        &projection,
+        caret,
+        None,
+        "人",
+        Some(1..1),
+    ) {
+        Ok(value) => value,
+        Err(error) => panic!("safe active marked begin: {error}"),
+    };
+    projection = apply_rich_input_outcome(&projection, &document, marked).0;
+    assert_eq!(projected_text(&projection, &document), "中人");
+    let composition = match document.composition() {
+        Some(value) => value,
+        None => panic!("safe marked begin must create composition"),
+    };
+    let marked_revision = document.revision();
+    let marked_source = document.materialize_text();
+    assert!(matches!(
+        FormattingPlanner::plan_active_pending_replacement(
+            active,
+            composition.original_range(),
+            composition.current_range(),
+            composition.selection_current(),
+            composition.revision_current(),
+            "*",
+            PendingFormatInputKind::CompositionCommit,
+        ),
+        FormattingDecision::RequiresSplit(_)
+    ));
+    assert_eq!(document.materialize_text(), marked_source);
+    assert_eq!(document.revision(), marked_revision);
+    assert_eq!(document.composition(), Some(composition));
+}
+
+#[test]
+fn pending_format_escape_cancels_marked_text_without_markers_or_history() {
+    let mut document = DocumentBuffer::new();
+    let projection = project(&document);
+    let begin = match crate::input::replace_marked(
+        &mut document,
+        &projection,
+        collapsed(0),
+        Some(0..0),
+        "中文",
+        Some(2..2),
+    ) {
+        Ok(value) => value,
+        Err(error) => panic!("escape test marked begin: {error}"),
+    };
+    let (projection, selection, _) = apply_rich_input_outcome(&projection, &document, begin);
+    let cancel =
+        match crate::input::replace_marked(&mut document, &projection, selection, None, "", None) {
+            Ok(value) => value,
+            Err(error) => panic!("escape test marked cancel: {error}"),
+        };
+    let _ = apply_rich_input_outcome(&projection, &document, cancel);
+    assert_eq!(document.materialize_text(), "");
+    assert!(document.composition().is_none());
+    assert_eq!(document.undo_history().undo_len(), 0);
+}
+
+#[test]
 fn heading_space_rule_is_immediate_and_undo_removes_only_space() {
     for count in 1..=6 {
         let hashes = "#".repeat(count);
@@ -452,6 +1168,19 @@ struct FailingClipboard {
     writes: Cell<usize>,
 }
 
+struct RecordingClipboard {
+    writes: Cell<usize>,
+    text: RefCell<Option<String>>,
+}
+
+impl crate::clipboard::ClipboardWrite for RecordingClipboard {
+    fn write_plain_text(&self, text: String) -> Result<(), String> {
+        self.writes.set(self.writes.get().saturating_add(1));
+        self.text.replace(Some(text));
+        Ok(())
+    }
+}
+
 impl crate::clipboard::ClipboardWrite for FailingClipboard {
     fn write_plain_text(&self, _: String) -> Result<(), String> {
         self.writes.set(self.writes.get().saturating_add(1));
@@ -492,6 +1221,252 @@ fn clipboard_copy_is_marker_free_and_failed_cut_write_never_mutates() {
     assert_eq!(writer.writes.get(), 1);
     assert_eq!(cut_document.revision(), revision);
     assert_eq!(cut_document.materialize_text(), "plain");
+}
+
+#[test]
+fn copy_crosses_atomic_content_but_cut_fails_closed() {
+    let document = DocumentBuffer::from_text("left ![alt](asset.png) right");
+    let projection = project(&document);
+    let selection = Selection::new(
+        TextAnchor::before(Utf8Offset::new(0)),
+        TextAnchor::after(Utf8Offset::new(document.len_bytes())),
+    );
+    let copied = crate::clipboard::stage_copy(&document, &projection, selection);
+    assert!(matches!(copied, Ok(Some(_))));
+    let cut = crate::clipboard::stage_cut(&document, &projection, selection);
+    assert!(matches!(
+        cut,
+        Err(crate::clipboard::RichClipboardError::CutNotIdentityEditable { .. })
+    ));
+    assert_eq!(document.materialize_text(), "left ![alt](asset.png) right");
+}
+
+#[test]
+fn formatted_content_cut_copies_once_but_deletion_fails_closed() {
+    let document = DocumentBuffer::from_text("**bold**");
+    let projection = project(&document);
+    let selection = Selection::new(
+        TextAnchor::before(Utf8Offset::new(2)),
+        TextAnchor::after(Utf8Offset::new(6)),
+    );
+    let revision = document.revision();
+    let error = match crate::clipboard::stage_cut(&document, &projection, selection) {
+        Err(error @ crate::clipboard::RichClipboardError::CutNotIdentityEditable { .. }) => error,
+        other => panic!("formatted-label cut must fail closed: {other:?}"),
+    };
+    assert!(!crate::clipboard::deletion_is_structure_safe(
+        &document,
+        &projection,
+        selection.ordered_span(),
+    ));
+    let fallback = match error.copy_only_fallback() {
+        Some(value) => value,
+        None => panic!("unsafe cut must retain its visible copy fallback"),
+    };
+    let writer = RecordingClipboard {
+        writes: Cell::new(0),
+        text: RefCell::new(None),
+    };
+    assert!(crate::clipboard::write_staged(&writer, fallback).is_ok());
+    assert_eq!(writer.writes.get(), 1);
+    assert_eq!(writer.text.borrow().as_deref(), Some("bold"));
+    assert_eq!(document.revision(), revision);
+    assert_eq!(document.materialize_text(), "**bold**");
+
+    let edges = DocumentBuffer::from_text("**a b**");
+    let edge_projection = project(&edges);
+    assert!(!crate::clipboard::deletion_is_structure_safe(
+        &edges,
+        &edge_projection,
+        span(2, 3),
+    ));
+    assert!(!crate::clipboard::deletion_is_structure_safe(
+        &edges,
+        &edge_projection,
+        span(4, 5),
+    ));
+    assert!(crate::clipboard::deletion_is_structure_safe(
+        &edges,
+        &edge_projection,
+        span(3, 4),
+    ));
+
+    let atomic_edges = DocumentBuffer::from_text("**a &amp; b**");
+    let atomic_projection = project(&atomic_edges);
+    let atomic_revision = atomic_edges.revision();
+    for unsafe_span in [span(2, 3), span(10, 11)] {
+        assert!(!crate::clipboard::deletion_is_structure_safe(
+            &atomic_edges,
+            &atomic_projection,
+            unsafe_span,
+        ));
+        let selection = Selection::new(
+            TextAnchor::before(unsafe_span.start()),
+            TextAnchor::after(unsafe_span.end()),
+        );
+        assert!(matches!(
+            crate::clipboard::stage_cut(&atomic_edges, &atomic_projection, selection),
+            Err(crate::clipboard::RichClipboardError::CutNotIdentityEditable { .. })
+        ));
+        assert_eq!(atomic_edges.revision(), atomic_revision);
+        assert_eq!(atomic_edges.materialize_text(), "**a &amp; b**");
+    }
+
+    let plain = DocumentBuffer::from_text("plain paragraph");
+    let plain_projection = project(&plain);
+    let plain_selection = Selection::new(
+        TextAnchor::before(Utf8Offset::new(1)),
+        TextAnchor::after(Utf8Offset::new(5)),
+    );
+    assert!(crate::clipboard::deletion_is_structure_safe(
+        &plain,
+        &plain_projection,
+        plain_selection.ordered_span(),
+    ));
+    assert!(matches!(
+        crate::clipboard::stage_cut(&plain, &plain_projection, plain_selection),
+        Ok(Some(_))
+    ));
+
+    let mut cut_success = DocumentBuffer::from_text("plain paragraph");
+    let cut_projection = project(&cut_success);
+    let cut_selection = Selection::new(
+        TextAnchor::before(Utf8Offset::new(1)),
+        TextAnchor::after(Utf8Offset::new(5)),
+    );
+    let staged = match crate::clipboard::stage_cut(&cut_success, &cut_projection, cut_selection) {
+        Ok(Some(staged)) => staged,
+        other => panic!("safe cut must stage before mutation: {other:?}"),
+    };
+    let writer = RecordingClipboard {
+        writes: Cell::new(0),
+        text: RefCell::new(None),
+    };
+    assert!(crate::clipboard::write_staged_cut(&writer, &staged).is_ok());
+    let deleted = match crate::input::replace_committed(
+        &mut cut_success,
+        &cut_projection,
+        cut_selection,
+        Some(1..5),
+        "",
+        EditKind::Delete,
+    ) {
+        Ok(outcome) => outcome,
+        Err(error) => panic!("safe staged cut deletion failed: {error}"),
+    };
+    assert!(matches!(
+        apply_platform_outcome(&cut_projection, &cut_success, deleted),
+        OptimisticProjectionOutcome::PendingReparse { .. }
+    ));
+    assert_eq!(writer.writes.get(), 1);
+    assert_eq!(writer.text.borrow().as_deref(), Some("lain"));
+    assert_eq!(cut_success.materialize_text(), "p paragraph");
+    let _ = project(&cut_success);
+
+    let heading = DocumentBuffer::from_text("# Heading");
+    let heading_projection = project(&heading);
+    assert!(crate::clipboard::deletion_is_structure_safe(
+        &heading,
+        &heading_projection,
+        span(2, 3),
+    ));
+
+    let mixed = DocumentBuffer::from_text("plain [link](url) tail");
+    let mixed_projection = project(&mixed);
+    assert!(crate::clipboard::deletion_is_structure_safe(
+        &mixed,
+        &mixed_projection,
+        span(0, 1),
+    ));
+
+    for (source, unsafe_span) in [("a _b_", span(1, 2)), ("_b_ c", span(3, 4))] {
+        let adjacent = DocumentBuffer::from_text(source);
+        let adjacent_projection = project(&adjacent);
+        assert!(!crate::clipboard::deletion_is_structure_safe(
+            &adjacent,
+            &adjacent_projection,
+            unsafe_span,
+        ));
+        let selection = Selection::new(
+            TextAnchor::before(unsafe_span.start()),
+            TextAnchor::after(unsafe_span.end()),
+        );
+        assert!(matches!(
+            crate::clipboard::stage_cut(&adjacent, &adjacent_projection, selection),
+            Err(crate::clipboard::RichClipboardError::CutNotIdentityEditable { .. })
+        ));
+        assert_eq!(adjacent.materialize_text(), source);
+    }
+
+    for (source, unsafe_span) in [("a* x*a", span(2, 3)), ("a~ x~a", span(2, 3))] {
+        let remote = DocumentBuffer::from_text(source);
+        let remote_projection = project(&remote);
+        assert!(!crate::clipboard::deletion_is_structure_safe(
+            &remote,
+            &remote_projection,
+            unsafe_span,
+        ));
+        let selection = Selection::new(
+            TextAnchor::before(unsafe_span.start()),
+            TextAnchor::after(unsafe_span.end()),
+        );
+        assert!(matches!(
+            crate::clipboard::stage_cut(&remote, &remote_projection, selection),
+            Err(crate::clipboard::RichClipboardError::CutNotIdentityEditable { .. })
+        ));
+        assert_eq!(remote.materialize_text(), source);
+    }
+
+    let leading_indentation = DocumentBuffer::from_text("aaa a");
+    let leading_projection = project(&leading_indentation);
+    assert!(!crate::clipboard::deletion_is_structure_safe(
+        &leading_indentation,
+        &leading_projection,
+        span(0, 3),
+    ));
+    let selection = Selection::new(
+        TextAnchor::before(Utf8Offset::new(0)),
+        TextAnchor::after(Utf8Offset::new(3)),
+    );
+    assert!(matches!(
+        crate::clipboard::stage_cut(&leading_indentation, &leading_projection, selection),
+        Err(crate::clipboard::RichClipboardError::CutNotIdentityEditable { .. })
+    ));
+    assert_eq!(leading_indentation.materialize_text(), "aaa a");
+
+    for (source, unsafe_span) in [
+        ("foo@bar. xcom", span(8, 10)),
+        ("www. xexample.com", span(4, 6)),
+        ("https: x//example.com", span(6, 8)),
+    ] {
+        let autolink_join = DocumentBuffer::from_text(source);
+        let autolink_projection = project(&autolink_join);
+        assert!(!crate::clipboard::deletion_is_structure_safe(
+            &autolink_join,
+            &autolink_projection,
+            unsafe_span,
+        ));
+        let selection = Selection::new(
+            TextAnchor::before(unsafe_span.start()),
+            TextAnchor::after(unsafe_span.end()),
+        );
+        assert!(matches!(
+            crate::clipboard::stage_cut(&autolink_join, &autolink_projection, selection),
+            Err(crate::clipboard::RichClipboardError::CutNotIdentityEditable { .. })
+        ));
+        assert_eq!(autolink_join.materialize_text(), source);
+    }
+
+    for (source, unsafe_span) in [("_😀x_", span(1, 5)), ("_e\u{301}x_", span(1, 2))] {
+        let unknown_boundary = DocumentBuffer::from_text(source);
+        let unknown_projection = project(&unknown_boundary);
+        assert!(!crate::clipboard::deletion_is_structure_safe(
+            &unknown_boundary,
+            &unknown_projection,
+            unsafe_span,
+        ));
+        assert_eq!(unknown_boundary.materialize_text(), source);
+    }
 }
 
 #[test]
