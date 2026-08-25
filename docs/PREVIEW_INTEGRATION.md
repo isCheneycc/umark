@@ -1,9 +1,9 @@
 # Preview Integration
 
-Step 9C connected the native renderer from Step 9A and the analysis owner from
-Step 9B to the formal application Shell. Step 10D adds Source / Preview Split
-presentation without creating a second Markdown parser, document buffer,
-Source Editor, Preview entity, or preview-specific source model.
+Step 9C connected the native renderer and analysis owner to the formal Shell.
+Step 10D added Source/Preview Split. Step 11D adds the formal Rich Edit surface
+to the same accepted-analysis fanout without creating another Markdown parser,
+document buffer, editor history, Preview entity, or source model.
 
 ## Authoritative data flow
 
@@ -22,10 +22,11 @@ DocumentAnalysisSession::prepare
 ParseJob on GPUI background executor
         |
         v
-accepted Arc<ParsedDocument>
+one accepted Arc<ParsedDocument>
         |
-        +-- Arc<RenderDocument> -> existing NativePreview entity
-        `-- ParsedDocument::outline -> Outline sidebar
+        +-- same Arc -------------> existing RichEditor entity
+        +-- Arc<RenderDocument> --> existing NativePreview entity
+        `-- ParsedDocument outline -> Outline sidebar
 ```
 
 Comrak remains the semantic authority through `umark-markdown`. Preview does
@@ -52,18 +53,19 @@ Every Ready product tab has one logical UI session. That session retains:
 
 - the one document entity loaded in Step 8B;
 - the one Source Editor created over that same entity;
+- one Rich Editor created over that same entity;
 - one renderer-neutral `DocumentAnalysisSession`;
 - one persistent `NativePreview` entity;
-- the tab-local Source, Preview, or Split mode and checked Split ratio;
+- the tab-local Edit, Preview, or Split mode and checked Split ratio;
 - a checked latest parse-intent sequence;
 - the accepted parse/preview generation used to qualify events; and
-- independently restorable Source/Preview scroll, Source selection, and
-  visible-heading state.
+- independently restorable Source/Rich selections, Source/Rich/Preview scroll,
+  and visible-heading state.
 
 The Preview entity is created once for the UI session and updated with
-`set_document`. Tab activation, Source/Preview/Split mode changes, responsive
+`set_document`. Tab activation, Edit/Preview/Split mode changes, responsive
 narrow-window fallback, divider movement, theme changes, and accepted reparses
-do not recreate the document, Source Editor, or Preview entity.
+do not recreate the document, Rich Editor, Source Editor, or Preview entity.
 Preview holds the shared immutable Render Document, not a
 `DocumentBuffer`. The UI session does not retain a second complete Markdown
 `String`.
@@ -80,13 +82,13 @@ gate. Once its background load becomes Ready, the UI:
 4. returns the completion to the main context;
 5. verifies that the tab and UI session still exist;
 6. applies the completion through `DocumentAnalysisSession::accept`; and
-7. updates Preview and Outline only after an accepted success.
+7. obtains the accepted `Arc<ParsedDocument>` once and updates Rich, Preview,
+   and Outline only after that accepted success.
 
 Foreign, duplicate, closed, stale-revision, and stale-generation completions
-do not update either consumer. The accepted Step 10 lifecycle now schedules
-the same committed-snapshot analysis path after Source edits and same-entity
-external reloads. Source input never waits for parsing; pending analysis keeps
-the last accepted Preview and Outline available.
+update none of the consumers. Rich and Source commits plus same-entity external
+reloads schedule the same committed-snapshot path. Neither editor input waits
+for parsing; pending analysis keeps last-good Rich, Preview, and Outline.
 
 ## Development-demo debounce and composition gate
 
@@ -105,9 +107,9 @@ create work:
 - `committed_snapshot()` succeeds with committed provenance.
 
 Composition begin invalidates pending intent/work. Transient marked text is
-never published to Preview or Outline. Composition commit or cancel schedules
-a new intent for the resulting committed revision. The parse coordinator and
-analysis session then repeat revision/generation validation after worker
+never published to Rich projection, Preview, or Outline. Commit or cancel
+schedules a new intent for the resulting committed revision. The parse
+coordinator and analysis session then repeat revision/generation validation after worker
 completion, so an older long-running parse cannot roll the display back.
 
 ## Parse presentation state
@@ -124,21 +126,21 @@ useful last-good content:
 | Failed without last-good | concise error state and Retry |
 
 User-facing errors never expose a Comrak debug dump or document contents.
-The same last-good policy applies to Outline while the accepted error remains
-observable.
+The same last-good policy applies to Rich projection and Outline while the
+accepted error remains observable.
 
-## Source, Preview, and Split modes
+## Edit, Preview, and Split modes
 
-Step 10D exposes truthful document chrome:
+Step 11D exposes the final truthful document chrome:
 
 ```text
-Source | Preview | Split
+Edit | Preview | Split
 ```
 
-Source is enabled for a Ready document. Preview is enabled when the session
-has a usable accepted render model. Split presents the existing Source Editor
-on the left and the existing Native Preview on the right. The future WYSIWYG
-Edit mode is not shown as a working feature.
+Edit presents the existing Rich Editor and is the default. Preview presents the
+existing Native Preview. Split presents the existing Source Editor on the left
+and Native Preview on the right; it deliberately does not use Rich in Split.
+Source-only remains a Developer surface.
 
 Mode and Source-share ratio are retained independently per tab. Split defaults
 to 50/50; persisted ratios are clamped to 0.25–0.75, with a 240 px logical
@@ -148,13 +150,14 @@ so Split returns when the window is widened. Switching modes, dragging the
 divider, and responsive fallback do not modify the document or recreate an
 entity.
 
-Application-state Version 3 stores bounded presentation state keyed by an open
+Application-state Version 4 stores bounded presentation state keyed by an open
 file path or stable Recovery ID: mode, last authoritative Split pane, ratio,
-Source horizontal/vertical and semantic Preview scroll, directional Source
-selection with bias, and current heading as a canonical Source UTF-8 offset.
-V1/V2 migration supplies no
-records, so old state still restores Source defaults. No Markdown or renderer
-payload is persisted. See `SPLIT_MODE.md` and `APPLICATION_STATE.md`.
+Source horizontal/vertical scroll, semantic Preview scroll, Rich source-anchor
+scroll, independent directional Source/Rich selections, and current heading as
+a canonical Source UTF-8 offset. V3 Source migrates to Edit, while Preview and
+Split preserve their meanings; V1/V2 have no records and use Edit defaults.
+No Markdown, Rich projection, or renderer payload is persisted. See
+`EDIT_PREVIEW_SPLIT_MODES.md` and `APPLICATION_STATE.md`.
 
 Step 10D deliberately provides no bidirectional scroll synchronization.
 Source and Preview coordinates remain independent because semantic Markdown
@@ -179,6 +182,8 @@ ID from an older parse is rejected.
 In Split, Outline activation reveals the same accepted heading in both
 existing surfaces, projects its Source span to the editor selection, and
 focuses Source. The operation verifies that `DocumentRevision` is unchanged.
+In Edit, Outline reveals the accepted Source span in the persistent Rich
+Editor; in Preview it reveals the render node only.
 
 ## Link policy
 
@@ -190,10 +195,9 @@ Link activation never changes `DocumentRevision`.
   public macOS system-open boundary. Preview itself never calls that boundary.
 - `javascript`, `data`, `file`, custom, and unknown schemes are rejected with
   a non-blocking diagnostic.
-- A relative Markdown destination remains a distinct safe classification. If
-  target-tab coordination is not completed in this step, Umark reports that
-  opening relative Markdown links is pending; it never passes the value to an
-  external URL opener by mistake.
+- A relative Markdown destination remains a distinct safe classification and
+  uses the Step 10E background resolver plus ordinary open-or-focus path. It is
+  never passed to an external URL opener by mistake.
 - Other relative resources remain non-navigating presentation values.
 
 No URL, path, or fragment is executed as script or raw HTML.
@@ -244,6 +248,15 @@ early frame/complexity budget for those formats. Step 12 may add them only
 with an equivalent bounded lifecycle. No image bytes enter logs, Debug output,
 or application state, and no WebView, private AppKit, or network fetch is used.
 
+Step 11D reuses `load_local_image_blocking` for file-backed Rich requests.
+Rich emits its own revision/node/span/resource ticket and retains separately
+bounded request/generation state and decoded handles, but does not resolve a
+path or decode bytes. The Shell runs the same loader off-thread and accepts a
+completion only while the same session, Rich entity, and ticket are current.
+Save As, Rename, Move, root/path identity change, and same-entity reload clear
+path-sensitive Rich resource state before re-request. Preview and Rich do not
+share mutable renderer caches or bypass either renderer's caps.
+
 ## Copy Code
 
 Ordinary code-block Copy uses GPUI's clipboard. Unicode, line endings, and
@@ -256,17 +269,17 @@ Source instead of cloning the complete oversized literal.
 
 ## Editing and persistence boundaries
 
-Real Source Editors become editable only after the accepted Step 10 compound
-durability gate. Source selection, Find, Copy, scrolling, mode switching,
-Outline reveal, Preview link handling, and code copy remain available while a
-file is fail-closed read-only. Once enabled, typing, IME mutation, Cut, Paste,
-Replace, Undo, and Redo continue through the same formal editor and document
-transaction history. Preview and Outline are inherently read-only and cannot
-construct a transaction.
+Rich and Source become editable only after the accepted compound durability
+gate. Selection, Find through Source, Copy, scrolling, mode switching, Outline,
+Preview link handling, and code copy remain available while a file is fail-
+closed read-only. Once enabled, Rich and Source transactions share one document
+history, dirty/save point, Autosave, Recovery, watcher/conflict, and termination
+path. Preview and Outline remain read-only.
 
-Step 10D serializes only the bounded presentation coordinates described above.
-It still does not serialize `ParsedDocument`, `RenderDocument`, diagnostics,
-parse generations, source text, code/image contents, or entity identity.
+Version 4 serializes only the bounded presentation coordinates described
+above. It does not serialize `ParsedDocument`, `RenderDocument`, Rich
+projection, diagnostics, parse generations, source text, code/image contents,
+or entity identity.
 
 ## Large-document behavior
 
@@ -275,6 +288,10 @@ inside the existing parser job, never the GPUI thread. Preview continues to
 use locked GPUI's variable-height `ListState`; only visible top-level blocks
 plus 480 px overdraw become native elements. A 10 MiB many-block document
 therefore does not create one permanent View per block.
+
+Rich uses the same visible-block principle and Step 11C mounted-block limits.
+Edit/Preview/Split retain one document source rather than one complete Markdown
+copy per mode; Rich input/layout/paint does not call `materialize_text()`.
 
 The Step 9A giant paragraph, compound-block, code, and table budgets remain
 the presentation safety boundary. Step 9C does not weaken them to make Shell
@@ -290,10 +307,10 @@ applied or hidden behind a fallback.
 
 ## Step boundary
 
-Step 10D integrates Source/Preview/Split while retaining the established
-analysis, real Outline, safe event routing, save/Recovery, and watcher lanes.
-It does not implement WYSIWYG Edit, bidirectional scroll synchronization,
-Workspace file operations, full relative-document navigation, or a complete
-attachment lifecycle. Step 10E owns controlled file operations and relative
-Markdown navigation. PNG, JPEG, and static WebP retain their bounded local
-decode; additional formats and attachment management remain Step 12 work.
+Step 11D integrates Rich Edit, Native Preview, and Source/Preview Split while
+retaining the established analysis, Outline, event routing, file operations,
+save/Recovery, and watcher lanes. It does not add bidirectional Source/Preview
+scroll synchronization, Rich Table/Raw editing, diagram execution, remote
+image loading, or a complete attachment lifecycle. PNG, JPEG, and static WebP
+retain bounded local decode; additional formats, insertion, copying, and
+attachment management remain Step 12 work.

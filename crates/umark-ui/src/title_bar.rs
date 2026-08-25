@@ -19,7 +19,7 @@ pub const TITLE_BAR_HEIGHT: f32 = 42.0;
 /// Shared title-bar click callback.
 pub type TitleBarHandler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 
-/// Callbacks for shell controls outside the Source/Preview mode group.
+/// Callbacks for shell controls outside the Edit/Preview/Split mode group.
 #[derive(Clone)]
 pub struct TitleBarHandlers {
     /// Toggle the file sidebar.
@@ -51,7 +51,7 @@ pub fn render_title_bar(
         right_visible,
         ModeSwitcherState::default(),
         ModeSwitcherHandlers {
-            source: std::rc::Rc::new(|_, _, _| {}),
+            edit: std::rc::Rc::new(|_, _, _| {}),
             preview: std::rc::Rc::new(|_, _, _| {}),
             split: std::rc::Rc::new(|_, _, _| {}),
         },

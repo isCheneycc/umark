@@ -21,12 +21,12 @@ ordered writes, corrupt-file backup, debounce, and shutdown handling.
 All persistence filesystem work is blocking by nature and is scheduled on a
 background worker. It is never performed during GPUI render.
 
-## Version 3 schema and Version 1/2 migration
+## Version 4 schema and strict historical migration
 
-The current outer schema is `PersistedApplicationStateV3`:
+The current outer schema is `PersistedApplicationStateV4`:
 
 ```text
-version: 3
+version: 4
 shell:
   theme_preference
   left_sidebar_visible
@@ -51,7 +51,11 @@ document_views[]:
   split_ratio
   source_scroll
   preview_scroll
-  selection
+  source_selection
+  rich_selection
+  rich_scroll_anchor:
+    source_anchor
+    offset_within_block
   outline_heading_utf8_offset
 ```
 
@@ -59,25 +63,37 @@ Autosave defaults to enabled with an 800 ms delay. The delay is validated in
 the inclusive range 200 through 5,000 ms; invalid persisted values fail
 explicitly rather than being clamped.
 
-Version 1 and Version 2 remain historical read types. A valid Version 1 file
-is deliberately migrated in memory by supplying the default Autosave
-preference and an empty `document_views` vector. Version 2 preserves its
-Autosave preference and likewise receives an empty view vector. Restored tabs
-from either older format consequently start in Source mode with a 50/50 ratio
-and default positions. The next accepted structural-state write persists the
-Version 3 form. Unknown future versions are rejected and quarantined; the
-reader does not guess their meaning.
+Versions 1, 2, and 3 remain exact historical read types; their fields are not
+repurposed. Version 1 supplies default Autosave and an empty `document_views`
+vector. Version 2 preserves Autosave and likewise receives no view records.
+Sessions from either format therefore use current Edit defaults.
 
-Every Version 3 view record is keyed either by one path already present in
+Version 3 migration is explicit:
+
+```text
+Source  -> Edit
+Preview -> Preview
+Split   -> Split
+```
+
+Its sole directional `selection` seeds both Version 4 `source_selection` and
+`rich_selection`, preserving the user's location at upgrade time; the two
+selections evolve independently after migration. Rich receives no saved scroll
+anchor. A missing mode in a Version 4 view record defaults to Edit. The next
+accepted structural write persists Version 4. Unknown future versions are
+rejected and quarantined; the reader never guesses their meaning.
+
+Every Version 4 view record is keyed either by one path already present in
 `workspace.open_tabs` or by the stable Recovery ID of an Untitled/recovered
-tab. It stores Source/Preview/Split mode, the last authoritative Split pane, a
-finite Source share clamped to 0.25–0.75, independent Source and Preview scroll
-positions, a directional Source selection with both anchor biases, and the
-current Outline heading as a Source UTF-8 offset. Preview scroll is semantic:
-a top-level render-item index plus an offset within that item, not an unstable
-raw list pixel or `RenderNodeId`. Source and Outline offsets use checked `u64`
-values and are projected to valid boundaries in the loaded current document
-before use.
+tab. It stores Edit/Preview/Split mode, the last authoritative Split pane, a
+finite Source share clamped to 0.25–0.75, independent Source and Preview scroll,
+independent directional Source/Rich selections with both anchor biases, an
+optional Rich source anchor plus finite within-block offset, and the current
+Outline heading as a Source UTF-8 offset. Preview scroll is semantic: a
+top-level render-item index plus an offset within that item, not an unstable
+raw list pixel or `RenderNodeId`. Rich scroll is likewise source-stable rather
+than a mounted-view index. Every Source/Rich/Outline offset uses checked `u64`
+and is projected to a valid current-document UTF-8 boundary before use.
 
 The workspace value is the path-only `WorkspaceRestoreStateV1` from Step 8A.
 It persists no `WorkspaceId`, `TreeNodeId`, `DocumentSessionId`, open file
@@ -91,7 +107,7 @@ invalid sidebar widths, Autosave delay, non-finite presentation coordinates,
 duplicate view identities, file identities outside the open-tab set,
 malformed Recovery IDs, malformed JSON, and exceeded limits are typed errors.
 The application restores at most 100 tabs. Workspace Restore retains its
-10,000-expanded-directory and path-state bounds. Version 3 accepts at most 100
+10,000-expanded-directory and path-state bounds. Version 4 accepts at most 100
 document-view records. Both the UI schema and storage layer apply byte bounds;
 disk reads are capped at 4 MiB.
 
@@ -105,9 +121,9 @@ Structural and restorable presentation changes emit one persistence event.
 Theme choice, manual sidebar visibility/width, Autosave preference, Workspace
 root, expanded directories, file-backed tab order, active file-backed tab,
 per-tab mode/ratio, Source selection/scroll, Preview semantic scroll, and
-current Outline heading are persisted. Render frames, search results,
-document input, Untitled content, parsed/rendered payloads, and Recovery
-progress are not.
+Rich selection/source-anchor scroll, and current Outline heading are persisted.
+Render frames, search results, document input, Untitled content, parsed/
+rendered/Rich projection payloads, image state, and Recovery progress are not.
 
 Normal writes are debounced for 400 ms. The app snapshots DTO bytes on the
 main context and sends a prepared job to the background executor. Each job:
@@ -204,8 +220,10 @@ Restore is best-effort per path:
 - a valid root schedules a fresh background scan;
 - accepted scan data remaps persisted expanded directory paths;
 - existing Markdown tabs load independently;
-- a prepared Version 3 view record follows its canonicalized tab identity;
-- accepted Ready load restores mode, last Split focus, ratio, checked Source selection/scroll,
+- a prepared/migrated Version 4 view record follows its canonicalized tab
+  identity;
+- accepted Ready load restores mode, last Split focus, ratio, checked
+  independent Source/Rich selections, Source scroll, Rich source-anchor scroll,
   and a generation-qualified Preview scroll request;
 - an accepted analysis result restores the current Outline heading only when
   its Source offset still maps to the current document;
@@ -265,8 +283,9 @@ user-manual because the Mac was locked during UI control.
 - The state file contains paths plus bounded Shell, Autosave, and document-view
   preferences only.
 - Autosave contributes only its enabled flag and bounded delay.
-- Document views contribute only mode, bounded geometry, scroll coordinates,
-  directional selection, and one Source heading offset.
+- Document views contribute only mode, bounded geometry, independent
+  directional selections, Source/Rich/Preview scroll coordinates, and one
+  Source heading offset.
 - It never contains Markdown text, unsaved input, Undo, Recovery contents, or
   clipboard, parse-tree, Render Document, search-result, or image data.
 - Reads and writes are size-bounded.
@@ -276,5 +295,6 @@ user-manual because the Mac was locked during UI control.
 - All file-I/O failures are observable and recoverable at launch.
 
 Future document-lifecycle schema changes must use a new version and must not
-repurpose Version 1, Version 2, or Version 3 fields. Untitled content remains
-Recovery-only and is intentionally absent from application state.
+repurpose Version 1, Version 2, Version 3, or Version 4 fields. Untitled
+content remains Recovery-only and is intentionally absent from application
+state.

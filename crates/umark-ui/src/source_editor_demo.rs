@@ -26,9 +26,25 @@ use umark_workspace::{
     DocumentAnalysisSession, DocumentAnalysisState, DocumentOutlineEntry, PreviewRevealRequest,
 };
 
-use crate::document_session::{DocumentViewMode, PreviewDocumentGeneration};
+use crate::{
+    document_session::PreviewDocumentGeneration,
+    read_only_document_surface::{render_input_menu_adapter, render_source_editor_menu_adapter},
+};
 
 const DEMO_PARSE_DEBOUNCE: Duration = Duration::from_millis(60);
+
+/// Presentation lanes retained only by the development Source Editor demo.
+///
+/// Product tabs use `Edit`, `Preview`, and `Split`; the raw Source-only lane
+/// deliberately lives outside that product mode model.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum SourceEditorDevelopmentViewMode {
+    /// Raw Markdown Source Editor diagnostics.
+    #[default]
+    Source,
+    /// Native Preview driven by the demo's accepted parse.
+    Preview,
+}
 
 /// The formal Source Editor demo surface.
 pub struct SourceEditorDemo {
@@ -38,7 +54,7 @@ pub struct SourceEditorDemo {
     replace_input: Entity<InputState>,
     analysis: DocumentAnalysisSession,
     preview: Entity<NativePreview>,
-    view_mode: DocumentViewMode,
+    view_mode: SourceEditorDevelopmentViewMode,
     projected_revision: Option<DocumentRevision>,
     preview_generation: PreviewDocumentGeneration,
     outline_rows: Vec<DocumentOutlineEntry>,
@@ -110,7 +126,7 @@ impl SourceEditorDemo {
             replace_input,
             analysis: DocumentAnalysisSession::new_development_demo(),
             preview,
-            view_mode: DocumentViewMode::Source,
+            view_mode: SourceEditorDevelopmentViewMode::Source,
             projected_revision: None,
             preview_generation: PreviewDocumentGeneration::INITIAL,
             outline_rows: Vec::new(),
@@ -148,7 +164,7 @@ impl SourceEditorDemo {
 
     /// Current Source/Preview choice for the development document.
     #[must_use]
-    pub const fn view_mode(&self) -> DocumentViewMode {
+    pub const fn view_mode(&self) -> SourceEditorDevelopmentViewMode {
         self.view_mode
     }
 
@@ -159,12 +175,11 @@ impl SourceEditorDemo {
     }
 
     /// Switches the demo surface without recreating either entity.
-    pub fn set_view_mode(&mut self, mode: DocumentViewMode, cx: &mut Context<Self>) -> bool {
-        // The formal product session owns Split layout and persistence. The
-        // development demo remains an explicit single-surface diagnostic.
-        if mode == DocumentViewMode::Split {
-            return false;
-        }
+    pub fn set_view_mode(
+        &mut self,
+        mode: SourceEditorDevelopmentViewMode,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if self.view_mode == mode {
             return false;
         }
@@ -183,9 +198,8 @@ impl SourceEditorDemo {
     #[must_use]
     pub fn current_heading(&self) -> Option<PreviewRevealRequest> {
         match self.view_mode {
-            DocumentViewMode::Source => self.source_heading,
-            DocumentViewMode::Preview => self.preview_heading,
-            DocumentViewMode::Split => self.source_heading.or(self.preview_heading),
+            SourceEditorDevelopmentViewMode::Source => self.source_heading,
+            SourceEditorDevelopmentViewMode::Preview => self.preview_heading,
         }
     }
 
@@ -575,9 +589,8 @@ impl SourceEditorDemo {
     /// Focuses the already-existing surface selected by the mode chrome.
     pub fn focus_active_surface(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.view_mode {
-            DocumentViewMode::Source => self.focus_editor(window, cx),
-            DocumentViewMode::Preview => cx.focus_view(&self.preview, window),
-            DocumentViewMode::Split => self.focus_editor(window, cx),
+            SourceEditorDevelopmentViewMode::Source => self.focus_editor(window, cx),
+            SourceEditorDevelopmentViewMode::Preview => cx.focus_view(&self.preview, window),
         }
     }
 
@@ -731,7 +744,7 @@ struct DemoDiagnostics {
 
 impl Render for SourceEditorDemo {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.view_mode == DocumentViewMode::Preview {
+        if self.view_mode == SourceEditorDevelopmentViewMode::Preview {
             let retry_available =
                 matches!(self.analysis.state(), DocumentAnalysisState::Failed { .. });
             let state_label = match self.analysis.state() {
@@ -885,7 +898,8 @@ impl Render for SourceEditorDemo {
             .child(render_diagnostics(&diagnostics, cx))
             .child(self.render_find_bar(cx))
             // The editor fills the remaining vertical space.
-            .child(
+            .child(render_source_editor_menu_adapter(
+                self.editor.clone(),
                 div()
                     .id("editor-container")
                     .key_context(umark_source_editor::KEY_CONTEXT)
@@ -896,14 +910,16 @@ impl Render for SourceEditorDemo {
                     .rounded_md()
                     .overflow_hidden()
                     .track_focus(&self.editor.read(cx).focus_handle(cx))
-                    .child(self.editor.clone()),
-            )
+                    .child(self.editor.clone())
+                    .into_any_element(),
+                cx,
+            ))
             .into_any_element()
     }
 }
 
 impl SourceEditorDemo {
-    fn render_find_bar(&self, cx: &Context<Self>) -> impl IntoElement {
+    fn render_find_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let match_label = match self.editor.read(cx).search_result() {
             Some(result) if result.is_empty() => String::from("No matches"),
             Some(result) => format!("{} / {}", result.current_index() + 1, result.len()),
@@ -913,14 +929,19 @@ impl SourceEditorDemo {
             .w_full()
             .gap_2()
             .child(
-                div()
-                    .flex_1()
-                    .border_1()
-                    .border_color(cx.theme().border)
-                    .rounded_md()
-                    .px_2()
-                    .py_1()
-                    .child(Input::new(&self.find_input.clone())),
+                div().flex_1().min_w_0().child(render_input_menu_adapter(
+                    self.find_input.clone(),
+                    div()
+                        .w_full()
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .rounded_md()
+                        .px_2()
+                        .py_1()
+                        .child(Input::new(&self.find_input.clone()))
+                        .into_any_element(),
+                    cx,
+                )),
             )
             .child(
                 div()
@@ -940,14 +961,19 @@ impl SourceEditorDemo {
                     .on_click(cx.listener(Self::find_next)),
             )
             .child(
-                div()
-                    .w(px(160.))
-                    .border_1()
-                    .border_color(cx.theme().border)
-                    .rounded_md()
-                    .px_2()
-                    .py_1()
-                    .child(Input::new(&self.replace_input.clone())),
+                div().w(px(160.)).child(render_input_menu_adapter(
+                    self.replace_input.clone(),
+                    div()
+                        .w_full()
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .rounded_md()
+                        .px_2()
+                        .py_1()
+                        .child(Input::new(&self.replace_input.clone()))
+                        .into_any_element(),
+                    cx,
+                )),
             )
             .child(
                 Button::new("replace-current")

@@ -17,12 +17,14 @@ use umark_workspace::{
 
 use crate::shell_state::{SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, ShellUiPreferences};
 
-/// Current schema version for [`PersistedApplicationStateV3`].
-pub const APPLICATION_STATE_VERSION: u32 = 3;
+/// Current schema version for [`PersistedApplicationStateV4`].
+pub const APPLICATION_STATE_VERSION: u32 = 4;
 /// Historical schema version accepted for deliberate migration.
 pub const APPLICATION_STATE_V1_VERSION: u32 = 1;
 /// Historical version that introduced autosave preferences.
 pub const APPLICATION_STATE_V2_VERSION: u32 = 2;
+/// Historical version that introduced per-document Source/Preview state.
+pub const APPLICATION_STATE_V3_VERSION: u32 = 3;
 /// Maximum accepted combined application-state JSON size.
 ///
 /// The application storage boundary enforces the same four-MiB ceiling. The
@@ -200,9 +202,9 @@ impl PersistedApplicationStateV2 {
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Hash, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PersistedDocumentViewMode {
-    /// Formal Source Editor only.
+    /// Source-driven Rich Editor surface.
     #[default]
-    Source,
+    Edit,
     /// Native Markdown Preview only.
     Preview,
     /// Source Editor and Native Preview side by side.
@@ -344,6 +346,42 @@ pub struct PersistedPreviewScrollPosition {
     pub offset_within_item: f32,
 }
 
+/// Source-stable scroll anchor for the Rich Editor projection.
+///
+/// The source anchor identifies the projected block while the block-local
+/// logical-pixel offset retains its vertical position. The shell validates the
+/// source boundary against the accepted projection before applying it.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PersistedRichScrollAnchor {
+    /// Stable source anchor for the projected block.
+    pub source_anchor: PersistedTextAnchor,
+    /// Finite, non-negative logical-pixel offset within the projected block.
+    pub offset_within_block: f32,
+}
+
+impl PersistedRichScrollAnchor {
+    /// Creates a checked source-stable Rich Editor scroll anchor.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ApplicationStateError::InvalidNumericField`] when the
+    /// block-local logical-pixel offset is negative or non-finite.
+    pub fn try_new(
+        source_anchor: PersistedTextAnchor,
+        offset_within_block: f32,
+    ) -> Result<Self, ApplicationStateError> {
+        validate_finite_non_negative(
+            "document_views.rich_scroll_anchor.offset_within_block",
+            offset_within_block,
+        )?;
+        Ok(Self {
+            source_anchor,
+            offset_within_block,
+        })
+    }
+}
+
 impl PersistedPreviewScrollPosition {
     /// Creates a checked semantic preview position.
     ///
@@ -429,7 +467,8 @@ impl PersistedDocumentViewIdentity {
 pub struct PersistedDocumentViewState {
     /// Stable file or Recovery identity for the renderer session.
     pub identity: PersistedDocumentViewIdentity,
-    /// User-selected Source, Preview, or Split product surface.
+    /// User-selected Edit, Preview, or Split product surface.
+    #[serde(default)]
     pub mode: PersistedDocumentViewMode,
     /// Last authoritative pane retained independently of the selected mode.
     pub split_focus: PersistedSplitFocus,
@@ -440,18 +479,119 @@ pub struct PersistedDocumentViewState {
     /// Semantic Native Preview scroll position.
     pub preview_scroll: PersistedPreviewScrollPosition,
     /// Directional Source Editor text selection.
-    pub selection: PersistedTextSelection,
+    pub source_selection: PersistedTextSelection,
+    /// Directional Rich Editor text selection, independent from Source.
+    pub rich_selection: PersistedTextSelection,
+    /// Source-stable Rich Editor scroll position, when one was captured.
+    pub rich_scroll_anchor: Option<PersistedRichScrollAnchor>,
     /// Source UTF-8 offset of the last current Outline heading, when known.
     pub outline_heading_utf8_offset: Option<u64>,
 }
 
 impl PersistedDocumentViewState {
-    /// Creates default Source-mode presentation state for `path`.
+    /// Creates default Edit-mode presentation state for `path`.
+    #[must_use]
+    pub fn edit_default(path: PathBuf) -> Self {
+        Self {
+            identity: PersistedDocumentViewIdentity::file(path),
+            mode: PersistedDocumentViewMode::Edit,
+            split_focus: PersistedSplitFocus::Source,
+            split_ratio: PersistedSplitRatio::default(),
+            source_scroll: PersistedSourceScrollPosition::default(),
+            preview_scroll: PersistedPreviewScrollPosition::default(),
+            source_selection: PersistedTextSelection::default(),
+            rich_selection: PersistedTextSelection::default(),
+            rich_scroll_anchor: None,
+            outline_heading_utf8_offset: None,
+        }
+    }
+
+    /// Creates default Edit-mode presentation state for an Untitled/Recovery tab.
+    #[must_use]
+    pub fn edit_default_recovery(recovery_id: RecoveryId) -> Self {
+        Self {
+            identity: PersistedDocumentViewIdentity::recovery(recovery_id),
+            mode: PersistedDocumentViewMode::Edit,
+            split_focus: PersistedSplitFocus::Source,
+            split_ratio: PersistedSplitRatio::default(),
+            source_scroll: PersistedSourceScrollPosition::default(),
+            preview_scroll: PersistedPreviewScrollPosition::default(),
+            source_selection: PersistedTextSelection::default(),
+            rich_selection: PersistedTextSelection::default(),
+            rich_scroll_anchor: None,
+            outline_heading_utf8_offset: None,
+        }
+    }
+
+    fn validate(&self) -> Result<(), ApplicationStateError> {
+        validate_finite_non_negative(
+            "document_views.source_scroll.offset_x",
+            self.source_scroll.offset_x,
+        )?;
+        validate_finite_non_negative(
+            "document_views.source_scroll.offset_y",
+            self.source_scroll.offset_y,
+        )?;
+        validate_finite_non_negative(
+            "document_views.preview_scroll.offset_within_item",
+            self.preview_scroll.offset_within_item,
+        )?;
+        if let Some(anchor) = self.rich_scroll_anchor {
+            validate_finite_non_negative(
+                "document_views.rich_scroll_anchor.offset_within_block",
+                anchor.offset_within_block,
+            )?;
+        }
+        Ok(())
+    }
+}
+
+/// Version-3 product surface retained solely for exact migration.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PersistedDocumentViewModeV3 {
+    /// Historical formal Source Editor surface.
+    #[default]
+    Source,
+    /// Native Markdown Preview only.
+    Preview,
+    /// Source Editor and Native Preview side by side.
+    Split,
+}
+
+/// Historical version-3 per-document presentation state.
+///
+/// This DTO intentionally stays source-compatible with bytes written before
+/// the Rich Editor became the product Edit surface. New callers must use
+/// [`PersistedDocumentViewState`].
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PersistedDocumentViewStateV3 {
+    /// Stable file or Recovery identity for the renderer session.
+    pub identity: PersistedDocumentViewIdentity,
+    /// Historical Source, Preview, or Split product surface.
+    pub mode: PersistedDocumentViewModeV3,
+    /// Last authoritative Source/Preview pane.
+    pub split_focus: PersistedSplitFocus,
+    /// Normalized Source width as a fraction of the split content width.
+    pub split_ratio: PersistedSplitRatio,
+    /// Source Editor scroll position.
+    pub source_scroll: PersistedSourceScrollPosition,
+    /// Semantic Native Preview scroll position.
+    pub preview_scroll: PersistedPreviewScrollPosition,
+    /// Historical Source Editor directional selection.
+    pub selection: PersistedTextSelection,
+    /// Source UTF-8 offset of the last current Outline heading, when known.
+    pub outline_heading_utf8_offset: Option<u64>,
+}
+
+impl PersistedDocumentViewStateV3 {
+    /// Creates the historical default Source presentation for a file.
     #[must_use]
     pub fn source_default(path: PathBuf) -> Self {
         Self {
             identity: PersistedDocumentViewIdentity::file(path),
-            mode: PersistedDocumentViewMode::Source,
+            mode: PersistedDocumentViewModeV3::Source,
             split_focus: PersistedSplitFocus::Source,
             split_ratio: PersistedSplitRatio::default(),
             source_scroll: PersistedSourceScrollPosition::default(),
@@ -461,12 +601,12 @@ impl PersistedDocumentViewState {
         }
     }
 
-    /// Creates default Source-mode presentation state for an Untitled/Recovery tab.
+    /// Creates the historical default Source presentation for Recovery state.
     #[must_use]
     pub fn source_default_recovery(recovery_id: RecoveryId) -> Self {
         Self {
             identity: PersistedDocumentViewIdentity::recovery(recovery_id),
-            mode: PersistedDocumentViewMode::Source,
+            mode: PersistedDocumentViewModeV3::Source,
             split_focus: PersistedSplitFocus::Source,
             split_ratio: PersistedSplitRatio::default(),
             source_scroll: PersistedSourceScrollPosition::default(),
@@ -488,19 +628,129 @@ impl PersistedDocumentViewState {
         validate_finite_non_negative(
             "document_views.preview_scroll.offset_within_item",
             self.preview_scroll.offset_within_item,
-        )?;
-        Ok(())
+        )
     }
 }
 
-/// Current application-state payload with per-document presentation state.
-///
-/// Version 3 remains content-free. View records use either an open file path
-/// or a stable Recovery slot and store bounded presentation coordinates, but
-/// never document text or other content-derived caches.
+/// Historical application-state payload with Source/Preview view state.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PersistedApplicationStateV3 {
+    /// Must equal [`APPLICATION_STATE_V3_VERSION`].
+    pub version: u32,
+    /// Renderer-neutral appearance and sidebar preferences.
+    pub shell: ShellUiPreferences,
+    /// Validated application autosave policy.
+    pub autosave: AutosavePreferences,
+    /// Path-only workspace and file-backed tab restore state.
+    pub workspace: WorkspaceRestoreStateV1,
+    /// Historical per-document Source/Preview state.
+    pub document_views: Vec<PersistedDocumentViewStateV3>,
+}
+
+impl Default for PersistedApplicationStateV3 {
+    fn default() -> Self {
+        Self {
+            version: APPLICATION_STATE_V3_VERSION,
+            shell: ShellUiPreferences::default(),
+            autosave: AutosavePreferences::default(),
+            workspace: WorkspaceRestoreStateV1::default(),
+            document_views: Vec::new(),
+        }
+    }
+}
+
+impl PersistedApplicationStateV3 {
+    /// Encodes an exact, validated version-3 payload as readable JSON.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed error for invalid state, serialization failure, or an
+    /// oversized result.
+    pub fn to_json_pretty(&self) -> Result<Vec<u8>, ApplicationStateError> {
+        self.validate()?;
+        let output = serde_json::to_vec_pretty(self)
+            .map_err(|error| ApplicationStateError::InvalidJson(error.to_string()))?;
+        enforce_json_size(output.len())?;
+        Ok(output)
+    }
+
+    /// Decodes version 3 or deliberately migrates valid version 1 and 2 data.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed error for malformed, oversized, unsupported, or
+    /// structurally invalid input.
+    pub fn from_json(input: &[u8]) -> Result<Self, ApplicationStateError> {
+        enforce_json_size(input.len())?;
+        let envelope: ApplicationStateVersionEnvelope = serde_json::from_slice(input)
+            .map_err(|error| ApplicationStateError::InvalidJson(error.to_string()))?;
+        let state = match envelope.version {
+            APPLICATION_STATE_V1_VERSION => {
+                let previous: PersistedApplicationStateV1 = decode_json(input)?;
+                previous.validate()?;
+                Self {
+                    version: APPLICATION_STATE_V3_VERSION,
+                    shell: previous.shell,
+                    autosave: AutosavePreferences::default(),
+                    workspace: previous.workspace,
+                    document_views: Vec::new(),
+                }
+            }
+            APPLICATION_STATE_V2_VERSION => {
+                let previous: PersistedApplicationStateV2 = decode_json(input)?;
+                previous.validate()?;
+                Self {
+                    version: APPLICATION_STATE_V3_VERSION,
+                    shell: previous.shell,
+                    autosave: previous.autosave,
+                    workspace: previous.workspace,
+                    document_views: Vec::new(),
+                }
+            }
+            APPLICATION_STATE_V3_VERSION => {
+                let state: Self = decode_json(input)?;
+                state.validate()?;
+                state
+            }
+            actual => {
+                return Err(ApplicationStateError::UnsupportedVersion {
+                    actual,
+                    expected: APPLICATION_STATE_V3_VERSION,
+                });
+            }
+        };
+        state.validate()?;
+        Ok(state)
+    }
+
+    /// Validates all bounded version-3 fields without probing the filesystem.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed error for any schema, geometry, identity, or collection
+    /// invariant violation.
+    pub fn validate(&self) -> Result<(), ApplicationStateError> {
+        if self.version != APPLICATION_STATE_V3_VERSION {
+            return Err(ApplicationStateError::UnsupportedVersion {
+                actual: self.version,
+                expected: APPLICATION_STATE_V3_VERSION,
+            });
+        }
+        validate_autosave(&self.autosave)?;
+        validate_document_view_limit(self.document_views.len())?;
+        validate_common(&self.shell, &self.workspace)?;
+        validate_document_views_v3(&self.workspace, &self.document_views)
+    }
+}
+
+/// Current application-state payload with Edit/Preview/Split presentation.
+///
+/// Version 4 remains content-free. Source and Rich selections are independent,
+/// Rich scroll is source-anchored, and parse/projection state is never saved.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PersistedApplicationStateV4 {
     /// Must equal [`APPLICATION_STATE_VERSION`].
     pub version: u32,
     /// Renderer-neutral appearance and sidebar preferences.
@@ -509,11 +759,11 @@ pub struct PersistedApplicationStateV3 {
     pub autosave: AutosavePreferences,
     /// Path-only workspace and file-backed tab restore state.
     pub workspace: WorkspaceRestoreStateV1,
-    /// File- or Recovery-keyed per-document view state, bounded to 100 records.
+    /// File- or Recovery-keyed Edit/Preview/Split state.
     pub document_views: Vec<PersistedDocumentViewState>,
 }
 
-impl Default for PersistedApplicationStateV3 {
+impl Default for PersistedApplicationStateV4 {
     fn default() -> Self {
         Self {
             version: APPLICATION_STATE_VERSION,
@@ -525,13 +775,13 @@ impl Default for PersistedApplicationStateV3 {
     }
 }
 
-impl PersistedApplicationStateV3 {
-    /// Encodes a validated version-3 state payload as readable JSON.
+impl PersistedApplicationStateV4 {
+    /// Encodes a validated version-4 state payload as readable JSON.
     ///
     /// # Errors
     ///
-    /// Returns a typed error for invalid schema, collection, path, geometry,
-    /// autosave, workspace, serialization, or payload-size state.
+    /// Returns a typed error for invalid state, serialization failure, or an
+    /// oversized result.
     pub fn to_json_pretty(&self) -> Result<Vec<u8>, ApplicationStateError> {
         self.validate()?;
         let output = serde_json::to_vec_pretty(self)
@@ -540,24 +790,23 @@ impl PersistedApplicationStateV3 {
         Ok(output)
     }
 
-    /// Decodes version 3 or deliberately migrates valid version 1 and 2 data.
+    /// Decodes version 4 or deliberately migrates valid versions 1 through 3.
     ///
-    /// Older states receive an empty `document_views` vector. The shell
-    /// consequently applies Source mode and default positions to restored
-    /// tabs. Unknown versions and unknown version-3 fields fail closed.
+    /// Version-3 Source mode becomes Edit. Its sole Source selection seeds
+    /// both independent version-4 selections so the upgrade preserves the
+    /// user's location without coupling later Source and Rich movement.
     ///
     /// # Errors
     ///
-    /// Returns a typed error when the payload is oversized, malformed,
-    /// unsupported, or structurally invalid.
+    /// Returns a typed error for malformed, oversized, unsupported, or
+    /// structurally invalid input.
     pub fn from_json(input: &[u8]) -> Result<Self, ApplicationStateError> {
         enforce_json_size(input.len())?;
         let envelope: ApplicationStateVersionEnvelope = serde_json::from_slice(input)
             .map_err(|error| ApplicationStateError::InvalidJson(error.to_string()))?;
         let state = match envelope.version {
             APPLICATION_STATE_V1_VERSION => {
-                let previous: PersistedApplicationStateV1 = serde_json::from_slice(input)
-                    .map_err(|error| ApplicationStateError::InvalidJson(error.to_string()))?;
+                let previous: PersistedApplicationStateV1 = decode_json(input)?;
                 previous.validate()?;
                 Self {
                     version: APPLICATION_STATE_VERSION,
@@ -568,8 +817,7 @@ impl PersistedApplicationStateV3 {
                 }
             }
             APPLICATION_STATE_V2_VERSION => {
-                let previous: PersistedApplicationStateV2 = serde_json::from_slice(input)
-                    .map_err(|error| ApplicationStateError::InvalidJson(error.to_string()))?;
+                let previous: PersistedApplicationStateV2 = decode_json(input)?;
                 previous.validate()?;
                 Self {
                     version: APPLICATION_STATE_VERSION,
@@ -579,9 +827,23 @@ impl PersistedApplicationStateV3 {
                     document_views: Vec::new(),
                 }
             }
+            APPLICATION_STATE_V3_VERSION => {
+                let previous: PersistedApplicationStateV3 = decode_json(input)?;
+                previous.validate()?;
+                Self {
+                    version: APPLICATION_STATE_VERSION,
+                    shell: previous.shell,
+                    autosave: previous.autosave,
+                    workspace: previous.workspace,
+                    document_views: previous
+                        .document_views
+                        .into_iter()
+                        .map(migrate_document_view_v3)
+                        .collect(),
+                }
+            }
             APPLICATION_STATE_VERSION => {
-                let state: Self = serde_json::from_slice(input)
-                    .map_err(|error| ApplicationStateError::InvalidJson(error.to_string()))?;
+                let state: Self = decode_json(input)?;
                 state.validate()?;
                 state
             }
@@ -596,7 +858,12 @@ impl PersistedApplicationStateV3 {
         Ok(state)
     }
 
-    /// Validates all bounded fields without probing the filesystem.
+    /// Validates all bounded version-4 fields without probing the filesystem.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed error for any schema, geometry, identity, or collection
+    /// invariant violation.
     pub fn validate(&self) -> Result<(), ApplicationStateError> {
         if self.version != APPLICATION_STATE_VERSION {
             return Err(ApplicationStateError::UnsupportedVersion {
@@ -604,13 +871,39 @@ impl PersistedApplicationStateV3 {
                 expected: APPLICATION_STATE_VERSION,
             });
         }
-        self.autosave.validate().map_err(|error| {
-            ApplicationStateError::InvalidAutosavePreferences(error.to_string())
-        })?;
-        validate_document_view_limit(&self.document_views)?;
+        validate_autosave(&self.autosave)?;
+        validate_document_view_limit(self.document_views.len())?;
         validate_common(&self.shell, &self.workspace)?;
         validate_document_views(&self.workspace, &self.document_views)
     }
+}
+
+fn migrate_document_view_v3(previous: PersistedDocumentViewStateV3) -> PersistedDocumentViewState {
+    let mode = match previous.mode {
+        PersistedDocumentViewModeV3::Source => PersistedDocumentViewMode::Edit,
+        PersistedDocumentViewModeV3::Preview => PersistedDocumentViewMode::Preview,
+        PersistedDocumentViewModeV3::Split => PersistedDocumentViewMode::Split,
+    };
+    PersistedDocumentViewState {
+        identity: previous.identity,
+        mode,
+        split_focus: previous.split_focus,
+        split_ratio: previous.split_ratio,
+        source_scroll: previous.source_scroll,
+        preview_scroll: previous.preview_scroll,
+        source_selection: previous.selection,
+        rich_selection: previous.selection,
+        rich_scroll_anchor: None,
+        outline_heading_utf8_offset: previous.outline_heading_utf8_offset,
+    }
+}
+
+fn decode_json<T>(input: &[u8]) -> Result<T, ApplicationStateError>
+where
+    T: for<'de> Deserialize<'de>,
+{
+    serde_json::from_slice(input)
+        .map_err(|error| ApplicationStateError::InvalidJson(error.to_string()))
 }
 
 #[derive(Deserialize)]
@@ -676,17 +969,48 @@ fn validate_document_views(
     Ok(())
 }
 
-fn validate_document_view_limit(
-    document_views: &[PersistedDocumentViewState],
+fn validate_document_views_v3(
+    workspace: &WorkspaceRestoreStateV1,
+    document_views: &[PersistedDocumentViewStateV3],
 ) -> Result<(), ApplicationStateError> {
-    if document_views.len() > MAX_PERSISTED_DOCUMENT_VIEWS {
+    let open_paths = workspace.open_tabs.iter().collect::<HashSet<_>>();
+    let mut view_identities = HashSet::with_capacity(document_views.len());
+    for view in document_views {
+        if !view_identities.insert(&view.identity) {
+            return Err(ApplicationStateError::DuplicateDocumentViewIdentity(
+                view.identity.clone(),
+            ));
+        }
+        match &view.identity {
+            PersistedDocumentViewIdentity::File { path } if !open_paths.contains(path) => {
+                return Err(ApplicationStateError::DocumentViewPathNotOpen(path.clone()));
+            }
+            PersistedDocumentViewIdentity::File { .. } => {}
+            PersistedDocumentViewIdentity::Recovery { .. } => {
+                view.identity.parsed_recovery_id()?;
+            }
+        }
+        view.validate()?;
+    }
+    Ok(())
+}
+
+fn validate_document_view_limit(actual: usize) -> Result<(), ApplicationStateError> {
+    if actual > MAX_PERSISTED_DOCUMENT_VIEWS {
         return Err(ApplicationStateError::FieldLimitExceeded {
             field: "document_views",
-            actual: document_views.len(),
+            actual,
             limit: MAX_PERSISTED_DOCUMENT_VIEWS,
         });
     }
     Ok(())
+}
+
+fn validate_autosave(autosave: &AutosavePreferences) -> Result<(), ApplicationStateError> {
+    autosave
+        .validate()
+        .map(|_| ())
+        .map_err(|error| ApplicationStateError::InvalidAutosavePreferences(error.to_string()))
 }
 
 fn validate_finite_non_negative(
@@ -1033,7 +1357,7 @@ mod tests {
 
     #[test]
     fn schema_has_no_document_undo_or_clipboard_payload_fields() -> Result<(), serde_json::Error> {
-        let value = serde_json::to_value(PersistedApplicationStateV3::default())?;
+        let value = serde_json::to_value(PersistedApplicationStateV4::default())?;
         let text = value.to_string();
         for forbidden in [
             "document_text",
@@ -1063,9 +1387,9 @@ mod tests {
                 ..WorkspaceRestoreStateV1::default()
             },
             document_views: vec![
-                PersistedDocumentViewState {
+                PersistedDocumentViewStateV3 {
                     identity: PersistedDocumentViewIdentity::file(first),
-                    mode: PersistedDocumentViewMode::Split,
+                    mode: PersistedDocumentViewModeV3::Split,
                     split_focus: PersistedSplitFocus::Preview,
                     split_ratio: PersistedSplitRatio::try_new(0.9)?,
                     source_scroll: PersistedSourceScrollPosition::try_new(18.0, 144.5)?,
@@ -1082,9 +1406,9 @@ mod tests {
                     },
                     outline_heading_utf8_offset: Some(7),
                 },
-                PersistedDocumentViewState {
-                    mode: PersistedDocumentViewMode::Preview,
-                    ..PersistedDocumentViewState::source_default(second)
+                PersistedDocumentViewStateV3 {
+                    mode: PersistedDocumentViewModeV3::Preview,
+                    ..PersistedDocumentViewStateV3::source_default(second)
                 },
             ],
             ..PersistedApplicationStateV3::default()
@@ -1122,7 +1446,7 @@ mod tests {
             ..PersistedApplicationStateV1::default()
         };
         let from_one = PersistedApplicationStateV3::from_json(&version_one.to_json_pretty()?)?;
-        assert_eq!(from_one.version, APPLICATION_STATE_VERSION);
+        assert_eq!(from_one.version, APPLICATION_STATE_V3_VERSION);
         assert_eq!(from_one.workspace, version_one.workspace);
         assert_eq!(from_one.autosave, AutosavePreferences::default());
         assert!(from_one.document_views.is_empty());
@@ -1137,7 +1461,7 @@ mod tests {
             ..PersistedApplicationStateV2::default()
         };
         let from_two = PersistedApplicationStateV3::from_json(&version_two.to_json_pretty()?)?;
-        assert_eq!(from_two.version, APPLICATION_STATE_VERSION);
+        assert_eq!(from_two.version, APPLICATION_STATE_V3_VERSION);
         assert_eq!(from_two.workspace, version_two.workspace);
         assert_eq!(from_two.autosave, version_two.autosave);
         assert!(from_two.document_views.is_empty());
@@ -1147,7 +1471,7 @@ mod tests {
     #[test]
     fn document_view_paths_are_unique_bounded_and_open() {
         let path = PathBuf::from("/workspace/open.md");
-        let view = PersistedDocumentViewState::source_default(path.clone());
+        let view = PersistedDocumentViewStateV3::source_default(path.clone());
         let duplicate = PersistedApplicationStateV3 {
             workspace: WorkspaceRestoreStateV1 {
                 open_tabs: vec![path.clone()],
@@ -1169,7 +1493,9 @@ mod tests {
                 open_tabs: vec![path],
                 ..WorkspaceRestoreStateV1::default()
             },
-            document_views: vec![PersistedDocumentViewState::source_default(missing.clone())],
+            document_views: vec![PersistedDocumentViewStateV3::source_default(
+                missing.clone(),
+            )],
             ..PersistedApplicationStateV3::default()
         };
         assert!(matches!(
@@ -1178,7 +1504,7 @@ mod tests {
         ));
 
         let recovery_id = RecoveryId::from_stable_key(b"persisted-view-recovery");
-        let recovery_view = PersistedDocumentViewState::source_default_recovery(recovery_id);
+        let recovery_view = PersistedDocumentViewStateV3::source_default_recovery(recovery_id);
         let recovery_state = PersistedApplicationStateV3 {
             document_views: vec![recovery_view.clone()],
             ..PersistedApplicationStateV3::default()
@@ -1197,11 +1523,11 @@ mod tests {
         );
 
         let malformed_recovery = PersistedApplicationStateV3 {
-            document_views: vec![PersistedDocumentViewState {
+            document_views: vec![PersistedDocumentViewStateV3 {
                 identity: PersistedDocumentViewIdentity::Recovery {
                     recovery_id: String::from("not-a-recovery-id"),
                 },
-                ..PersistedDocumentViewState::source_default_recovery(recovery_id)
+                ..PersistedDocumentViewStateV3::source_default_recovery(recovery_id)
             }],
             ..PersistedApplicationStateV3::default()
         };
@@ -1220,7 +1546,7 @@ mod tests {
             },
             document_views: paths
                 .into_iter()
-                .map(PersistedDocumentViewState::source_default)
+                .map(PersistedDocumentViewStateV3::source_default)
                 .collect(),
             ..PersistedApplicationStateV3::default()
         };
@@ -1248,6 +1574,32 @@ mod tests {
         assert!(PersistedSourceScrollPosition::try_new(-1.0, 0.0).is_err());
         assert!(PersistedSourceScrollPosition::try_new(0.0, -1.0).is_err());
         assert!(PersistedPreviewScrollPosition::try_new(0, f32::INFINITY).is_err());
+        assert!(
+            PersistedRichScrollAnchor::try_new(PersistedTextAnchor::default(), f32::NAN).is_err()
+        );
+
+        let rich_path = PathBuf::from("/workspace/rich-invalid.md");
+        let invalid_rich = PersistedApplicationStateV4 {
+            workspace: WorkspaceRestoreStateV1 {
+                open_tabs: vec![rich_path.clone()],
+                ..WorkspaceRestoreStateV1::default()
+            },
+            document_views: vec![PersistedDocumentViewState {
+                rich_scroll_anchor: Some(PersistedRichScrollAnchor {
+                    source_anchor: PersistedTextAnchor::default(),
+                    offset_within_block: -1.0,
+                }),
+                ..PersistedDocumentViewState::edit_default(rich_path)
+            }],
+            ..PersistedApplicationStateV4::default()
+        };
+        assert!(matches!(
+            invalid_rich.validate(),
+            Err(ApplicationStateError::InvalidNumericField {
+                field: "document_views.rich_scroll_anchor.offset_within_block",
+                ..
+            })
+        ));
 
         let path = PathBuf::from("/workspace/open.md");
         let invalid = PersistedApplicationStateV3 {
@@ -1255,12 +1607,12 @@ mod tests {
                 open_tabs: vec![path.clone()],
                 ..WorkspaceRestoreStateV1::default()
             },
-            document_views: vec![PersistedDocumentViewState {
+            document_views: vec![PersistedDocumentViewStateV3 {
                 source_scroll: PersistedSourceScrollPosition {
                     offset_x: 0.0,
                     offset_y: -2.0,
                 },
-                ..PersistedDocumentViewState::source_default(path)
+                ..PersistedDocumentViewStateV3::source_default(path)
             }],
             ..PersistedApplicationStateV3::default()
         };
@@ -1277,7 +1629,7 @@ mod tests {
                 open_tabs: vec![PathBuf::from("/workspace/clamped.md")],
                 ..WorkspaceRestoreStateV1::default()
             },
-            document_views: vec![PersistedDocumentViewState::source_default(PathBuf::from(
+            document_views: vec![PersistedDocumentViewStateV3::source_default(PathBuf::from(
                 "/workspace/clamped.md",
             ))],
             ..PersistedApplicationStateV3::default()
@@ -1300,7 +1652,7 @@ mod tests {
                 open_tabs: vec![path.clone()],
                 ..WorkspaceRestoreStateV1::default()
             },
-            document_views: vec![PersistedDocumentViewState {
+            document_views: vec![PersistedDocumentViewStateV3 {
                 selection: PersistedTextSelection {
                     anchor: PersistedTextAnchor {
                         utf8_offset: u64::MAX,
@@ -1313,7 +1665,7 @@ mod tests {
                 },
                 preview_scroll: PersistedPreviewScrollPosition::try_new(u64::MAX, 0.0)?,
                 outline_heading_utf8_offset: Some(u64::MAX),
-                ..PersistedDocumentViewState::source_default(path)
+                ..PersistedDocumentViewStateV3::source_default(path)
             }],
             ..PersistedApplicationStateV3::default()
         };
@@ -1324,5 +1676,229 @@ mod tests {
             Err(ApplicationStateError::InvalidJson(_))
         ));
         Ok(())
+    }
+
+    #[test]
+    fn version_four_roundtrip_preserves_independent_editor_state()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let path = PathBuf::from("/workspace/rich.md");
+        let source_selection = PersistedTextSelection {
+            anchor: PersistedTextAnchor {
+                utf8_offset: 3,
+                bias: PersistedAnchorBias::Before,
+            },
+            head: PersistedTextAnchor {
+                utf8_offset: 8,
+                bias: PersistedAnchorBias::After,
+            },
+        };
+        let rich_selection = PersistedTextSelection {
+            anchor: PersistedTextAnchor {
+                utf8_offset: 21,
+                bias: PersistedAnchorBias::After,
+            },
+            head: PersistedTextAnchor {
+                utf8_offset: 13,
+                bias: PersistedAnchorBias::Before,
+            },
+        };
+        let rich_scroll_anchor = PersistedRichScrollAnchor::try_new(
+            PersistedTextAnchor {
+                utf8_offset: 144,
+                bias: PersistedAnchorBias::Before,
+            },
+            17.0,
+        )?;
+        let state = PersistedApplicationStateV4 {
+            workspace: WorkspaceRestoreStateV1 {
+                open_tabs: vec![path.clone()],
+                active_tab: Some(path.clone()),
+                ..WorkspaceRestoreStateV1::default()
+            },
+            document_views: vec![PersistedDocumentViewState {
+                mode: PersistedDocumentViewMode::Split,
+                split_focus: PersistedSplitFocus::Preview,
+                split_ratio: PersistedSplitRatio::try_new(0.625)?,
+                source_scroll: PersistedSourceScrollPosition::try_new(11.0, 72.5)?,
+                preview_scroll: PersistedPreviewScrollPosition::try_new(9, 3.5)?,
+                source_selection,
+                rich_selection,
+                rich_scroll_anchor: Some(rich_scroll_anchor),
+                outline_heading_utf8_offset: Some(137),
+                ..PersistedDocumentViewState::edit_default(path)
+            }],
+            ..PersistedApplicationStateV4::default()
+        };
+
+        let encoded = state.to_json_pretty()?;
+        let decoded = PersistedApplicationStateV4::from_json(&encoded)?;
+        assert_eq!(decoded, state);
+        assert_eq!(decoded.document_views[0].source_selection, source_selection);
+        assert_eq!(decoded.document_views[0].rich_selection, rich_selection);
+        assert_eq!(
+            decoded.document_views[0].rich_scroll_anchor,
+            Some(rich_scroll_anchor)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn version_three_modes_migrate_explicitly_to_version_four()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let source_path = PathBuf::from("/workspace/source.md");
+        let preview_path = PathBuf::from("/workspace/preview.md");
+        let split_path = PathBuf::from("/workspace/split.md");
+        let legacy_selection = PersistedTextSelection {
+            anchor: PersistedTextAnchor {
+                utf8_offset: 42,
+                bias: PersistedAnchorBias::After,
+            },
+            head: PersistedTextAnchor {
+                utf8_offset: 7,
+                bias: PersistedAnchorBias::Before,
+            },
+        };
+        let legacy = PersistedApplicationStateV3 {
+            workspace: WorkspaceRestoreStateV1 {
+                open_tabs: vec![
+                    source_path.clone(),
+                    preview_path.clone(),
+                    split_path.clone(),
+                ],
+                active_tab: Some(source_path.clone()),
+                ..WorkspaceRestoreStateV1::default()
+            },
+            document_views: vec![
+                PersistedDocumentViewStateV3 {
+                    selection: legacy_selection,
+                    ..PersistedDocumentViewStateV3::source_default(source_path)
+                },
+                PersistedDocumentViewStateV3 {
+                    mode: PersistedDocumentViewModeV3::Preview,
+                    ..PersistedDocumentViewStateV3::source_default(preview_path)
+                },
+                PersistedDocumentViewStateV3 {
+                    mode: PersistedDocumentViewModeV3::Split,
+                    ..PersistedDocumentViewStateV3::source_default(split_path)
+                },
+            ],
+            ..PersistedApplicationStateV3::default()
+        };
+
+        let migrated = PersistedApplicationStateV4::from_json(&legacy.to_json_pretty()?)?;
+        assert_eq!(migrated.version, APPLICATION_STATE_VERSION);
+        assert_eq!(
+            migrated
+                .document_views
+                .iter()
+                .map(|view| view.mode)
+                .collect::<Vec<_>>(),
+            vec![
+                PersistedDocumentViewMode::Edit,
+                PersistedDocumentViewMode::Preview,
+                PersistedDocumentViewMode::Split,
+            ]
+        );
+        assert_eq!(
+            migrated.document_views[0].source_selection,
+            legacy_selection
+        );
+        assert_eq!(migrated.document_views[0].rich_selection, legacy_selection);
+        assert_eq!(migrated.document_views[0].rich_scroll_anchor, None);
+        Ok(())
+    }
+
+    #[test]
+    fn missing_version_four_mode_defaults_to_edit_and_unknown_fields_fail_closed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let path = PathBuf::from("/workspace/default-mode.md");
+        let state = PersistedApplicationStateV4 {
+            workspace: WorkspaceRestoreStateV1 {
+                open_tabs: vec![path.clone()],
+                ..WorkspaceRestoreStateV1::default()
+            },
+            document_views: vec![PersistedDocumentViewState::edit_default(path)],
+            ..PersistedApplicationStateV4::default()
+        };
+        let mut without_mode = serde_json::to_value(&state)?;
+        let Some(view) = without_mode["document_views"][0].as_object_mut() else {
+            panic!("version-four document view was not a JSON object");
+        };
+        assert_eq!(view.remove("mode"), Some(serde_json::json!("edit")));
+        let decoded = PersistedApplicationStateV4::from_json(&serde_json::to_vec(&without_mode)?)?;
+        assert_eq!(
+            decoded.document_views[0].mode,
+            PersistedDocumentViewMode::Edit
+        );
+
+        let mut unknown = serde_json::to_value(state)?;
+        unknown["document_views"][0]["future_projection"] = serde_json::json!(true);
+        assert!(matches!(
+            PersistedApplicationStateV4::from_json(&serde_json::to_vec(&unknown)?),
+            Err(ApplicationStateError::InvalidJson(_))
+        ));
+
+        let mut unknown_version = serde_json::to_value(PersistedApplicationStateV4::default())?;
+        unknown_version["version"] = serde_json::json!(99);
+        assert!(matches!(
+            PersistedApplicationStateV4::from_json(&serde_json::to_vec(&unknown_version)?),
+            Err(ApplicationStateError::UnsupportedVersion {
+                actual: 99,
+                expected: APPLICATION_STATE_VERSION,
+            })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn versions_one_and_two_migrate_directly_to_four_without_view_caches()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let version_one = PersistedApplicationStateV1::default();
+        let from_one = PersistedApplicationStateV4::from_json(&version_one.to_json_pretty()?)?;
+        assert_eq!(from_one.version, APPLICATION_STATE_VERSION);
+        assert_eq!(from_one.autosave, AutosavePreferences::default());
+        assert!(from_one.document_views.is_empty());
+
+        let version_two = PersistedApplicationStateV2 {
+            autosave: AutosavePreferences::try_new(false, 1_800)?,
+            ..PersistedApplicationStateV2::default()
+        };
+        let from_two = PersistedApplicationStateV4::from_json(&version_two.to_json_pretty()?)?;
+        assert_eq!(from_two.version, APPLICATION_STATE_VERSION);
+        assert_eq!(from_two.autosave, version_two.autosave);
+        assert!(from_two.document_views.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn version_four_rejects_duplicate_or_non_open_document_view_identity() {
+        let open = PathBuf::from("/workspace/open.md");
+        let view = PersistedDocumentViewState::edit_default(open.clone());
+        let duplicate = PersistedApplicationStateV4 {
+            workspace: WorkspaceRestoreStateV1 {
+                open_tabs: vec![open.clone()],
+                ..WorkspaceRestoreStateV1::default()
+            },
+            document_views: vec![view.clone(), view],
+            ..PersistedApplicationStateV4::default()
+        };
+        assert!(matches!(
+            duplicate.validate(),
+            Err(ApplicationStateError::DuplicateDocumentViewIdentity(_))
+        ));
+
+        let missing = PathBuf::from("/workspace/missing.md");
+        let not_open = PersistedApplicationStateV4 {
+            workspace: WorkspaceRestoreStateV1 {
+                open_tabs: vec![open],
+                ..WorkspaceRestoreStateV1::default()
+            },
+            document_views: vec![PersistedDocumentViewState::edit_default(missing.clone())],
+            ..PersistedApplicationStateV4::default()
+        };
+        assert!(matches!(
+            not_open.validate(),
+            Err(ApplicationStateError::DocumentViewPathNotOpen(path)) if path == missing
+        ));
     }
 }

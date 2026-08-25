@@ -1,4 +1,4 @@
-//! Honest Source/Preview/Split chrome over the formal document entities.
+//! Honest Edit/Preview/Split chrome over the formal document entities.
 
 use std::rc::Rc;
 
@@ -17,19 +17,19 @@ pub type ModeSwitcherHandler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 pub struct ModeSwitcherState {
     /// Current per-tab mode, or `None` when no document/demo is active.
     pub active: Option<DocumentViewMode>,
-    /// Whether a Source surface exists.
-    pub source_enabled: bool,
+    /// Whether a Rich Edit surface exists.
+    pub edit_enabled: bool,
     /// Whether a Preview-capable document session exists.
     pub preview_enabled: bool,
-    /// Whether both formal entities can be shown side by side.
+    /// Whether the Source and Preview entities can be shown side by side.
     pub split_enabled: bool,
 }
 
 /// Stable callbacks for the three implemented presentation modes.
 #[derive(Clone)]
 pub struct ModeSwitcherHandlers {
-    /// Activate the existing Source surface.
-    pub source: ModeSwitcherHandler,
+    /// Activate the existing source-driven Rich Edit surface.
+    pub edit: ModeSwitcherHandler,
     /// Activate the existing native Preview surface.
     pub preview: ModeSwitcherHandler,
     /// Activate the side-by-side Source and Preview surface.
@@ -42,18 +42,18 @@ pub fn render_mode_switcher(
     state: ModeSwitcherState,
     handlers: ModeSwitcherHandlers,
 ) -> AnyElement {
-    let source = handlers.source;
+    let edit = handlers.edit;
     let preview = handlers.preview;
     let split = handlers.split;
     h_flex()
         .gap_1()
         .child(
-            Button::new("document-mode-source")
-                .label("Source")
-                .tooltip("Show the Markdown source")
-                .toggled(state.active == Some(DocumentViewMode::Source))
-                .disabled(!state.source_enabled)
-                .on_click(move |event, window, cx| source(event, window, cx)),
+            Button::new("document-mode-edit")
+                .label("Edit")
+                .tooltip("Edit the source-backed rich document")
+                .toggled(state.active == Some(DocumentViewMode::Edit))
+                .disabled(!state.edit_enabled)
+                .on_click(move |event, window, cx| edit(event, window, cx)),
         )
         .child(
             Button::new("document-mode-preview")
@@ -79,17 +79,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn formal_chrome_exposes_real_source_preview_and_split_state() {
+    fn formal_chrome_exposes_real_edit_preview_and_split_state() {
         let state = ModeSwitcherState {
             active: Some(DocumentViewMode::Preview),
-            source_enabled: true,
+            edit_enabled: true,
             preview_enabled: true,
             split_enabled: true,
         };
         assert_eq!(state.active, Some(DocumentViewMode::Preview));
-        assert!(state.source_enabled);
+        assert!(state.edit_enabled);
         assert!(state.preview_enabled);
         assert!(state.split_enabled);
-        assert!(!include_str!("mode_switcher.rs").contains("label(\"Edit\")"));
+        assert!(include_str!("mode_switcher.rs").contains("label(\"Edit\")"));
+        assert!(!include_str!("mode_switcher.rs").contains("label(\"Source\")"));
     }
 }

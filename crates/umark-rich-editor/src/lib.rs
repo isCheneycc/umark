@@ -53,7 +53,7 @@ pub mod virtualization;
 /// Typed prefix index for the platform-visible document.
 pub mod visual_text_index;
 
-pub use editor::{RichEditor, RichEditorError};
+pub use editor::{RichEditor, RichEditorError, RichScrollPosition};
 pub use events::RichEditorEvent;
 pub use formatting::{
     FormattingCommand, FormattingDecision, FormattingPlan, FormattingPlanner,

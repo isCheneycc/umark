@@ -25,7 +25,10 @@ use umark_workspace::{
     DocumentAnalysisSession, DocumentAnalysisState,
 };
 
-use crate::actions::{CancelRichLinkEdit, RICH_LINK_EDIT_KEY_CONTEXT};
+use crate::{
+    actions::{CancelRichLinkEdit, RICH_LINK_EDIT_KEY_CONTEXT},
+    read_only_document_surface::render_input_menu_adapter,
+};
 
 const DEMO_PARSE_DEBOUNCE: Duration = Duration::from_millis(60);
 
@@ -267,7 +270,8 @@ impl RichEditorDemo {
             RichEditorEvent::SelectionChanged { .. }
             | RichEditorEvent::FocusChanged { .. }
             | RichEditorEvent::PendingInlineFormatChanged { .. }
-            | RichEditorEvent::ProjectionChanged { .. } => {
+            | RichEditorEvent::ProjectionChanged { .. }
+            | RichEditorEvent::ScrollPositionChanged => {
                 cx.notify();
             }
         }
@@ -637,14 +641,19 @@ impl Render for RichEditorDemo {
                                 .child(error.clone())
                         }))
                         .child(
-                            div()
-                                .w_full()
-                                .rounded_md()
-                                .border_1()
-                                .border_color(cx.theme().input)
-                                .px_2()
-                                .py_1()
-                                .child(Input::new(&self.link_input)),
+                            render_input_menu_adapter(
+                                self.link_input.clone(),
+                                div()
+                                    .w_full()
+                                    .rounded_md()
+                                    .border_1()
+                                    .border_color(cx.theme().input)
+                                    .px_2()
+                                    .py_1()
+                                    .child(Input::new(&self.link_input))
+                                    .into_any_element(),
+                                cx,
+                            ),
                         )
                         .child(
                             h_flex()

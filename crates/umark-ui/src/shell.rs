@@ -16,13 +16,19 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     App, AppContext as _, ClickEvent, Context, DefiniteLength, DragMoveEvent, Entity, EventEmitter,
-    ExternalPaths, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
-    PathPromptOptions, PromptLevel, Render, ScrollHandle, ScrollStrategy, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, UniformListScrollHandle,
-    Window, WindowAppearance, deferred, div, px, uniform_list,
+    ExternalPaths, Focusable as _, InteractiveElement as _, IntoElement, MouseButton,
+    ParentElement as _, PathPromptOptions, PromptLevel, Render, ScrollHandle, ScrollStrategy,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
+    UniformListScrollHandle, Window, WindowAppearance, deferred, div, px, uniform_list,
 };
 use gpui_component::{
-    WindowExt as _, h_flex,
+    StyledExt as _, WindowExt as _,
+    button::{Button, ButtonVariants as _},
+    h_flex,
+    input::{
+        Copy as InputCopy, Cut as InputCut, Escape as InputEscape, Input, InputEvent, InputState,
+        Paste as InputPaste, Redo as InputRedo, SelectAll as InputSelectAll, Undo as InputUndo,
+    },
     menu::{ContextMenuExt as _, PopupMenuItem},
     tooltip::Tooltip,
     v_flex,
@@ -35,6 +41,8 @@ use umark_document::{
 use umark_preview::{
     NativePreview, PreviewEvent, PreviewLink, PreviewLinkKind, PreviewScrollPosition,
 };
+use umark_rich_editor::actions::{RichCopy, RichCut, RichPaste, RichRedo, RichSelectAll, RichUndo};
+use umark_rich_editor::{LinkEditDescriptor, RichEditor, RichEditorEvent, RichScrollPosition};
 use umark_workspace::{
     AnalysisCompletionAcceptance, AutosaveAcceptance, AutosavePreferences, AutosaveTrigger,
     ConfirmedFileWatchState, DocumentAnalysisState, DocumentOutlineEntry,
@@ -63,16 +71,17 @@ use crate::{
     },
     application_state::{
         MAX_APPLICATION_RESTORE_TABS, MAX_PERSISTED_DOCUMENT_VIEWS, PersistedAnchorBias,
-        PersistedApplicationStateV3, PersistedDocumentViewIdentity, PersistedDocumentViewMode,
-        PersistedDocumentViewState, PersistedPreviewScrollPosition, PersistedSourceScrollPosition,
-        PersistedSplitFocus, PersistedSplitRatio, PersistedTextAnchor, PersistedTextSelection,
+        PersistedApplicationStateV4, PersistedDocumentViewIdentity, PersistedDocumentViewMode,
+        PersistedDocumentViewState, PersistedPreviewScrollPosition, PersistedRichScrollAnchor,
+        PersistedSourceScrollPosition, PersistedSplitFocus, PersistedSplitRatio,
+        PersistedTextAnchor, PersistedTextSelection,
     },
     autosave_recovery::{DurabilityRuntime, RecoveryCandidate, RecoveryStatus},
     document_session::{
         DocumentLoadAcceptance, DocumentLoadCoordinator, DocumentLoadPreparation,
         DocumentLoadState, DocumentLoadTicket, DocumentOpenErrorKind, DocumentOpenErrorView,
         DocumentViewMode, PreviewDocumentGeneration, ReadyDocumentSession, ReadyFileBinding,
-        RealFileEditingMode, SessionTransition, UiDocumentSession,
+        ReadyUntitledBinding, RealFileEditingMode, SessionTransition, UiDocumentSession,
     },
     document_surface::{
         SOURCE_EDITOR_DEMO_TEXT, render_document_error_surface, render_document_loading_surface,
@@ -89,7 +98,7 @@ use crate::{
     settings::{AutosaveSelectionHandler, ThemeSelectionHandler, render_settings_content},
     shell_layout::ShellLayout,
     shell_state::{AppShellState, ShellSurface, SystemAppearance, ThemePreference},
-    source_editor_demo::SourceEditorDemo,
+    source_editor_demo::{SourceEditorDemo, SourceEditorDevelopmentViewMode},
     split_layout::{
         EffectiveDocumentLayout, MIN_SPLIT_PANE_WIDTH, SPLIT_DIVIDER_WIDTH, resolve_document_layout,
     },
@@ -117,12 +126,29 @@ use crate::{
     spike_page::SpikePage,
 };
 
-pub use umark_source_editor::actions::{
-    SourceEditorCopy as MenuCopy, SourceEditorCut as MenuCut, SourceEditorFindNext as MenuFindNext,
-    SourceEditorFindOpen as MenuFind, SourceEditorFindPrevious as MenuFindPrevious,
-    SourceEditorPaste as MenuPaste, SourceEditorRedo as MenuRedo,
-    SourceEditorSelectAll as MenuSelectAll, SourceEditorUndo as MenuUndo,
-};
+gpui::actions!(
+    umark_application_menu,
+    [
+        /// Undo in the focused product editor.
+        MenuUndo,
+        /// Redo in the focused product editor.
+        MenuRedo,
+        /// Cut through the focused editable surface.
+        MenuCut,
+        /// Copy through the focused document surface.
+        MenuCopy,
+        /// Paste through the focused editable surface.
+        MenuPaste,
+        /// Select all through the focused document surface.
+        MenuSelectAll,
+        /// Open Find in the source-capable document lane.
+        MenuFind,
+        /// Move to the next source match.
+        MenuFindNext,
+        /// Move to the previous source match.
+        MenuFindPrevious,
+    ]
+);
 
 /// Whether development-only shell actions are present in this build.
 pub const DEVELOPER_ACTIONS_ENABLED: bool = cfg!(debug_assertions);
@@ -414,7 +440,34 @@ struct SplitResizeDrag {
 
 struct DocumentSessionSubscriptions {
     _source: Subscription,
+    _rich: Subscription,
     preview: Option<Subscription>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct PendingRichLinkEdit {
+    session_id: DocumentSessionId,
+    load_generation: u64,
+    rich_editor_id: gpui::EntityId,
+    document_revision: DocumentRevision,
+    selection: Selection,
+    existing: Option<LinkEditDescriptor>,
+}
+
+impl PendingRichLinkEdit {
+    const fn title(&self) -> &'static str {
+        if self.existing.is_some() {
+            "Edit link destination"
+        } else {
+            "Create link"
+        }
+    }
+
+    fn initial_destination(&self) -> &str {
+        self.existing
+            .as_ref()
+            .map_or("", |descriptor| descriptor.destination.as_str())
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1032,10 +1085,13 @@ pub struct UmarkRoot {
     tab_restore_permanently_invalidated: bool,
     document_intent_generation: u64,
     document_close_intents: HashMap<PathBuf, u64>,
-    pending_restore_state: Option<PersistedApplicationStateV3>,
+    pending_restore_state: Option<PersistedApplicationStateV4>,
     pending_document_view_restores: HashMap<DocumentSessionId, PersistedDocumentViewState>,
     pending_recovery_document_view_restores: HashMap<RecoveryId, PersistedDocumentViewState>,
     pending_outline_heading_restores: HashMap<DocumentSessionId, Utf8Offset>,
+    rich_link_input: Entity<InputState>,
+    pending_rich_link_edit: Option<PendingRichLinkEdit>,
+    rich_link_error: Option<String>,
     pending_relative_link_anchors: HashMap<DocumentSessionId, String>,
     pending_relative_link_navigation: VecDeque<PendingRelativeLinkNavigation>,
     applying_restore: bool,
@@ -1092,6 +1148,8 @@ impl UmarkRoot {
                 cx,
             )
         });
+        let rich_link_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("https://example.com"));
         #[cfg(debug_assertions)]
         let rich_demo_document = cx.new(|_| DocumentBuffer::from_text(RICH_EDITOR_DEMO_TEXT));
         #[cfg(debug_assertions)]
@@ -1108,6 +1166,21 @@ impl UmarkRoot {
             cx.observe_window_appearance(window, Self::window_appearance_changed);
         let activation_subscription =
             cx.observe_window_activation(window, Self::window_activation_changed);
+        let rich_link_subscription = cx.subscribe_in(
+            &rich_link_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::PressEnter {
+                    secondary: false,
+                    shift: false,
+                } => this.confirm_rich_link_edit(window, cx),
+                InputEvent::Change => {
+                    this.rich_link_error = None;
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } | InputEvent::Focus | InputEvent::Blur => {}
+            },
+        );
 
         let (scan_coordinator, load_coordinator, image_load_coordinator, last_shell_error) = match (
             WorkspaceScanCoordinator::new(),
@@ -1199,6 +1272,9 @@ impl UmarkRoot {
             pending_document_view_restores: HashMap::new(),
             pending_recovery_document_view_restores: HashMap::new(),
             pending_outline_heading_restores: HashMap::new(),
+            rich_link_input,
+            pending_rich_link_edit: None,
+            rich_link_error: None,
             pending_relative_link_anchors: HashMap::new(),
             pending_relative_link_navigation: VecDeque::new(),
             applying_restore: false,
@@ -1229,7 +1305,11 @@ impl UmarkRoot {
             ime_spike: None,
             #[cfg(debug_assertions)]
             low_level_input_spike: None,
-            _subscriptions: vec![appearance_subscription, activation_subscription],
+            _subscriptions: vec![
+                appearance_subscription,
+                activation_subscription,
+                rich_link_subscription,
+            ],
         }
     }
 
@@ -1862,6 +1942,8 @@ impl UmarkRoot {
         let theme = self.state.resolved_theme.clone();
         let editor_document = document.clone();
         let editor_theme = theme.clone();
+        let rich_document = document.clone();
+        let rich_theme = theme.clone();
         let editing_mode = if self.native_termination_review_active {
             RealFileEditingMode::SuspendedForTerminationReview
         } else {
@@ -1870,6 +1952,11 @@ impl UmarkRoot {
         let editor = cx.new(|cx| {
             let mut editor =
                 umark_source_editor::SourceEditor::new(editor_document, editor_theme, window, cx);
+            editor.set_read_only(editing_mode.is_read_only(), cx);
+            editor
+        });
+        let rich_editor = cx.new(|cx| {
+            let mut editor = RichEditor::new_pending(rich_document, rich_theme, window, cx);
             editor.set_read_only(editing_mode.is_read_only(), cx);
             editor
         });
@@ -1891,6 +1978,7 @@ impl UmarkRoot {
             &descriptor,
             document,
             editor.clone(),
+            rich_editor,
             preview,
             ReadyFileBinding::new(persistence, recovery_id, editing_mode),
             cx,
@@ -1970,6 +2058,8 @@ impl UmarkRoot {
         let theme = self.state.resolved_theme.clone();
         let editor_theme = theme.clone();
         let editor_document = document.clone();
+        let rich_theme = theme.clone();
+        let rich_document = document.clone();
         let editing_mode = if self.native_termination_review_active {
             RealFileEditingMode::SuspendedForTerminationReview
         } else {
@@ -1978,6 +2068,11 @@ impl UmarkRoot {
         let editor = cx.new(|cx| {
             let mut editor =
                 umark_source_editor::SourceEditor::new(editor_document, editor_theme, window, cx);
+            editor.set_read_only(editing_mode.is_read_only(), cx);
+            editor
+        });
+        let rich_editor = cx.new(|cx| {
+            let mut editor = RichEditor::new_pending(rich_document, rich_theme, window, cx);
             editor.set_read_only(editing_mode.is_read_only(), cx);
             editor
         });
@@ -1998,9 +2093,9 @@ impl UmarkRoot {
             &descriptor,
             document,
             editor.clone(),
+            rich_editor,
             preview,
-            persistence,
-            editing_mode,
+            ReadyUntitledBinding::new(persistence, editing_mode),
             cx,
         ) {
             Ok(ready) => ready,
@@ -2032,9 +2127,12 @@ impl UmarkRoot {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let recovery_id = match &session.load_state {
-            DocumentLoadState::Ready { session, .. } => Some(session.recovery_id()),
-            DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+        let (recovery_id, rich_editor) = match &session.load_state {
+            DocumentLoadState::Ready { session, .. } => (
+                Some(session.recovery_id()),
+                Some(session.rich_editor().clone()),
+            ),
+            DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => (None, None),
         };
         self.sessions.insert(session_id, session);
         if let Some(restored) = recovery_id.and_then(|recovery_id| {
@@ -2057,10 +2155,25 @@ impl UmarkRoot {
                 this.handle_document_source_event(session_id, *event, window, cx);
             },
         );
+        let Some(rich_editor) = rich_editor else {
+            self.record_shell_error(
+                String::from("Ready session lost its Rich Editor entity."),
+                cx,
+            );
+            return;
+        };
+        let rich_subscription = cx.subscribe_in(
+            &rich_editor,
+            window,
+            move |this, _, event: &RichEditorEvent, window, cx| {
+                this.handle_document_rich_event(session_id, event.clone(), window, cx);
+            },
+        );
         self.session_subscriptions.insert(
             session_id,
             DocumentSessionSubscriptions {
                 _source: source_subscription,
+                _rich: rich_subscription,
                 preview: None,
             },
         );
@@ -2213,6 +2326,22 @@ impl UmarkRoot {
                 return Err(TerminationControlError::InvalidReadySession {
                     session_id: descriptor.id,
                     detail: "Source Editor read-only state differs from its editing mode",
+                });
+            }
+            let (rich_document_id, rich_read_only) =
+                session.rich_editor().read_with(cx, |editor, _| {
+                    (editor.document().entity_id(), editor.is_read_only())
+                });
+            if rich_document_id != session.document().entity_id() {
+                return Err(TerminationControlError::InvalidReadySession {
+                    session_id: descriptor.id,
+                    detail: "Rich Editor references another DocumentBuffer",
+                });
+            }
+            if rich_read_only != session.editing_mode().is_read_only() {
+                return Err(TerminationControlError::InvalidReadySession {
+                    session_id: descriptor.id,
+                    detail: "Rich Editor read-only state differs from its editing mode",
                 });
             }
             let (authoritative_dirty, composition_active) =
@@ -2825,7 +2954,7 @@ impl UmarkRoot {
 
     /// Captures the bounded, content-free state owned by the current shell.
     #[must_use]
-    pub fn persistence_snapshot(&self, cx: &App) -> PersistedApplicationStateV3 {
+    pub fn persistence_snapshot(&self, cx: &App) -> PersistedApplicationStateV4 {
         let mut expanded_directories = self
             .workspace_ui
             .expanded_paths()
@@ -2866,7 +2995,7 @@ impl UmarkRoot {
             );
         }
 
-        PersistedApplicationStateV3 {
+        PersistedApplicationStateV4 {
             shell: self.state.ui_preferences(),
             autosave: self.autosave_preferences,
             workspace: WorkspaceRestoreStateV1 {
@@ -2880,7 +3009,7 @@ impl UmarkRoot {
                 ..WorkspaceRestoreStateV1::default()
             },
             document_views,
-            ..PersistedApplicationStateV3::default()
+            ..PersistedApplicationStateV4::default()
         }
     }
 
@@ -2903,7 +3032,10 @@ impl UmarkRoot {
             .map(|path| PersistedDocumentViewIdentity::file(path.to_path_buf()))
             .unwrap_or_else(|| PersistedDocumentViewIdentity::recovery(ready.recovery_id()));
         let editor = ready.source_editor().read(cx);
-        let selection = editor.selection();
+        let source_selection = editor.selection();
+        let rich = ready.rich_editor().read(cx);
+        let rich_selection = rich.selection();
+        let rich_scroll = rich.capture_scroll_position();
         let split_ratio = match PersistedSplitRatio::try_new(session.split_ratio().get()) {
             Ok(ratio) => ratio,
             Err(error) => {
@@ -2951,8 +3083,20 @@ impl UmarkRoot {
                 return None;
             }
         };
-        let anchor_offset = persisted_utf8_offset(selection.anchor.offset.get(), session_id)?;
-        let head_offset = persisted_utf8_offset(selection.head.offset.get(), session_id)?;
+        let source_selection = persisted_selection(source_selection, session_id)?;
+        let rich_selection = persisted_selection(rich_selection, session_id)?;
+        let rich_scroll_anchor = PersistedRichScrollAnchor::try_new(
+            persisted_text_anchor(rich_scroll.source_anchor(), session_id)?,
+            rich_scroll.offset_within_block(),
+        )
+        .map_err(|error| {
+            eprintln!(
+                "Umark state snapshot omitted session {} because its Rich scroll position was invalid: {error}",
+                session_id.get()
+            );
+            error
+        })
+        .ok()?;
         let outline_heading_utf8_offset = self
             .pending_outline_heading_restores
             .get(&session_id)
@@ -2970,16 +3114,9 @@ impl UmarkRoot {
             split_ratio,
             source_scroll,
             preview_scroll,
-            selection: PersistedTextSelection {
-                anchor: PersistedTextAnchor {
-                    utf8_offset: anchor_offset,
-                    bias: persisted_anchor_bias(selection.anchor.bias),
-                },
-                head: PersistedTextAnchor {
-                    utf8_offset: head_offset,
-                    bias: persisted_anchor_bias(selection.head.bias),
-                },
-            },
+            source_selection,
+            rich_selection,
+            rich_scroll_anchor: Some(rich_scroll_anchor),
             outline_heading_utf8_offset,
         })
     }
@@ -2991,7 +3128,7 @@ impl UmarkRoot {
     /// changed since launch. It therefore remains a complete shutdown
     /// fallback without pretending that unvalidated paths are already open.
     #[must_use]
-    pub fn persistence_snapshot_for_storage(&self, cx: &App) -> PersistedApplicationStateV3 {
+    pub fn persistence_snapshot_for_storage(&self, cx: &App) -> PersistedApplicationStateV4 {
         let current = self.persistence_snapshot(cx);
         match &self.pending_restore_state {
             Some(pending) => {
@@ -3017,7 +3154,7 @@ impl UmarkRoot {
     /// blocking the first rendered window on filesystem probes.
     pub fn restore_application_state(
         &mut self,
-        state: PersistedApplicationStateV3,
+        state: PersistedApplicationStateV4,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -3530,6 +3667,10 @@ impl UmarkRoot {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.pending_rich_link_edit.is_some() {
+            self.cancel_rich_link_edit(window, cx);
+            return;
+        }
         if !self.state.settings_open {
             return;
         }
@@ -3659,14 +3800,9 @@ impl UmarkRoot {
         #[cfg(debug_assertions)]
         self.rich_editor_demo
             .update(cx, |demo, cx| demo.set_theme(theme.clone(), cx));
-        for session in self.sessions.values() {
-            if let DocumentLoadState::Ready { session, .. } = &session.load_state {
-                session.source_editor().update(cx, |editor, cx| {
-                    editor.set_theme(theme.clone(), cx);
-                });
-                session.preview().update(cx, |preview, cx| {
-                    preview.set_theme(theme.clone(), cx);
-                });
+        for session in self.sessions.values_mut() {
+            if let DocumentLoadState::Ready { session, .. } = &mut session.load_state {
+                session.set_theme(theme.clone(), cx);
             }
         }
         window.refresh();
@@ -5422,6 +5558,8 @@ impl UmarkRoot {
                 let theme = self.state.resolved_theme.clone();
                 let editor_theme = theme.clone();
                 let editor_document = document.clone();
+                let rich_theme = theme.clone();
+                let rich_document = document.clone();
                 let editing_mode = if self.native_termination_review_active {
                     RealFileEditingMode::SuspendedForTerminationReview
                 } else {
@@ -5434,6 +5572,11 @@ impl UmarkRoot {
                         window,
                         cx,
                     );
+                    editor.set_read_only(editing_mode.is_read_only(), cx);
+                    editor
+                });
+                let rich_editor = cx.new(|cx| {
+                    let mut editor = RichEditor::new_pending(rich_document, rich_theme, window, cx);
                     editor.set_read_only(editing_mode.is_read_only(), cx);
                     editor
                 });
@@ -5487,6 +5630,7 @@ impl UmarkRoot {
                     &descriptor,
                     document,
                     editor.clone(),
+                    rich_editor.clone(),
                     preview,
                     ReadyFileBinding::new(persistence, recovery_id, editing_mode),
                     cx,
@@ -5521,10 +5665,23 @@ impl UmarkRoot {
                                 this.handle_document_source_event(session_id, *event, window, cx);
                             },
                         );
+                        let rich_subscription = cx.subscribe_in(
+                            &rich_editor,
+                            window,
+                            move |this, _, event: &RichEditorEvent, window, cx| {
+                                this.handle_document_rich_event(
+                                    session_id,
+                                    event.clone(),
+                                    window,
+                                    cx,
+                                );
+                            },
+                        );
                         self.session_subscriptions.insert(
                             session_id,
                             DocumentSessionSubscriptions {
                                 _source: source_subscription,
+                                _rich: rich_subscription,
                                 preview: None,
                             },
                         );
@@ -5589,10 +5746,11 @@ impl UmarkRoot {
             );
             return;
         };
-        let (document, editor, preview) = match &session.load_state {
+        let (document, editor, rich, preview) = match &session.load_state {
             DocumentLoadState::Ready { session, .. } => (
                 session.document().clone(),
                 session.source_editor().clone(),
+                session.rich_editor().clone(),
                 session.preview().clone(),
             ),
             DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => {
@@ -5610,9 +5768,18 @@ impl UmarkRoot {
         session.set_split_ratio(presentation.split_ratio);
         session.set_source_focused(presentation.source_focused);
         editor.update(cx, |editor, cx| {
-            editor.set_selection(presentation.selection, cx);
+            editor.set_selection(presentation.source_selection, cx);
             editor.restore_horizontal_scroll_offset(presentation.source_scroll_x, cx);
             editor.restore_vertical_scroll_offset(presentation.source_scroll_y, cx);
+        });
+        rich.update(cx, |editor, cx| {
+            if let Err(error) = editor.set_selection(presentation.rich_selection, cx) {
+                eprintln!(
+                    "Umark Rich selection restore failed closed for session {}: {error}",
+                    session_id.get()
+                );
+            }
+            editor.restore_scroll_position(presentation.rich_scroll, cx);
         });
         preview.update(cx, |preview, cx| {
             preview.restore_scroll_position(presentation.preview_scroll, cx);
@@ -5843,8 +6010,7 @@ impl UmarkRoot {
             .get_mut(&session_id)
             .and_then(|session| match &mut session.load_state {
                 DocumentLoadState::Ready { session: ready, .. } => {
-                    let selection_before = ready.source_editor().read(cx).selection();
-                    Some(ready.reload_in_place(loaded, selection_before, cx))
+                    Some(ready.reload_in_place(loaded, cx))
                 }
                 DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
             });
@@ -5923,6 +6089,8 @@ impl UmarkRoot {
         let theme = self.state.resolved_theme.clone();
         let editor_theme = theme.clone();
         let editor_document = document.clone();
+        let rich_theme = theme.clone();
+        let rich_document = document.clone();
         let editing_mode = if self.native_termination_review_active {
             RealFileEditingMode::SuspendedForTerminationReview
         } else {
@@ -5938,6 +6106,11 @@ impl UmarkRoot {
             editor.set_read_only(editing_mode.is_read_only(), cx);
             editor
         });
+        let rich_editor = cx.new(|cx| {
+            let mut editor = RichEditor::new_pending(rich_document, rich_theme, window, cx);
+            editor.set_read_only(editing_mode.is_read_only(), cx);
+            editor
+        });
         let preview = cx.new(move |cx| NativePreview::new(Arc::new(Default::default()), theme, cx));
         let canonical_path = descriptor
             .canonical_path()
@@ -5950,6 +6123,7 @@ impl UmarkRoot {
             &descriptor,
             document,
             editor.clone(),
+            rich_editor,
             preview,
             ReadyFileBinding::new(persistence, recovery_id, editing_mode),
             cx,
@@ -5989,6 +6163,13 @@ impl UmarkRoot {
                     return;
                 }
             };
+        if document.read(cx).composition().is_some() {
+            if let Some(session) = self.sessions.get_mut(&session_id) {
+                session.analysis_mut().invalidate_debounced_request();
+                let _ = session.analysis_mut().invalidate_pending_parse();
+            }
+            return;
+        }
         let snapshot = match document.read(cx).committed_snapshot() {
             Ok(snapshot) => snapshot,
             Err(error) => {
@@ -6091,12 +6272,19 @@ impl UmarkRoot {
             .pending_outline_heading_restores
             .get(&session_id)
             .copied();
-        let projection = {
-            let Some(session) = self.sessions.get_mut(&session_id) else {
+        if !self.session_subscriptions.contains_key(&session_id) {
+            self.record_shell_error(
+                String::from("Preview event subscription lost its document session."),
+                cx,
+            );
+            return;
+        }
+        let prepared = {
+            let Some(session) = self.sessions.get(&session_id) else {
                 return;
             };
-            let generation = match session.refresh_analysis_projection() {
-                Ok(Some(generation)) => generation,
+            let plan = match session.prepare_analysis_projection() {
+                Ok(Some(plan)) => plan,
                 Ok(None) => {
                     cx.notify();
                     return;
@@ -6108,54 +6296,138 @@ impl UmarkRoot {
                     );
                 }
             };
-            let Some(document) = session.analysis().current_render_document() else {
+            let generation = plan.generation();
+            let document_revision = plan.revision();
+            let Some(parsed) = session.analysis().current_parsed() else {
                 return self.record_shell_error(
-                    String::from("Accepted analysis had no render document."),
+                    String::from("Accepted analysis had no shared ParsedDocument."),
                     cx,
                 );
             };
-            let (preview, revision, selection) = match &session.load_state {
-                DocumentLoadState::Ready { session, .. } => (
-                    session.preview().clone(),
-                    session.document().read(cx).revision(),
-                    session.source_editor().read(cx).selection(),
-                ),
-                _ => return,
-            };
-            session.update_source_heading(revision, selection.head.offset);
-            if let Some(offset) = restored_outline_heading {
-                let restored_preview_heading = session.analysis().reveal_for_source_offset(offset);
-                if !session.update_preview_heading(generation, restored_preview_heading) {
-                    return self.record_shell_error(
-                        format!(
-                            "Restored Preview heading generation failed: session={} generation={}",
-                            session_id.get(),
-                            generation.get()
-                        ),
-                        cx,
-                    );
-                }
+            let render_document = Arc::clone(&parsed.render_document);
+            let (rich, preview, observed_revision, source_selection, rich_selection) =
+                match &session.load_state {
+                    DocumentLoadState::Ready { session, .. } => (
+                        session.rich_editor().clone(),
+                        session.preview().clone(),
+                        session.document().read(cx).revision(),
+                        session.source_editor().read(cx).selection(),
+                        session.rich_editor().read(cx).selection(),
+                    ),
+                    _ => return,
+                };
+            if observed_revision != document_revision {
+                return self.record_shell_error(
+                    format!(
+                        "Accepted projection revision changed before fanout: session={} accepted={} observed={}",
+                        session_id.get(),
+                        document_revision.get(),
+                        observed_revision.get()
+                    ),
+                    cx,
+                );
             }
-            (generation, revision, document, preview)
+            if Arc::ptr_eq(preview.read(cx).document(), &render_document) {
+                return self.record_shell_error(
+                    format!(
+                        "Accepted Preview projection unexpectedly reused its current render document: session={} generation={} revision={}",
+                        session_id.get(),
+                        generation.get(),
+                        document_revision.get()
+                    ),
+                    cx,
+                );
+            }
+            let restored_preview_heading = restored_outline_heading
+                .map(|offset| session.analysis().reveal_for_source_offset(offset));
+            (
+                plan,
+                parsed,
+                render_document,
+                rich,
+                preview,
+                source_selection,
+                rich_selection,
+                restored_preview_heading,
+            )
         };
 
-        if restored_outline_heading.is_some() {
-            self.pending_outline_heading_restores.remove(&session_id);
+        let (
+            plan,
+            parsed,
+            render_document,
+            rich,
+            preview,
+            source_selection,
+            rich_selection,
+            restored_preview_heading,
+        ) = prepared;
+        let generation = plan.generation();
+        let document_revision = plan.revision();
+        let rich_projected = rich.update(cx, |editor, cx| editor.set_parsed_document(parsed, cx));
+        match rich_projected {
+            Ok(true) => {}
+            Ok(false) => {
+                self.record_shell_error(
+                    format!(
+                        "Accepted Rich projection unexpectedly reused its current parse: session={} generation={} revision={}",
+                        session_id.get(),
+                        generation.get(),
+                        document_revision.get()
+                    ),
+                    cx,
+                );
+                return;
+            }
+            Err(error) => {
+                self.record_shell_error(
+                    format!(
+                        "Accepted Rich projection failed: session={} generation={} revision={} error={error}",
+                        session_id.get(),
+                        generation.get(),
+                        document_revision.get()
+                    ),
+                    cx,
+                );
+                return;
+            }
         }
-        let (generation, document_revision, document, preview) = projection;
         let subscription = cx.subscribe(&preview, move |this, _, event: &PreviewEvent, cx| {
             this.handle_document_preview_event(session_id, generation, event.clone(), cx);
         });
-        if let Some(subscriptions) = self.session_subscriptions.get_mut(&session_id) {
-            subscriptions.preview = Some(subscription);
-        } else {
+        let Some(subscriptions) = self.session_subscriptions.get_mut(&session_id) else {
             self.record_shell_error(
-                String::from("Preview event subscription lost its document session."),
+                String::from(
+                    "Preview subscription slot changed during same-turn projection fanout.",
+                ),
+                cx,
+            );
+            return;
+        };
+        subscriptions.preview = Some(subscription);
+        let restored_heading_applied = self.sessions.get_mut(&session_id).is_some_and(|session| {
+            session.commit_analysis_projection(plan);
+            session.update_source_heading(document_revision, source_selection.head.offset);
+            session.update_rich_heading(document_revision, rich_selection.head.offset);
+            restored_preview_heading
+                .is_none_or(|heading| session.update_preview_heading(generation, heading))
+        });
+        if !restored_heading_applied {
+            self.record_shell_error(
+                format!(
+                    "Accepted analysis fanout lost its validated session or restored heading: session={} generation={} revision={}",
+                    session_id.get(),
+                    generation.get(),
+                    document_revision.get()
+                ),
                 cx,
             );
             return;
         }
-        let projected = preview.update(cx, |preview, cx| preview.set_document(document, cx));
+        if restored_outline_heading.is_some() {
+            self.pending_outline_heading_restores.remove(&session_id);
+        }
+        let projected = preview.update(cx, |preview, cx| preview.set_document(render_document, cx));
         if let Some(message) =
             preview_projection_invariant_error(session_id, generation, document_revision, projected)
         {
@@ -6174,56 +6446,12 @@ impl UmarkRoot {
     ) {
         match event {
             umark_source_editor::SourceEditorEvent::DocumentChanged { .. } => {
-                let document_state = if let Some(DocumentLoadState::Ready { session, .. }) = self
-                    .sessions
-                    .get_mut(&session_id)
-                    .map(|session| &mut session.load_state)
-                {
-                    let dirty = session.synchronize_document_dirty(cx);
-                    let external_state = session.persistence().external_file_state();
-                    let composition_active = session.document().read(cx).composition().is_some();
-                    let saving = matches!(
-                        session.persistence().state(),
-                        DocumentPersistenceState::Saving { .. }
-                    ) || session.persistence().has_pending_latest();
-                    Some((dirty, external_state, composition_active || saving))
-                } else {
-                    None
-                };
-                if let Some((dirty, external_state, persistence_interaction_active)) =
-                    document_state
-                {
-                    let interaction_active = persistence_interaction_active
-                        || self.conflict_prompt_sessions.contains(&session_id)
-                        || self.conflict_reload_requests.contains_key(&session_id);
-                    match document_change_reconciliation(dirty, external_state, interaction_active)
-                    {
-                        DocumentChangeReconciliation::None => {}
-                        DocumentChangeReconciliation::Defer => {
-                            self.file_watch_deferred_sessions.insert(session_id);
-                            self.autosave_tasks.remove(&session_id);
-                        }
-                        DocumentChangeReconciliation::Probe => {
-                            self.autosave_tasks.remove(&session_id);
-                            self.schedule_current_file_watch_probe(session_id, window, cx);
-                        }
-                    }
-                }
-                Self::emit_document_persistence_changed(session_id, cx);
-                let autosave_allowed = document_state.is_some_and(|(_, external_state, _)| {
-                    external_state == ExternalFileState::InSync
-                        && !self.file_watch_fail_closed_sessions.contains(&session_id)
-                        && !self
-                            .persistence_identity_fail_closed_sessions
-                            .contains(&session_id)
-                });
-                if autosave_allowed {
-                    self.schedule_debounced_autosave(session_id, window, cx);
-                }
-                self.schedule_debounced_recovery(session_id, window, cx);
-                self.schedule_initial_document_analysis(session_id, cx);
-                self.synchronize_window_document_state(window, cx);
-                cx.notify();
+                self.handle_committed_document_change(
+                    session_id,
+                    DocumentEditOrigin::Source,
+                    window,
+                    cx,
+                );
             }
             umark_source_editor::SourceEditorEvent::SelectionChanged { selection } => {
                 if let Some(session) = self.sessions.get_mut(&session_id) {
@@ -6258,27 +6486,7 @@ impl UmarkRoot {
                 }
             }
             umark_source_editor::SourceEditorEvent::CompositionChanged => {
-                let composition_active = self.sessions.get(&session_id).is_some_and(|session| {
-                    matches!(
-                        &session.load_state,
-                        DocumentLoadState::Ready { session, .. }
-                            if session.document().read(cx).composition().is_some()
-                    )
-                });
-                if !composition_active {
-                    self.resume_deferred_file_watch_session(session_id, window, cx);
-                    let dirty_file = self.sessions.get(&session_id).is_some_and(|session| {
-                        matches!(
-                            &session.load_state,
-                            DocumentLoadState::Ready { session, .. }
-                                if session.is_dirty(cx) && !session.persistence().is_untitled()
-                        )
-                    });
-                    if dirty_file {
-                        self.schedule_debounced_autosave(session_id, window, cx);
-                    }
-                    self.schedule_debounced_recovery(session_id, window, cx);
-                }
+                self.handle_document_composition_change(session_id, window, cx);
             }
             umark_source_editor::SourceEditorEvent::FocusChanged { focused } => {
                 let changed = self.sessions.get_mut(&session_id).is_some_and(|session| {
@@ -6295,6 +6503,535 @@ impl UmarkRoot {
                 }
             }
         }
+    }
+
+    fn handle_document_rich_event(
+        &mut self,
+        session_id: DocumentSessionId,
+        event: RichEditorEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            RichEditorEvent::DocumentChanged { .. } => self.handle_committed_document_change(
+                session_id,
+                DocumentEditOrigin::Rich,
+                window,
+                cx,
+            ),
+            RichEditorEvent::SelectionChanged { selection } => {
+                if let Some(session) = self.sessions.get_mut(&session_id) {
+                    let revision = match &session.load_state {
+                        DocumentLoadState::Ready { session, .. } => {
+                            Some(session.document().read(cx).revision())
+                        }
+                        DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+                    };
+                    if let Some(revision) = revision {
+                        session.update_rich_heading(revision, selection.head.offset);
+                    }
+                }
+                self.mark_document_view_state_changed(session_id, cx);
+                cx.notify();
+            }
+            RichEditorEvent::FocusChanged { .. }
+            | RichEditorEvent::PendingInlineFormatChanged { .. } => {}
+            RichEditorEvent::CompositionChanged { .. } => {
+                self.handle_document_composition_change(session_id, window, cx);
+            }
+            RichEditorEvent::ProjectionChanged { revision } => {
+                let selection =
+                    self.sessions
+                        .get(&session_id)
+                        .and_then(|session| match &session.load_state {
+                            DocumentLoadState::Ready { session, .. } => {
+                                Some(session.rich_editor().read(cx).selection())
+                            }
+                            DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => {
+                                None
+                            }
+                        });
+                if let Some(selection) = selection
+                    && let Some(session) = self.sessions.get_mut(&session_id)
+                {
+                    session.update_rich_heading(revision, selection.head.offset);
+                }
+                cx.notify();
+            }
+            RichEditorEvent::RequestReparse { .. } => {
+                self.schedule_initial_document_analysis(session_id, cx);
+            }
+            RichEditorEvent::RequestEditInSplit { source_span } => {
+                self.reveal_rich_fallback_in_split(session_id, source_span, window, cx);
+            }
+            RichEditorEvent::RequestLinkEdit {
+                selection,
+                existing,
+            } => {
+                self.open_rich_link_edit(session_id, selection, existing, window, cx);
+            }
+            RichEditorEvent::ImageResourceRequested { ticket } => {
+                self.load_rich_image_resource(session_id, ticket, cx);
+            }
+            RichEditorEvent::RequestRevealSelection => {
+                let editor =
+                    self.sessions
+                        .get(&session_id)
+                        .and_then(|session| match &session.load_state {
+                            DocumentLoadState::Ready { session, .. } => {
+                                Some(session.rich_editor().clone())
+                            }
+                            DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => {
+                                None
+                            }
+                        });
+                if let Some(editor) = editor {
+                    editor.update(cx, |editor, cx| {
+                        editor.reveal_source_span(editor.selection().ordered_span(), cx);
+                    });
+                }
+            }
+            RichEditorEvent::ScrollPositionChanged => {
+                self.mark_document_view_state_changed(session_id, cx);
+            }
+        }
+    }
+
+    fn reveal_rich_fallback_in_split(
+        &mut self,
+        session_id: DocumentSessionId,
+        source_span: umark_document::SourceSpan,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let entities = self.sessions.get_mut(&session_id).and_then(|session| {
+            if !matches!(session.load_state, DocumentLoadState::Ready { .. }) {
+                return None;
+            }
+            let preview_reveal = session
+                .analysis()
+                .reveal_for_source_offset(source_span.start());
+            session.set_view_mode(DocumentViewMode::Split);
+            session.set_source_focused(true);
+            match &session.load_state {
+                DocumentLoadState::Ready { session, .. } => Some((
+                    session.source_editor().clone(),
+                    session.preview().clone(),
+                    preview_reveal,
+                )),
+                DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+            }
+        });
+        let Some((source_editor, preview, preview_reveal)) = entities else {
+            return;
+        };
+        if let Some(reveal) = preview_reveal {
+            let revealed =
+                preview.update(cx, |preview, cx| preview.reveal_node(reveal.heading_id, cx));
+            if !revealed {
+                eprintln!(
+                    "Umark Rich Split fallback could not reveal accepted Preview node: session={} node={}",
+                    session_id.get(),
+                    reveal.heading_id.get()
+                );
+            }
+        }
+        let selection = Selection::collapsed_at(source_span.start(), AnchorBias::After);
+        source_editor.update(cx, |editor, cx| {
+            editor.set_selection(selection, cx);
+            editor.reveal_offset(source_span.start().get(), cx);
+            editor.focus(window, cx);
+        });
+        self.mark_document_view_state_changed(session_id, cx);
+        cx.notify();
+    }
+
+    fn load_rich_image_resource(
+        &mut self,
+        session_id: DocumentSessionId,
+        ticket: umark_rich_editor::ImageResourceTicket,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((document_path, rich_editor)) =
+            self.sessions.get(&session_id).and_then(|session| {
+                let document_path = session.descriptor.canonical_path()?.to_path_buf();
+                match &session.load_state {
+                    DocumentLoadState::Ready { session, .. } => {
+                        Some((document_path, session.rich_editor().clone()))
+                    }
+                    DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+                }
+            })
+        else {
+            let rich_editor =
+                self.sessions
+                    .get(&session_id)
+                    .and_then(|session| match &session.load_state {
+                        DocumentLoadState::Ready { session, .. } => {
+                            Some(session.rich_editor().clone())
+                        }
+                        DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+                    });
+            if let Some(rich_editor) = rich_editor {
+                let _ = rich_editor.update(cx, |editor, cx| {
+                    editor.accept_image_failed(
+                        &ticket,
+                        "Relative images require a file-backed document directory.",
+                        cx,
+                    )
+                });
+            }
+            return;
+        };
+        let destination = ticket.request().descriptor.destination.as_str().to_owned();
+        let task = cx
+            .background_executor()
+            .spawn(async move { load_local_image_blocking(&document_path, &destination) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            if let Err(error) = this.update(cx, move |this, cx| {
+                let editor_is_current = this.sessions.get(&session_id).is_some_and(|session| {
+                    matches!(
+                        &session.load_state,
+                        DocumentLoadState::Ready { session, .. }
+                            if session.rich_editor().entity_id() == rich_editor.entity_id()
+                    )
+                });
+                if !editor_is_current {
+                    return;
+                }
+                let disposition = rich_editor.update(cx, |editor, cx| match result {
+                    Ok(image) => editor.accept_image_loaded(&ticket, image.image(), cx),
+                    Err(error) => editor.accept_image_failed(&ticket, &error.to_string(), cx),
+                });
+                if let Err(error) = disposition {
+                    this.record_shell_error(
+                        format!("Rich image completion violated its resource invariant: {error}"),
+                        cx,
+                    );
+                }
+            }) {
+                eprintln!("Umark Rich image completion lost its shell: {error}");
+            }
+        })
+        .detach();
+    }
+
+    fn open_rich_link_edit(
+        &mut self,
+        session_id: DocumentSessionId,
+        selection: Selection,
+        existing: Option<LinkEditDescriptor>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.pending_rich_link_edit.is_some() {
+            self.record_shell_notice(
+                String::from("Finish or cancel the current link edit before opening another."),
+                cx,
+            );
+            return;
+        }
+        let owner = (self.tabs.active() == Some(session_id))
+            .then(|| self.sessions.get(&session_id))
+            .flatten()
+            .filter(|session| session.view_mode() == DocumentViewMode::Edit)
+            .and_then(|session| match &session.load_state {
+                DocumentLoadState::Ready {
+                    generation,
+                    session,
+                } if !session.editing_mode().is_read_only()
+                    && session.document().read(cx).composition().is_none()
+                    && session.rich_editor().read(cx).selection() == selection =>
+                {
+                    Some((
+                        generation.get(),
+                        session.rich_editor().entity_id(),
+                        session.document().read(cx).revision(),
+                    ))
+                }
+                DocumentLoadState::Ready { .. }
+                | DocumentLoadState::Loading(_)
+                | DocumentLoadState::Failed { .. } => None,
+            });
+        let Some((load_generation, rich_editor_id, document_revision)) = owner else {
+            self.record_shell_error(
+                String::from("A stale Rich link-edit request was rejected without changing text."),
+                cx,
+            );
+            return;
+        };
+        let request = PendingRichLinkEdit {
+            session_id,
+            load_generation,
+            rich_editor_id,
+            document_revision,
+            selection,
+            existing,
+        };
+        let initial_destination = request.initial_destination().to_owned();
+        self.pending_rich_link_edit = Some(request);
+        self.rich_link_error = None;
+        self.rich_link_input.update(cx, |input, cx| {
+            input.set_value(initial_destination, window, cx);
+            input.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    fn current_rich_link_editor(
+        &self,
+        request: &PendingRichLinkEdit,
+        cx: &App,
+    ) -> Result<Entity<RichEditor>, &'static str> {
+        if self.tabs.active() != Some(request.session_id) {
+            return Err("The link edit no longer belongs to the active document.");
+        }
+        let Some(ui_session) = self.sessions.get(&request.session_id) else {
+            return Err("The document closed before this link edit could be applied.");
+        };
+        if ui_session.view_mode() != DocumentViewMode::Edit {
+            return Err("Return to Edit mode before applying this link change.");
+        }
+        let DocumentLoadState::Ready {
+            generation,
+            session,
+        } = &ui_session.load_state
+        else {
+            return Err("The document is no longer ready for link editing.");
+        };
+        if generation.get() != request.load_generation
+            || session.rich_editor().entity_id() != request.rich_editor_id
+        {
+            return Err("The Rich Editor owner changed while the link dialog was open.");
+        }
+        if session.editing_mode().is_read_only() {
+            return Err("This document became read-only while the link dialog was open.");
+        }
+        let document = session.document().read(cx);
+        if document.revision() != request.document_revision {
+            return Err("The document changed while the link dialog was open.");
+        }
+        if document.composition().is_some() {
+            return Err("Finish text composition before applying this link change.");
+        }
+        if session.rich_editor().read(cx).selection() != request.selection {
+            return Err("The Rich Editor selection changed while the link dialog was open.");
+        }
+        Ok(session.rich_editor().clone())
+    }
+
+    fn confirm_rich_link_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(request) = self.pending_rich_link_edit.clone() else {
+            return;
+        };
+        let destination = self.rich_link_input.read(cx).value().to_string();
+        if destination.is_empty() {
+            self.cancel_rich_link_edit(window, cx);
+            return;
+        }
+        let editor = match self.current_rich_link_editor(&request, cx) {
+            Ok(editor) => editor,
+            Err(message) => {
+                self.rich_link_error = Some(String::from(message));
+                cx.notify();
+                return;
+            }
+        };
+        let accepted = editor.update(cx, |editor, cx| {
+            editor.confirm_link_edit(
+                request.selection,
+                request.existing.as_ref(),
+                &destination,
+                cx,
+            )
+        });
+        self.finish_rich_link_edit(request.session_id, editor, accepted, window, cx);
+    }
+
+    fn remove_rich_link(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(request) = self.pending_rich_link_edit.clone() else {
+            return;
+        };
+        let Some(existing) = request.existing.as_ref() else {
+            self.rich_link_error = Some(String::from(
+                "Only an exact existing inline link can be removed here.",
+            ));
+            cx.notify();
+            return;
+        };
+        let editor = match self.current_rich_link_editor(&request, cx) {
+            Ok(editor) => editor,
+            Err(message) => {
+                self.rich_link_error = Some(String::from(message));
+                cx.notify();
+                return;
+            }
+        };
+        let accepted = editor.update(cx, |editor, cx| {
+            editor.remove_link(request.selection, existing, cx)
+        });
+        self.finish_rich_link_edit(request.session_id, editor, accepted, window, cx);
+    }
+
+    fn finish_rich_link_edit(
+        &mut self,
+        session_id: DocumentSessionId,
+        editor: Entity<RichEditor>,
+        accepted: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !accepted {
+            self.rich_link_error = Some(
+                editor
+                    .read(cx)
+                    .last_error()
+                    .unwrap_or("The exact link edit was rejected.")
+                    .to_owned(),
+            );
+            cx.notify();
+            return;
+        }
+        self.pending_rich_link_edit = None;
+        self.rich_link_error = None;
+        if self.tabs.active() == Some(session_id) {
+            editor.update(cx, |editor, cx| editor.focus(window, cx));
+        }
+        cx.notify();
+    }
+
+    fn cancel_rich_link_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(request) = self.pending_rich_link_edit.take() else {
+            return;
+        };
+        self.rich_link_error = None;
+        if let Ok(editor) = self.current_rich_link_editor(&request, cx) {
+            editor.update(cx, |editor, cx| editor.focus(window, cx));
+        }
+        cx.notify();
+    }
+
+    fn confirm_rich_link_edit_click(
+        &mut self,
+        _: &ClickEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.confirm_rich_link_edit(window, cx);
+    }
+
+    fn remove_rich_link_click(
+        &mut self,
+        _: &ClickEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.remove_rich_link(window, cx);
+    }
+
+    fn cancel_rich_link_edit_click(
+        &mut self,
+        _: &ClickEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.cancel_rich_link_edit(window, cx);
+    }
+
+    fn handle_committed_document_change(
+        &mut self,
+        session_id: DocumentSessionId,
+        origin: DocumentEditOrigin,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let document_state = if let Some(DocumentLoadState::Ready { session, .. }) = self
+            .sessions
+            .get_mut(&session_id)
+            .map(|session| &mut session.load_state)
+        {
+            match origin {
+                DocumentEditOrigin::Source => session.sync_after_source_edit(cx),
+                DocumentEditOrigin::Rich => session.sync_after_rich_edit(cx),
+            }
+            let dirty = session.synchronize_document_dirty(cx);
+            let external_state = session.persistence().external_file_state();
+            let composition_active = session.document().read(cx).composition().is_some();
+            let saving = matches!(
+                session.persistence().state(),
+                DocumentPersistenceState::Saving { .. }
+            ) || session.persistence().has_pending_latest();
+            Some((dirty, external_state, composition_active || saving))
+        } else {
+            None
+        };
+        if let Some((dirty, external_state, persistence_interaction_active)) = document_state {
+            let interaction_active = persistence_interaction_active
+                || self.conflict_prompt_sessions.contains(&session_id)
+                || self.conflict_reload_requests.contains_key(&session_id);
+            match document_change_reconciliation(dirty, external_state, interaction_active) {
+                DocumentChangeReconciliation::None => {}
+                DocumentChangeReconciliation::Defer => {
+                    self.file_watch_deferred_sessions.insert(session_id);
+                    self.autosave_tasks.remove(&session_id);
+                }
+                DocumentChangeReconciliation::Probe => {
+                    self.autosave_tasks.remove(&session_id);
+                    self.schedule_current_file_watch_probe(session_id, window, cx);
+                }
+            }
+        }
+        Self::emit_document_persistence_changed(session_id, cx);
+        let autosave_allowed = document_state.is_some_and(|(_, external_state, _)| {
+            external_state == ExternalFileState::InSync
+                && !self.file_watch_fail_closed_sessions.contains(&session_id)
+                && !self
+                    .persistence_identity_fail_closed_sessions
+                    .contains(&session_id)
+        });
+        if autosave_allowed {
+            self.schedule_debounced_autosave(session_id, window, cx);
+        }
+        self.schedule_debounced_recovery(session_id, window, cx);
+        self.schedule_initial_document_analysis(session_id, cx);
+        self.synchronize_window_document_state(window, cx);
+        cx.notify();
+    }
+
+    fn handle_document_composition_change(
+        &mut self,
+        session_id: DocumentSessionId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let composition_active = self.sessions.get(&session_id).is_some_and(|session| {
+            matches!(
+                &session.load_state,
+                DocumentLoadState::Ready { session, .. }
+                    if session.document().read(cx).composition().is_some()
+            )
+        });
+        if composition_active {
+            if let Some(session) = self.sessions.get_mut(&session_id) {
+                session.analysis_mut().invalidate_debounced_request();
+                let _ = session.analysis_mut().invalidate_pending_parse();
+            }
+            return;
+        }
+        self.resume_deferred_file_watch_session(session_id, window, cx);
+        let dirty_file = self.sessions.get(&session_id).is_some_and(|session| {
+            matches!(
+                &session.load_state,
+                DocumentLoadState::Ready { session, .. }
+                    if session.is_dirty(cx) && !session.persistence().is_untitled()
+            )
+        });
+        if dirty_file {
+            self.schedule_debounced_autosave(session_id, window, cx);
+        }
+        self.schedule_debounced_recovery(session_id, window, cx);
+        self.schedule_initial_document_analysis(session_id, cx);
     }
 
     fn schedule_debounced_autosave(
@@ -7180,6 +7917,21 @@ impl UmarkRoot {
                 document_focus_target(session.view_mode(), session.source_focused())
             });
             match focus_target {
+                Some(DocumentFocusTarget::Rich) => {
+                    if let Some(rich) =
+                        this.sessions
+                            .get(&id)
+                            .and_then(|session| match &session.load_state {
+                                DocumentLoadState::Ready { session, .. } => {
+                                    Some(session.rich_editor().clone())
+                                }
+                                DocumentLoadState::Loading(_)
+                                | DocumentLoadState::Failed { .. } => None,
+                            })
+                    {
+                        rich.update(cx, |editor, cx| editor.focus(window, cx));
+                    }
+                }
                 Some(DocumentFocusTarget::Source) => {
                     if let Some(surface) = this.source_surfaces.get(&id).cloned() {
                         surface.update(cx, |surface, cx| surface.focus_editor(window, cx));
@@ -8512,6 +9264,14 @@ impl UmarkRoot {
                 }
                 self.pending_document_view_restores.remove(&id);
                 self.pending_outline_heading_restores.remove(&id);
+                if self
+                    .pending_rich_link_edit
+                    .as_ref()
+                    .is_some_and(|request| request.session_id == id)
+                {
+                    self.pending_rich_link_edit = None;
+                    self.rich_link_error = None;
+                }
                 self.pending_relative_link_anchors.remove(&id);
                 self.autosave_tasks.remove(&id);
                 self.recovery_debounce_tasks.remove(&id);
@@ -10156,14 +10916,19 @@ impl UmarkRoot {
         if let Some(coordinator) = self.image_load_coordinator.as_mut() {
             coordinator.invalidate_session(session_id);
         }
-        let preview =
+        let entities =
             self.sessions
                 .get(&session_id)
                 .and_then(|session| match &session.load_state {
-                    DocumentLoadState::Ready { session, .. } => Some(session.preview().clone()),
+                    DocumentLoadState::Ready { session, .. } => {
+                        Some((session.rich_editor().clone(), session.preview().clone()))
+                    }
                     DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
                 });
-        if let Some(preview) = preview {
+        if let Some((rich, preview)) = entities {
+            rich.update(cx, |editor, cx| {
+                editor.invalidate_image_resources(cx);
+            });
             preview.update(cx, |preview, cx| {
                 preview.invalidate_image_resources(cx);
             });
@@ -10749,6 +11514,10 @@ impl UmarkRoot {
         mark_result.map_err(|error| {
             format!("A trashed tab could not record DeletedOnDisk safely: {error}")
         })?;
+        // The old path can no longer authorize either renderer's local-image
+        // cache or any in-flight image ticket. Keep document/view identity and
+        // history intact, but force both Rich and Preview resources stale.
+        self.invalidate_path_sensitive_preview_resources(id, cx);
         // A user-confirmed Trash removes the identity Umark was authorized to
         // persist. A same-path, same-byte replacement is still a different
         // filesystem object and must not regain watcher or Autosave authority.
@@ -11452,18 +12221,15 @@ impl UmarkRoot {
         surface_label(self.state.active_surface)
     }
 
-    fn mode_switcher_state(&self, cx: &Context<Self>) -> ModeSwitcherState {
+    fn mode_switcher_state(&self, _cx: &Context<Self>) -> ModeSwitcherState {
         #[cfg(debug_assertions)]
         if self.developer_surface.is_some() {
             return ModeSwitcherState::default();
         }
         if self.state.active_surface == ShellSurface::SourceEditorDevelopment {
-            return ModeSwitcherState {
-                active: Some(self.source_editor_demo.read(cx).view_mode()),
-                source_enabled: true,
-                preview_enabled: true,
-                split_enabled: false,
-            };
+            // Raw Source is a development-only surface and is intentionally
+            // outside the product Edit/Preview/Split mode model.
+            return ModeSwitcherState::default();
         }
         if self.showing_welcome {
             return ModeSwitcherState::default();
@@ -11474,7 +12240,7 @@ impl UmarkRoot {
             .filter(|session| matches!(session.load_state, DocumentLoadState::Ready { .. }))
             .map_or_else(ModeSwitcherState::default, |session| ModeSwitcherState {
                 active: Some(session.view_mode()),
-                source_enabled: true,
+                edit_enabled: true,
                 preview_enabled: true,
                 split_enabled: true,
             })
@@ -11491,11 +12257,6 @@ impl UmarkRoot {
             return;
         }
         if self.state.active_surface == ShellSurface::SourceEditorDevelopment {
-            self.source_editor_demo.update(cx, |demo, cx| {
-                demo.set_view_mode(mode, cx);
-                demo.focus_active_surface(window, cx);
-            });
-            cx.notify();
             return;
         }
         let Some(active) = self.tabs.active() else {
@@ -11511,6 +12272,53 @@ impl UmarkRoot {
             self.focus_active_document(window, cx);
             cx.notify();
         }
+    }
+
+    fn route_product_find_to_source(
+        &mut self,
+        session_id: DocumentSessionId,
+        command: ProductFindCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.tabs.active() != Some(session_id)
+            || self.showing_welcome
+            || self.state.active_surface == ShellSurface::SourceEditorDevelopment
+        {
+            return;
+        }
+        #[cfg(debug_assertions)]
+        if self.developer_surface.is_some() {
+            return;
+        }
+        let source = self.sessions.get_mut(&session_id).and_then(|session| {
+            let source = match &session.load_state {
+                DocumentLoadState::Ready { session, .. } => session.source_editor().clone(),
+                DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => return None,
+            };
+            session.set_view_mode(DocumentViewMode::Split);
+            session.set_source_focused(true);
+            Some(source)
+        });
+        let Some(source) = source else {
+            return;
+        };
+        source.update(cx, |editor, cx| {
+            match command {
+                ProductFindCommand::Open => editor.set_find_open(true, window, cx),
+                ProductFindCommand::Next => {
+                    editor.find_next(cx);
+                    editor.select_current_match(cx);
+                }
+                ProductFindCommand::Previous => {
+                    editor.find_previous(cx);
+                    editor.select_current_match(cx);
+                }
+            }
+            editor.focus(window, cx);
+        });
+        self.mark_document_view_state_changed(session_id, cx);
+        cx.notify();
     }
 
     fn retry_document_analysis(&mut self, id: DocumentSessionId, cx: &mut Context<Self>) {
@@ -11545,6 +12353,7 @@ impl UmarkRoot {
             DocumentLoadState::Ready { session, .. } => Some(session.preview().clone()),
             _ => None,
         };
+        let preview_for_menu = preview.clone();
         let mut surface = v_flex()
             .size_full()
             .min_h_0()
@@ -11591,7 +12400,11 @@ impl UmarkRoot {
                     .child(label),
             );
         }
-        surface.into_any_element()
+        let surface = surface.into_any_element();
+        match preview_for_menu {
+            Some(preview) => self.render_preview_menu_adapter(id, preview, surface, cx),
+            None => surface,
+        }
     }
 
     fn outline_status(&self, cx: &Context<Self>) -> OutlineSidebarStatus {
@@ -11756,12 +12569,11 @@ impl UmarkRoot {
             let moved = self
                 .source_editor_demo
                 .update(cx, |demo, cx| match demo.view_mode() {
-                    DocumentViewMode::Source => demo.reveal_source_heading(reveal, window, cx),
-                    DocumentViewMode::Preview => demo.reveal_preview_heading(reveal, cx),
-                    DocumentViewMode::Split => {
-                        let preview = demo.reveal_preview_heading(reveal, cx);
-                        let source = demo.reveal_source_heading(reveal, window, cx);
-                        preview && source
+                    SourceEditorDevelopmentViewMode::Source => {
+                        demo.reveal_source_heading(reveal, window, cx)
+                    }
+                    SourceEditorDevelopmentViewMode::Preview => {
+                        demo.reveal_preview_heading(reveal, cx)
                     }
                 });
             if !moved {
@@ -11775,14 +12587,16 @@ impl UmarkRoot {
         let Some(active) = self.tabs.active() else {
             return;
         };
-        let Some((mode, accepted_revision, document, editor, preview)) =
+        let Some((mode, source_focused, accepted_revision, document, rich, editor, preview)) =
             self.sessions.get(&active).and_then(|session| {
                 let revision = session.analysis().current_revision()?;
                 match &session.load_state {
                     DocumentLoadState::Ready { session: ready, .. } => Some((
                         session.view_mode(),
+                        session.source_focused(),
                         revision,
                         ready.document().clone(),
+                        ready.rich_editor().clone(),
                         ready.source_editor().clone(),
                         ready.preview().clone(),
                     )),
@@ -11793,8 +12607,8 @@ impl UmarkRoot {
             return;
         };
         let before = document.read(cx).revision();
-        let targets = outline_reveal_targets(mode);
-        if targets.source && before != accepted_revision {
+        let targets = outline_reveal_targets(mode, source_focused);
+        if (targets.rich || targets.source) && before != accepted_revision {
             self.record_shell_error(
                 String::from(
                     "The selected Outline source span belongs to an older document revision.",
@@ -11828,6 +12642,31 @@ impl UmarkRoot {
                     editor.focus(window, cx);
                 }
             });
+            if mode == DocumentViewMode::Split
+                && self
+                    .sessions
+                    .get_mut(&active)
+                    .is_some_and(|session| session.set_source_focused(true))
+            {
+                self.mark_document_view_state_changed(active, cx);
+            }
+        } else if targets.rich {
+            let selection = Selection::collapsed_at(reveal.source_span.start(), AnchorBias::After);
+            let revealed = rich.update(cx, |editor, cx| {
+                let selected = editor.set_selection(selection, cx);
+                let revealed = editor.reveal_source_span(reveal.source_span, cx);
+                if targets.focus_rich {
+                    editor.focus(window, cx);
+                }
+                selected.map(|_| revealed)
+            });
+            if let Err(error) = revealed {
+                self.record_shell_error(
+                    format!("Outline/Rich source mapping invariant failed: {error}"),
+                    cx,
+                );
+                return;
+            }
         } else if targets.preview {
             cx.focus_view(&preview, window);
         }
@@ -11839,25 +12678,205 @@ impl UmarkRoot {
         }
     }
 
+    fn render_rich_menu_adapter(
+        &self,
+        editor: Entity<RichEditor>,
+        surface: gpui::AnyElement,
+        product_session: Option<DocumentSessionId>,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let (focus, read_only) = editor.read_with(cx, |editor, cx| {
+            (editor.focus_handle(cx), editor.is_read_only())
+        });
+        let policy = rich_menu_adapter_policy(read_only);
+        let undo_focus = focus.clone();
+        let redo_focus = focus.clone();
+        let cut_focus = focus.clone();
+        let copy_focus = focus.clone();
+        let paste_focus = focus.clone();
+        let select_all_focus = focus.clone();
+        let find_focus = focus.clone();
+        let find_next_focus = focus.clone();
+        let find_previous_focus = focus;
+        div()
+            .size_full()
+            .min_w_0()
+            .min_h_0()
+            .on_action(cx.listener(move |_, _: &MenuCopy, window, cx| {
+                if copy_focus.is_focused(window) {
+                    copy_focus.dispatch_action(&RichCopy, window, cx);
+                }
+            }))
+            .on_action(cx.listener(move |_, _: &MenuSelectAll, window, cx| {
+                if select_all_focus.is_focused(window) {
+                    select_all_focus.dispatch_action(&RichSelectAll, window, cx);
+                }
+            }))
+            .when_some(product_session, |adapter, session_id| {
+                adapter
+                    .on_action(cx.listener(move |this, _: &MenuFind, window, cx| {
+                        if find_focus.is_focused(window) {
+                            this.route_product_find_to_source(
+                                session_id,
+                                ProductFindCommand::Open,
+                                window,
+                                cx,
+                            );
+                        }
+                    }))
+                    .on_action(cx.listener(move |this, _: &MenuFindNext, window, cx| {
+                        if find_next_focus.is_focused(window) {
+                            this.route_product_find_to_source(
+                                session_id,
+                                ProductFindCommand::Next,
+                                window,
+                                cx,
+                            );
+                        }
+                    }))
+                    .on_action(cx.listener(move |this, _: &MenuFindPrevious, window, cx| {
+                        if find_previous_focus.is_focused(window) {
+                            this.route_product_find_to_source(
+                                session_id,
+                                ProductFindCommand::Previous,
+                                window,
+                                cx,
+                            );
+                        }
+                    }))
+            })
+            .when(policy.mutation_actions, |adapter| {
+                adapter
+                    .on_action(cx.listener(move |_, _: &MenuUndo, window, cx| {
+                        if undo_focus.is_focused(window) {
+                            undo_focus.dispatch_action(&RichUndo, window, cx);
+                        }
+                    }))
+                    .on_action(cx.listener(move |_, _: &MenuRedo, window, cx| {
+                        if redo_focus.is_focused(window) {
+                            redo_focus.dispatch_action(&RichRedo, window, cx);
+                        }
+                    }))
+                    .on_action(cx.listener(move |_, _: &MenuCut, window, cx| {
+                        if cut_focus.is_focused(window) {
+                            cut_focus.dispatch_action(&RichCut, window, cx);
+                        }
+                    }))
+                    .on_action(cx.listener(move |_, _: &MenuPaste, window, cx| {
+                        if paste_focus.is_focused(window) {
+                            paste_focus.dispatch_action(&RichPaste, window, cx);
+                        }
+                    }))
+            })
+            .child(surface)
+            .into_any_element()
+    }
+
+    fn render_preview_menu_adapter(
+        &self,
+        session_id: DocumentSessionId,
+        preview: Entity<NativePreview>,
+        surface: gpui::AnyElement,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let focus = preview.read(cx).focus_handle(cx);
+        let find_focus = focus.clone();
+        let find_next_focus = focus.clone();
+        let find_previous_focus = focus;
+        div()
+            .size_full()
+            .min_w_0()
+            .min_h_0()
+            .on_action(cx.listener(move |this, _: &MenuFind, window, cx| {
+                if find_focus.is_focused(window) {
+                    this.route_product_find_to_source(
+                        session_id,
+                        ProductFindCommand::Open,
+                        window,
+                        cx,
+                    );
+                }
+            }))
+            .on_action(cx.listener(move |this, _: &MenuFindNext, window, cx| {
+                if find_next_focus.is_focused(window) {
+                    this.route_product_find_to_source(
+                        session_id,
+                        ProductFindCommand::Next,
+                        window,
+                        cx,
+                    );
+                }
+            }))
+            .on_action(cx.listener(move |this, _: &MenuFindPrevious, window, cx| {
+                if find_previous_focus.is_focused(window) {
+                    this.route_product_find_to_source(
+                        session_id,
+                        ProductFindCommand::Previous,
+                        window,
+                        cx,
+                    );
+                }
+            }))
+            .child(surface)
+            .into_any_element()
+    }
+
     fn render_source_document_surface(
         &self,
         active: DocumentSessionId,
+        session: &UiDocumentSession,
         palette: &ShellPalette,
+        _cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
-        self.source_surfaces.get(&active).map_or_else(
-            || {
-                div()
-                    .size_full()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .bg(palette.content_background)
-                    .text_color(palette.destructive)
-                    .child("Source editor surface unavailable")
-                    .into_any_element()
-            },
-            |surface| surface.clone().into_any_element(),
-        )
+        let Some(surface) = self.source_surfaces.get(&active) else {
+            return div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(palette.content_background)
+                .text_color(palette.destructive)
+                .child("Source editor surface unavailable")
+                .into_any_element();
+        };
+        let DocumentLoadState::Ready { .. } = &session.load_state else {
+            return div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(palette.content_background)
+                .text_color(palette.destructive)
+                .child("Source editor session unavailable")
+                .into_any_element();
+        };
+        surface.clone().into_any_element()
+    }
+
+    fn render_rich_document_surface(
+        &self,
+        session_id: DocumentSessionId,
+        session: &UiDocumentSession,
+        palette: &ShellPalette,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        match &session.load_state {
+            DocumentLoadState::Ready { session, .. } => self.render_rich_menu_adapter(
+                session.rich_editor().clone(),
+                session.rich_editor().clone().into_any_element(),
+                Some(session_id),
+                cx,
+            ),
+            DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(palette.content_background)
+                .text_color(palette.destructive)
+                .child("Rich Editor surface unavailable")
+                .into_any_element(),
+        }
     }
 
     fn render_split_document_surface(
@@ -11868,7 +12887,7 @@ impl UmarkRoot {
         palette: &ShellPalette,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
-        let source = self.render_source_document_surface(active, palette);
+        let source = self.render_source_document_surface(active, session, palette, cx);
         let preview = self.render_native_preview_surface(active, session, palette, cx);
         h_flex()
             .id(("document-split", active.get()))
@@ -11921,7 +12940,12 @@ impl UmarkRoot {
                         |page| page.into_any_element(),
                     )
                 }
-                DeveloperSurface::RichEditor => self.rich_editor_demo.clone().into_any_element(),
+                DeveloperSurface::RichEditor => self.render_rich_menu_adapter(
+                    self.rich_editor_demo.read(cx).editor().clone(),
+                    self.rich_editor_demo.clone().into_any_element(),
+                    None,
+                    cx,
+                ),
             };
         }
 
@@ -11977,8 +13001,11 @@ impl UmarkRoot {
                 center_width,
                 session.source_focused(),
             ) {
+                EffectiveDocumentLayout::Edit => {
+                    self.render_rich_document_surface(active, session, palette, cx)
+                }
                 EffectiveDocumentLayout::Source => {
-                    self.render_source_document_surface(active, palette)
+                    self.render_source_document_surface(active, session, palette, cx)
                 }
                 EffectiveDocumentLayout::Preview => {
                     self.render_native_preview_surface(active, session, palette, cx)
@@ -12004,6 +13031,138 @@ impl UmarkRoot {
                 )
             }
         }
+    }
+
+    fn render_rich_link_overlay(
+        &self,
+        palette: &ShellPalette,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        let request = self.pending_rich_link_edit.as_ref()?;
+        let can_remove = request.existing.is_some();
+        let input_focus = self.rich_link_input.read(cx).focus_handle(cx);
+        let undo_focus = input_focus.clone();
+        let redo_focus = input_focus.clone();
+        let cut_focus = input_focus.clone();
+        let copy_focus = input_focus.clone();
+        let paste_focus = input_focus.clone();
+        let select_all_focus = input_focus;
+        Some(
+            div()
+                .id("umark-product-rich-link-overlay")
+                .absolute()
+                .top_0()
+                .right_0()
+                .bottom_0()
+                .left_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .occlude()
+                .bg(palette.shadow)
+                .child(
+                    v_flex()
+                        .id("umark-product-rich-link-editor")
+                        .w(px(420.0))
+                        .max_w_full()
+                        .gap_3()
+                        .p_4()
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(palette.border)
+                        .bg(palette.surface_elevated)
+                        .text_color(palette.text_primary)
+                        .child(div().text_sm().font_bold().child(request.title()))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(palette.text_muted)
+                                .child(
+                                    "The destination is preserved exactly as Markdown source and is never opened by this dialog.",
+                                ),
+                        )
+                        .children(self.rich_link_error.as_ref().map(|error| {
+                            div()
+                                .text_xs()
+                                .text_color(palette.destructive)
+                                .child(error.clone())
+                        }))
+                        .child(
+                            div()
+                                .w_full()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(palette.border)
+                                .px_2()
+                                .py_1()
+                                .on_action(cx.listener(move |_, _: &MenuUndo, window, cx| {
+                                    if undo_focus.is_focused(window) {
+                                        undo_focus.dispatch_action(&InputUndo, window, cx);
+                                    }
+                                }))
+                                .on_action(cx.listener(move |_, _: &MenuRedo, window, cx| {
+                                    if redo_focus.is_focused(window) {
+                                        redo_focus.dispatch_action(&InputRedo, window, cx);
+                                    }
+                                }))
+                                .on_action(cx.listener(move |_, _: &MenuCut, window, cx| {
+                                    if cut_focus.is_focused(window) {
+                                        cut_focus.dispatch_action(&InputCut, window, cx);
+                                    }
+                                }))
+                                .on_action(cx.listener(move |_, _: &MenuCopy, window, cx| {
+                                    if copy_focus.is_focused(window) {
+                                        copy_focus.dispatch_action(&InputCopy, window, cx);
+                                    }
+                                }))
+                                .on_action(cx.listener(move |_, _: &MenuPaste, window, cx| {
+                                    if paste_focus.is_focused(window) {
+                                        paste_focus.dispatch_action(&InputPaste, window, cx);
+                                    }
+                                }))
+                                .on_action(cx.listener(
+                                    move |_, _: &MenuSelectAll, window, cx| {
+                                        if select_all_focus.is_focused(window) {
+                                            select_all_focus.dispatch_action(
+                                                &InputSelectAll,
+                                                window,
+                                                cx,
+                                            );
+                                        }
+                                    },
+                                ))
+                                .on_action(cx.listener(
+                                    |this, _: &InputEscape, window, cx| {
+                                        this.cancel_rich_link_edit(window, cx);
+                                    },
+                                ))
+                                .child(Input::new(&self.rich_link_input)),
+                        )
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .justify_end()
+                                .gap_2()
+                                .children(can_remove.then(|| {
+                                    Button::new("product-rich-link-remove")
+                                        .label("Remove Link")
+                                        .on_click(cx.listener(Self::remove_rich_link_click))
+                                }))
+                                .child(
+                                    Button::new("product-rich-link-cancel")
+                                        .label("Cancel")
+                                        .on_click(cx.listener(Self::cancel_rich_link_edit_click)),
+                                )
+                                .child(
+                                    Button::new("product-rich-link-confirm")
+                                        .primary()
+                                        .label("Confirm")
+                                        .on_click(cx.listener(Self::confirm_rich_link_edit_click)),
+                                ),
+                        ),
+                )
+                .into_any_element(),
+        )
     }
 
     fn render_tab_bar(&self, palette: &ShellPalette, cx: &mut Context<Self>) -> gpui::AnyElement {
@@ -12536,14 +13695,14 @@ impl Render for UmarkRoot {
         let reveal_root_identity = self.workspace_ui.root().cloned();
         let trash_root_identity = reveal_root_identity.clone();
         let mode_state = self.mode_switcher_state(cx);
-        let source_mode_weak = cx.weak_entity();
-        let preview_mode_weak = source_mode_weak.clone();
-        let split_mode_weak = source_mode_weak.clone();
+        let edit_mode_weak = cx.weak_entity();
+        let preview_mode_weak = edit_mode_weak.clone();
+        let split_mode_weak = edit_mode_weak.clone();
         let mode_handlers = ModeSwitcherHandlers {
-            source: Rc::new(move |_, window, cx| {
-                if let Some(shell) = source_mode_weak.upgrade() {
+            edit: Rc::new(move |_, window, cx| {
+                if let Some(shell) = edit_mode_weak.upgrade() {
                     shell.update(cx, |this, cx| {
-                        this.set_active_view_mode(DocumentViewMode::Source, window, cx);
+                        this.set_active_view_mode(DocumentViewMode::Edit, window, cx);
                     });
                 }
             }),
@@ -12580,6 +13739,7 @@ impl Render for UmarkRoot {
         let workspace_tree = self.render_workspace_tree(&palette, cx);
         let outline_status = self.outline_status(cx);
         let outline_content = self.render_outline_content(outline_status, &palette, cx);
+        let rich_link_overlay = self.render_rich_link_overlay(&palette, cx);
         let visible_error = self
             .workspace_root_request_error
             .as_ref()
@@ -12758,7 +13918,8 @@ impl Render for UmarkRoot {
                     .text_color(palette.text_primary)
                     .text_sm()
                     .child(message)
-            }));
+            }))
+            .children(rich_link_overlay);
 
         #[cfg(debug_assertions)]
         let root = {
@@ -13182,10 +14343,10 @@ struct RestoreUserTouches<'a> {
 }
 
 fn merge_restore_with_user_state(
-    mut saved: PersistedApplicationStateV3,
-    current: PersistedApplicationStateV3,
+    mut saved: PersistedApplicationStateV4,
+    current: PersistedApplicationStateV4,
     touched: RestoreUserTouches<'_>,
-) -> (PersistedApplicationStateV3, bool) {
+) -> (PersistedApplicationStateV4, bool) {
     if touched.shell_preferences {
         saved.shell = current.shell;
     }
@@ -13260,7 +14421,7 @@ fn merge_restore_with_user_state(
 
 const fn persisted_document_view_mode(mode: DocumentViewMode) -> PersistedDocumentViewMode {
     match mode {
-        DocumentViewMode::Source => PersistedDocumentViewMode::Source,
+        DocumentViewMode::Edit => PersistedDocumentViewMode::Edit,
         DocumentViewMode::Preview => PersistedDocumentViewMode::Preview,
         DocumentViewMode::Split => PersistedDocumentViewMode::Split,
     }
@@ -13268,7 +14429,7 @@ const fn persisted_document_view_mode(mode: DocumentViewMode) -> PersistedDocume
 
 const fn restored_document_view_mode(mode: PersistedDocumentViewMode) -> DocumentViewMode {
     match mode {
-        PersistedDocumentViewMode::Source => DocumentViewMode::Source,
+        PersistedDocumentViewMode::Edit => DocumentViewMode::Edit,
         PersistedDocumentViewMode::Preview => DocumentViewMode::Preview,
         PersistedDocumentViewMode::Split => DocumentViewMode::Split,
     }
@@ -13291,26 +14452,37 @@ const fn restored_source_focused(focus: PersistedSplitFocus) -> bool {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct OutlineRevealTargets {
+    rich: bool,
     source: bool,
     preview: bool,
+    focus_rich: bool,
     focus_source: bool,
 }
 
-const fn outline_reveal_targets(mode: DocumentViewMode) -> OutlineRevealTargets {
+const fn outline_reveal_targets(
+    mode: DocumentViewMode,
+    _source_focused: bool,
+) -> OutlineRevealTargets {
     match mode {
-        DocumentViewMode::Source => OutlineRevealTargets {
-            source: true,
+        DocumentViewMode::Edit => OutlineRevealTargets {
+            rich: true,
+            source: false,
             preview: false,
-            focus_source: true,
+            focus_rich: true,
+            focus_source: false,
         },
         DocumentViewMode::Preview => OutlineRevealTargets {
+            rich: false,
             source: false,
             preview: true,
+            focus_rich: false,
             focus_source: false,
         },
         DocumentViewMode::Split => OutlineRevealTargets {
+            rich: false,
             source: true,
             preview: true,
+            focus_rich: false,
             focus_source: true,
         },
     }
@@ -13318,14 +14490,39 @@ const fn outline_reveal_targets(mode: DocumentViewMode) -> OutlineRevealTargets 
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum DocumentFocusTarget {
+    Rich,
     Source,
     Preview,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DocumentEditOrigin {
+    Source,
+    Rich,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum DocumentPane {
     Source,
     Preview,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ProductFindCommand {
+    Open,
+    Next,
+    Previous,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct EditorMenuAdapterPolicy {
+    mutation_actions: bool,
+}
+
+const fn rich_menu_adapter_policy(read_only: bool) -> EditorMenuAdapterPolicy {
+    EditorMenuAdapterPolicy {
+        mutation_actions: !read_only,
+    }
 }
 
 const fn source_focused_after_event(current: bool, pane: DocumentPane, focused: bool) -> bool {
@@ -13340,7 +14537,7 @@ const fn document_focus_target(
     source_focused: bool,
 ) -> DocumentFocusTarget {
     match mode {
-        DocumentViewMode::Source => DocumentFocusTarget::Source,
+        DocumentViewMode::Edit => DocumentFocusTarget::Rich,
         DocumentViewMode::Preview => DocumentFocusTarget::Preview,
         DocumentViewMode::Split if source_focused => DocumentFocusTarget::Source,
         DocumentViewMode::Split => DocumentFocusTarget::Preview,
@@ -13372,6 +14569,26 @@ fn persisted_utf8_offset(value: usize, session_id: DocumentSessionId) -> Option<
             None
         }
     }
+}
+
+fn persisted_text_anchor(
+    anchor: TextAnchor,
+    session_id: DocumentSessionId,
+) -> Option<PersistedTextAnchor> {
+    Some(PersistedTextAnchor {
+        utf8_offset: persisted_utf8_offset(anchor.offset.get(), session_id)?,
+        bias: persisted_anchor_bias(anchor.bias),
+    })
+}
+
+fn persisted_selection(
+    selection: Selection,
+    session_id: DocumentSessionId,
+) -> Option<PersistedTextSelection> {
+    Some(PersistedTextSelection {
+        anchor: persisted_text_anchor(selection.anchor, session_id)?,
+        head: persisted_text_anchor(selection.head, session_id)?,
+    })
 }
 
 fn restored_utf8_offset(document: &DocumentBuffer, requested: u64) -> Utf8Offset {
@@ -13421,7 +14638,9 @@ struct RestoredDocumentPresentation {
     source_scroll_x: f32,
     source_scroll_y: f32,
     preview_scroll: PreviewScrollPosition,
-    selection: Selection,
+    source_selection: Selection,
+    rich_selection: Selection,
+    rich_scroll: RichScrollPosition,
     outline_heading: Option<Utf8Offset>,
 }
 
@@ -13440,6 +14659,20 @@ fn restored_document_presentation(
             usize::MAX
         }
     };
+    let source_selection = restored_selection(document, restored.source_selection);
+    let rich_selection = restored_selection(document, restored.rich_selection);
+    let rich_scroll = restored.rich_scroll_anchor.map_or_else(
+        || RichScrollPosition::new(rich_selection.head, 0.0),
+        |scroll| {
+            RichScrollPosition::new(
+                TextAnchor::new(
+                    restored_utf8_offset(document, scroll.source_anchor.utf8_offset),
+                    restored_anchor_bias(scroll.source_anchor.bias),
+                ),
+                scroll.offset_within_block,
+            )
+        },
+    );
     RestoredDocumentPresentation {
         mode: restored_document_view_mode(restored.mode),
         source_focused: restored_source_focused(restored.split_focus),
@@ -13450,7 +14683,9 @@ fn restored_document_presentation(
             preview_index,
             restored.preview_scroll.offset_within_item,
         ),
-        selection: restored_selection(document, restored.selection),
+        source_selection,
+        rich_selection,
+        rich_scroll,
         outline_heading: restored
             .outline_heading_utf8_offset
             .map(|offset| restored_utf8_offset(document, offset)),
@@ -13610,7 +14845,7 @@ struct PreparedRestoreState {
 }
 
 fn prepare_restore_state_blocking(
-    state: PersistedApplicationStateV3,
+    state: PersistedApplicationStateV4,
 ) -> Result<PreparedRestoreState, String> {
     let mut view_by_display_path = state
         .document_views
@@ -14305,6 +15540,54 @@ mod tests {
                 window,
                 cx,
             );
+            let snapshot = shell
+                .sessions
+                .get(&id)
+                .and_then(|session| match &session.load_state {
+                    DocumentLoadState::Ready { session, .. } => {
+                        session.document().read(cx).committed_snapshot().ok()
+                    }
+                    DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+                })
+                .unwrap_or_else(|| panic!("10 MiB committed snapshot missing"));
+            let completion = shell
+                .sessions
+                .get_mut(&id)
+                .unwrap_or_else(|| panic!("10 MiB analysis session missing"))
+                .analysis_mut()
+                .prepare_default(snapshot)
+                .unwrap_or_else(|error| panic!("10 MiB parse preparation failed: {error}"))
+                .into_job()
+                .unwrap_or_else(|| panic!("10 MiB first parse unexpectedly coalesced"))
+                .run();
+            assert_eq!(
+                shell
+                    .sessions
+                    .get_mut(&id)
+                    .unwrap_or_else(|| panic!("10 MiB analysis session disappeared"))
+                    .analysis_mut()
+                    .accept_classified(completion),
+                AnalysisCompletionAcceptance::Accepted
+            );
+            let (rich, accepted_parsed) = shell
+                .sessions
+                .get(&id)
+                .and_then(|session| {
+                    let parsed = session.analysis().current_parsed()?.clone();
+                    match &session.load_state {
+                        DocumentLoadState::Ready { session, .. } => {
+                            Some((session.rich_editor().clone(), parsed))
+                        }
+                        DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+                    }
+                })
+                .unwrap_or_else(|| panic!("10 MiB accepted Rich parse missing"));
+            assert!(matches!(
+                rich.update(cx, |editor, cx| {
+                    editor.set_parsed_document(accepted_parsed.clone(), cx)
+                }),
+                Ok(true)
+            ));
             let identities = shell
                 .sessions
                 .get(&id)
@@ -14312,11 +15595,27 @@ mod tests {
                     DocumentLoadState::Ready { session, .. } => Some((
                         session.document().entity_id(),
                         session.source_editor().entity_id(),
+                        session.rich_editor().entity_id(),
                         session.preview().entity_id(),
                     )),
                     DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
                 })
                 .unwrap_or_else(|| panic!("10 MiB Ready session missing"));
+            let (source_selection, rich_selection, rich_parsed) = shell
+                .sessions
+                .get(&id)
+                .and_then(|session| match &session.load_state {
+                    DocumentLoadState::Ready { session, .. } => Some((
+                        session.source_editor().read(cx).selection(),
+                        session.rich_editor().read(cx).selection(),
+                        session.rich_editor().read(cx).parsed_document().cloned(),
+                    )),
+                    DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+                })
+                .unwrap_or_else(|| panic!("10 MiB Ready view state missing"));
+            let rich_parsed =
+                rich_parsed.unwrap_or_else(|| panic!("10 MiB Rich parse was not installed"));
+            assert!(Arc::ptr_eq(&rich_parsed, &accepted_parsed));
             let preview_generation = shell
                 .sessions
                 .get(&id)
@@ -14423,9 +15722,19 @@ mod tests {
                 (
                     ready.document().entity_id(),
                     ready.source_editor().entity_id(),
+                    ready.rich_editor().entity_id(),
                     ready.preview().entity_id(),
                 )
             );
+            assert_eq!(ready.source_editor().read(cx).selection(), source_selection);
+            assert_eq!(ready.rich_editor().read(cx).selection(), rich_selection);
+            let current_rich_parsed = ready
+                .rich_editor()
+                .read(cx)
+                .parsed_document()
+                .cloned()
+                .unwrap_or_else(|| panic!("10 MiB Rich parse disappeared after retarget"));
+            assert!(Arc::ptr_eq(&rich_parsed, &current_rich_parsed));
             assert!(ready.document().read(cx).can_undo());
             assert_eq!(
                 ready.document().read(cx).len_bytes(),
@@ -14688,6 +15997,40 @@ mod tests {
             let revision = shell
                 .ready_document_revision(id, cx)
                 .unwrap_or_else(|| panic!("dirty Trash replacement revision missing"));
+            let (identities, source_selection, rich_selection) = shell
+                .sessions
+                .get(&id)
+                .and_then(|session| match &session.load_state {
+                    DocumentLoadState::Ready { session, .. } => Some((
+                        (
+                            session.document().entity_id(),
+                            session.source_editor().entity_id(),
+                            session.rich_editor().entity_id(),
+                            session.preview().entity_id(),
+                        ),
+                        session.source_editor().read(cx).selection(),
+                        session.rich_editor().read(cx).selection(),
+                    )),
+                    DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+                })
+                .unwrap_or_else(|| panic!("Trash Ready view identities missing"));
+            let preview_generation = shell
+                .sessions
+                .get(&id)
+                .map(UiDocumentSession::preview_generation)
+                .unwrap_or_else(|| panic!("Trash Preview generation missing"));
+            let old_path_image_ticket = match shell
+                .image_load_coordinator
+                .as_mut()
+                .unwrap_or_else(|| panic!("Trash image coordinator missing"))
+                .prepare(id, preview_generation, 77)
+                .unwrap_or_else(|error| panic!("Trash image request failed: {error}"))
+            {
+                LocalImageLoadPreparation::Spawn(ticket) => ticket,
+                LocalImageLoadPreparation::Coalesced(_) => {
+                    panic!("first Trash image request unexpectedly coalesced")
+                }
+            };
             let delayed_autosave = shell
                 .durability
                 .prepare_debounced_autosave(id, revision)
@@ -14734,10 +16077,30 @@ mod tests {
                 })
                 .unwrap_or_else(|| panic!("confirmed-Trash Ready session missing"));
             assert_eq!(
+                identities,
+                (
+                    ready.document().entity_id(),
+                    ready.source_editor().entity_id(),
+                    ready.rich_editor().entity_id(),
+                    ready.preview().entity_id(),
+                )
+            );
+            assert_eq!(ready.source_editor().read(cx).selection(), source_selection);
+            assert_eq!(ready.rich_editor().read(cx).selection(), rich_selection);
+            assert!(ready.document().read(cx).can_undo());
+            assert_eq!(
                 ready.persistence().external_file_state(),
                 ExternalFileState::DeletedOnDisk
             );
             assert!(ready.source_editor().read(cx).is_read_only());
+            assert_eq!(
+                shell
+                    .image_load_coordinator
+                    .as_mut()
+                    .unwrap_or_else(|| panic!("Trash image coordinator disappeared"))
+                    .accept(&old_path_image_ticket, Some(preview_generation)),
+                LocalImageLoadAcceptance::StaleGeneration
+            );
 
             shell.evaluate_autosave_intent(delayed_autosave, window, cx);
             assert!(shell.autosave_tasks.is_empty());
@@ -17242,10 +18605,10 @@ mod tests {
             let id =
                 install_ready_test_document(&mut root, file, canonical, loaded, true, window, cx);
             root.autosave_tasks.clear();
-            let restored = PersistedApplicationStateV3 {
+            let restored = PersistedApplicationStateV4 {
                 autosave: AutosavePreferences::try_new(true, 1_200)
                     .unwrap_or_else(|error| panic!("invalid restored preferences: {error}")),
-                ..PersistedApplicationStateV3::default()
+                ..PersistedApplicationStateV4::default()
             };
             root.restore_application_state(restored, window, cx);
             assert_eq!(root.autosave_preferences.delay_ms, 1_200);
@@ -19181,6 +20544,648 @@ mod tests {
         Ok(())
     }
 
+    #[gpui::test]
+    fn rich_origin_edit_drives_persistence_durability_analysis_and_termination(
+        cx: &mut TestAppContext,
+    ) {
+        let scratch = scratch_directory("rich-origin-lifecycle");
+        std::fs::create_dir_all(&scratch)
+            .unwrap_or_else(|error| panic!("failed to create Rich lifecycle fixture: {error}"));
+        let file = scratch.join("rich-lifecycle.md");
+        let baseline = "# Rich lifecycle\n\nBody\n";
+        std::fs::write(&file, baseline.as_bytes())
+            .unwrap_or_else(|error| panic!("failed to write Rich lifecycle fixture: {error}"));
+        let canonical = std::fs::canonicalize(&file).unwrap_or_else(|error| {
+            panic!("failed to canonicalize Rich lifecycle fixture: {error}")
+        });
+        let loaded = load_utf8_file_blocking(&canonical)
+            .unwrap_or_else(|error| panic!("failed to load Rich lifecycle fixture: {error}"));
+        let recovery_directory = scratch.join("recovery");
+
+        let (root, cx) = cx.add_window_view(move |window, cx| {
+            let mut root = UmarkRoot::new(window, cx);
+            root.configure_recovery_directory(recovery_directory, cx)
+                .unwrap_or_else(|error| {
+                    panic!("failed to configure Rich lifecycle Recovery: {error}")
+                });
+            root.durability.mark_scan_validated_for_test();
+            let id = accept_loaded_test_document(&mut root, file, canonical, loaded, window, cx);
+            root.enable_safe_termination_editing(cx)
+                .unwrap_or_else(|error| panic!("failed to enable Rich lifecycle editing: {error}"));
+            assert_eq!(root.tabs.active(), Some(id));
+            root
+        });
+        cx.run_until_parked();
+
+        let (id, document, rich) = root.read_with(cx, |root, cx| {
+            let id = root
+                .tabs
+                .active()
+                .unwrap_or_else(|| panic!("Rich lifecycle tab missing"));
+            let ready = root
+                .sessions
+                .get(&id)
+                .and_then(|session| match &session.load_state {
+                    DocumentLoadState::Ready { session, .. } => Some(session),
+                    DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+                })
+                .unwrap_or_else(|| panic!("Rich lifecycle Ready session missing"));
+            assert!(ready.rich_editor().read(cx).parsed_document().is_some());
+            assert!(!ready.rich_editor().read(cx).is_read_only());
+            (id, ready.document().clone(), ready.rich_editor().clone())
+        });
+        let insertion = Utf8Offset::new(
+            baseline
+                .len()
+                .checked_sub(1)
+                .unwrap_or_else(|| panic!("Rich lifecycle baseline unexpectedly empty")),
+        );
+        rich.update(cx, |editor, cx| {
+            editor
+                .set_selection(Selection::collapsed_at(insertion, AnchorBias::After), cx)
+                .unwrap_or_else(|error| panic!("failed to set Rich lifecycle caret: {error}"));
+            editor.replace_committed(None, " updated", cx);
+        });
+
+        root.read_with(cx, |root, cx| {
+            let ready = root
+                .sessions
+                .get(&id)
+                .and_then(|session| match &session.load_state {
+                    DocumentLoadState::Ready { session, .. } => Some(session),
+                    DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+                })
+                .unwrap_or_else(|| panic!("Rich lifecycle session disappeared after edit"));
+            assert!(ready.is_dirty(cx));
+            assert!(matches!(
+                ready.persistence().state(),
+                DocumentPersistenceState::Dirty
+            ));
+            assert!(root.autosave_tasks.contains_key(&id));
+            assert!(root.recovery_debounce_tasks.contains_key(&id));
+            assert!(matches!(
+                root.sessions
+                    .get(&id)
+                    .unwrap_or_else(|| panic!("Rich lifecycle analysis session missing"))
+                    .analysis()
+                    .state(),
+                DocumentAnalysisState::Pending { .. }
+            ));
+            let termination = root.termination_snapshot(cx).unwrap_or_else(|error| {
+                panic!("Rich lifecycle termination snapshot failed: {error}")
+            });
+            assert_eq!(termination.documents.len(), 1);
+            assert_eq!(termination.documents[0].id, id);
+            assert_eq!(
+                termination.documents[0].state,
+                TerminationDocumentState::Dirty
+            );
+        });
+        assert_eq!(
+            std::fs::read_to_string(scratch.join("rich-lifecycle.md"))
+                .unwrap_or_else(|error| panic!("failed to read Rich lifecycle disk file: {error}")),
+            baseline,
+            "a Rich edit must not bypass debounce and synchronously write the file",
+        );
+        assert!(
+            document
+                .read_with(cx, |document, _| document.materialize_text())
+                .contains("Body updated")
+        );
+
+        rich.update(cx, |editor, cx| editor.undo(cx));
+
+        root.read_with(cx, |root, cx| {
+            let ready = root
+                .sessions
+                .get(&id)
+                .and_then(|session| match &session.load_state {
+                    DocumentLoadState::Ready { session, .. } => Some(session),
+                    DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+                })
+                .unwrap_or_else(|| panic!("Rich lifecycle session disappeared after undo"));
+            assert!(!ready.is_dirty(cx));
+            assert!(matches!(
+                ready.persistence().state(),
+                DocumentPersistenceState::Clean
+            ));
+            assert!(ready.document().read(cx).can_redo());
+            assert!(matches!(
+                root.sessions
+                    .get(&id)
+                    .unwrap_or_else(|| panic!("Rich lifecycle analysis missing after undo"))
+                    .analysis()
+                    .state(),
+                DocumentAnalysisState::Pending { .. }
+            ));
+            let termination = root
+                .termination_snapshot(cx)
+                .unwrap_or_else(|error| panic!("Rich lifecycle clean snapshot failed: {error}"));
+            assert_eq!(termination.documents.len(), 1);
+            assert_eq!(
+                termination.documents[0].state,
+                TerminationDocumentState::Clean
+            );
+        });
+        assert_eq!(
+            document.read_with(cx, |document, _| document.materialize_text()),
+            baseline
+        );
+        assert_eq!(
+            std::fs::read_to_string(scratch.join("rich-lifecycle.md"))
+                .unwrap_or_else(|error| panic!("failed to re-read Rich lifecycle file: {error}")),
+            baseline,
+            "undo to the save point must leave disk bytes unchanged",
+        );
+
+        std::fs::remove_dir_all(scratch)
+            .unwrap_or_else(|error| panic!("failed to clean Rich lifecycle fixture: {error}"));
+    }
+
+    #[gpui::test]
+    fn foreign_document_projection_failure_preserves_rich_preview_outline_and_generation(
+        cx: &mut TestAppContext,
+    ) {
+        let scratch = scratch_directory("foreign-projection");
+        std::fs::create_dir_all(&scratch)
+            .unwrap_or_else(|error| panic!("failed to create projection fixture: {error}"));
+        let file = scratch.join("projection.md");
+        std::fs::write(&file, b"# Last Good\n")
+            .unwrap_or_else(|error| panic!("failed to write projection fixture: {error}"));
+        let canonical = std::fs::canonicalize(&file)
+            .unwrap_or_else(|error| panic!("failed to canonicalize projection fixture: {error}"));
+        let loaded = load_utf8_file_blocking(&canonical)
+            .unwrap_or_else(|error| panic!("failed to load projection fixture: {error}"));
+
+        let (_root, _cx) = cx.add_window_view(move |window, cx| {
+            let mut root = UmarkRoot::new(window, cx);
+            let id =
+                install_ready_test_document(&mut root, file, canonical, loaded, false, window, cx);
+            let (document, source, rich, preview) = root
+                .sessions
+                .get(&id)
+                .and_then(|session| match &session.load_state {
+                    DocumentLoadState::Ready { session, .. } => Some((
+                        session.document().clone(),
+                        session.source_editor().clone(),
+                        session.rich_editor().clone(),
+                        session.preview().clone(),
+                    )),
+                    DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+                })
+                .unwrap_or_else(|| panic!("projection Ready entities missing"));
+            root.session_subscriptions.insert(
+                id,
+                DocumentSessionSubscriptions {
+                    _source: cx.subscribe(&source, |_, _, _, _| {}),
+                    _rich: cx.subscribe(&rich, |_, _, _, _| {}),
+                    preview: None,
+                },
+            );
+
+            let actual_snapshot = document
+                .read(cx)
+                .committed_snapshot()
+                .unwrap_or_else(|error| panic!("actual projection snapshot failed: {error}"));
+            let mut baseline_analysis = umark_workspace::DocumentAnalysisSession::new(
+                DocumentSessionId::try_new(999_991)
+                    .unwrap_or_else(|error| panic!("baseline session id failed: {error}")),
+            );
+            let baseline_completion = baseline_analysis
+                .prepare_default(actual_snapshot)
+                .unwrap_or_else(|error| panic!("baseline parse preparation failed: {error}"))
+                .into_job()
+                .unwrap_or_else(|| panic!("baseline parse unexpectedly coalesced"))
+                .run();
+            assert_eq!(
+                baseline_analysis.accept_classified(baseline_completion),
+                AnalysisCompletionAcceptance::Accepted
+            );
+            let baseline_parsed = baseline_analysis
+                .current_parsed()
+                .unwrap_or_else(|| panic!("baseline ParsedDocument missing"));
+            assert!(matches!(
+                rich.update(cx, |editor, cx| {
+                    editor.set_parsed_document(baseline_parsed.clone(), cx)
+                }),
+                Ok(true)
+            ));
+            assert!(preview.update(cx, |preview, cx| {
+                preview.set_document(Arc::clone(&baseline_parsed.render_document), cx)
+            }));
+
+            let generation_before = root
+                .sessions
+                .get(&id)
+                .map(UiDocumentSession::preview_generation)
+                .unwrap_or_else(|| panic!("projection generation missing"));
+            let outline_before = root
+                .sessions
+                .get(&id)
+                .map(|session| session.outline_rows().to_vec())
+                .unwrap_or_else(|| panic!("projection outline missing"));
+            let rich_before = rich
+                .read(cx)
+                .parsed_document()
+                .cloned()
+                .unwrap_or_else(|| panic!("baseline Rich parse missing"));
+            let preview_before = Arc::clone(preview.read(cx).document());
+
+            let foreign = DocumentBuffer::from_text(
+                "# Foreign document identity\n\nThis source span is intentionally longer than the Ready document.\n",
+            );
+            assert_eq!(foreign.revision(), document.read(cx).revision());
+            let foreign_completion = root
+                .sessions
+                .get_mut(&id)
+                .unwrap_or_else(|| panic!("foreign analysis session missing"))
+                .analysis_mut()
+                .prepare_default(foreign.snapshot())
+                .unwrap_or_else(|error| panic!("foreign parse preparation failed: {error}"))
+                .into_job()
+                .unwrap_or_else(|| panic!("foreign parse unexpectedly coalesced"))
+                .run();
+            assert_eq!(
+                root.sessions
+                    .get_mut(&id)
+                    .unwrap_or_else(|| panic!("foreign analysis session disappeared"))
+                    .analysis_mut()
+                    .accept_classified(foreign_completion),
+                AnalysisCompletionAcceptance::Accepted
+            );
+            let foreign_parsed = root
+                .sessions
+                .get(&id)
+                .and_then(|session| session.analysis().current_parsed())
+                .unwrap_or_else(|| panic!("foreign accepted parse missing"));
+            assert!(!Arc::ptr_eq(&baseline_parsed, &foreign_parsed));
+
+            root.project_accepted_document_analysis(id, cx);
+
+            let session = root
+                .sessions
+                .get(&id)
+                .unwrap_or_else(|| panic!("projection session disappeared"));
+            assert_eq!(session.preview_generation(), generation_before);
+            assert_eq!(session.outline_rows(), outline_before);
+            let rich_after = rich
+                .read(cx)
+                .parsed_document()
+                .cloned()
+                .unwrap_or_else(|| panic!("Rich last-good parse disappeared"));
+            assert!(Arc::ptr_eq(&rich_before, &rich_after));
+            assert!(Arc::ptr_eq(&preview_before, preview.read(cx).document()));
+            assert!(
+                root.last_shell_error
+                    .as_deref()
+                    .is_some_and(|error| { error.contains("Accepted Rich projection failed") })
+            );
+            root
+        });
+        std::fs::remove_dir_all(scratch)
+            .unwrap_or_else(|error| panic!("failed to clean projection fixture: {error}"));
+    }
+
+    #[gpui::test]
+    fn accepted_analysis_fans_out_one_arc_and_split_outline_reveals_both_panes(
+        cx: &mut TestAppContext,
+    ) {
+        let scratch = scratch_directory("accepted-fanout");
+        std::fs::create_dir_all(&scratch)
+            .unwrap_or_else(|error| panic!("failed to create fanout fixture: {error}"));
+        let file = scratch.join("fanout.md");
+        std::fs::write(&file, b"# Shared Heading\n\nBody\n")
+            .unwrap_or_else(|error| panic!("failed to write fanout fixture: {error}"));
+        let canonical = std::fs::canonicalize(&file)
+            .unwrap_or_else(|error| panic!("failed to canonicalize fanout fixture: {error}"));
+        let loaded = load_utf8_file_blocking(&canonical)
+            .unwrap_or_else(|error| panic!("failed to load fanout fixture: {error}"));
+
+        let (_root, _cx) = cx.add_window_view(move |window, cx| {
+            let mut root = UmarkRoot::new(window, cx);
+            let id =
+                install_ready_test_document(&mut root, file, canonical, loaded, false, window, cx);
+            let (document, source, rich, preview) = root
+                .sessions
+                .get(&id)
+                .and_then(|session| match &session.load_state {
+                    DocumentLoadState::Ready { session, .. } => Some((
+                        session.document().clone(),
+                        session.source_editor().clone(),
+                        session.rich_editor().clone(),
+                        session.preview().clone(),
+                    )),
+                    DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+                })
+                .unwrap_or_else(|| panic!("fanout Ready entities missing"));
+            root.session_subscriptions.insert(
+                id,
+                DocumentSessionSubscriptions {
+                    _source: cx.subscribe(&source, |_, _, _, _| {}),
+                    _rich: cx.subscribe(&rich, |_, _, _, _| {}),
+                    preview: None,
+                },
+            );
+            let snapshot = document
+                .read(cx)
+                .committed_snapshot()
+                .unwrap_or_else(|error| panic!("fanout snapshot failed: {error}"));
+            let completion = root
+                .sessions
+                .get_mut(&id)
+                .unwrap_or_else(|| panic!("fanout analysis missing"))
+                .analysis_mut()
+                .prepare_default(snapshot)
+                .unwrap_or_else(|error| panic!("fanout parse preparation failed: {error}"))
+                .into_job()
+                .unwrap_or_else(|| panic!("fanout parse unexpectedly coalesced"))
+                .run();
+            assert_eq!(
+                root.sessions
+                    .get_mut(&id)
+                    .unwrap_or_else(|| panic!("fanout analysis disappeared"))
+                    .analysis_mut()
+                    .accept_classified(completion),
+                AnalysisCompletionAcceptance::Accepted
+            );
+            let shared = root
+                .sessions
+                .get(&id)
+                .and_then(|session| session.analysis().current_parsed())
+                .unwrap_or_else(|| panic!("fanout shared parse missing"));
+            root.project_accepted_document_analysis(id, cx);
+
+            let session = root
+                .sessions
+                .get_mut(&id)
+                .unwrap_or_else(|| panic!("fanout session disappeared"));
+            assert!(Arc::ptr_eq(
+                rich.read(cx)
+                    .parsed_document()
+                    .unwrap_or_else(|| panic!("fanout Rich parse missing")),
+                &shared,
+            ));
+            assert!(Arc::ptr_eq(
+                preview.read(cx).document(),
+                &shared.render_document,
+            ));
+            let row = session
+                .outline_rows()
+                .first()
+                .cloned()
+                .unwrap_or_else(|| panic!("fanout Outline row missing"));
+            let generation = session.preview_generation();
+            session.set_view_mode(DocumentViewMode::Split);
+            session.set_source_focused(false);
+            root.show_product_surface();
+            let revision_before = document.read(cx).revision();
+            root.outline_row_clicked(
+                OutlineOwner::Document {
+                    session_id: id,
+                    generation,
+                },
+                row.reveal,
+                window,
+                cx,
+            );
+            assert_eq!(document.read(cx).revision(), revision_before);
+            assert_eq!(
+                source.read(cx).selection().head.offset,
+                row.reveal.source_span.start()
+            );
+            assert!(source.read(cx).is_focused(window));
+            assert!(
+                root.sessions
+                    .get(&id)
+                    .is_some_and(UiDocumentSession::source_focused)
+            );
+            root
+        });
+        std::fs::remove_dir_all(scratch)
+            .unwrap_or_else(|error| panic!("failed to clean fanout fixture: {error}"));
+    }
+
+    #[gpui::test]
+    fn composition_cancel_and_commit_invalidate_pending_parse_then_reschedule(
+        cx: &mut TestAppContext,
+    ) {
+        let root_path = scratch_directory("composition-analysis");
+        std::fs::create_dir_all(&root_path)
+            .unwrap_or_else(|error| panic!("failed to create composition fixture: {error}"));
+        let file = root_path.join("composition.md");
+        std::fs::write(&file, b"# Composition\n")
+            .unwrap_or_else(|error| panic!("failed to write composition fixture: {error}"));
+        let canonical = std::fs::canonicalize(&file)
+            .unwrap_or_else(|error| panic!("failed to canonicalize composition fixture: {error}"));
+        let loaded = load_utf8_file_blocking(&canonical)
+            .unwrap_or_else(|error| panic!("failed to load composition fixture: {error}"));
+        let (root, cx) = cx.add_window_view(move |window, cx| {
+            let mut root = UmarkRoot::new(window, cx);
+            let id =
+                install_ready_test_document(&mut root, file, canonical, loaded, false, window, cx);
+            let (source, rich) = root
+                .sessions
+                .get(&id)
+                .and_then(|session| match &session.load_state {
+                    DocumentLoadState::Ready { session, .. } => Some((
+                        session.source_editor().clone(),
+                        session.rich_editor().clone(),
+                    )),
+                    DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+                })
+                .unwrap_or_else(|| panic!("composition Ready entities missing"));
+            let source_subscription = cx.subscribe(&source, |_, _, _, _| {});
+            let rich_subscription = cx.subscribe(&rich, |_, _, _, _| {});
+            root.session_subscriptions.insert(
+                id,
+                DocumentSessionSubscriptions {
+                    _source: source_subscription,
+                    _rich: rich_subscription,
+                    preview: None,
+                },
+            );
+            root.show_product_surface();
+            root.schedule_initial_document_analysis(id, cx);
+            root
+        });
+        cx.run_until_parked();
+
+        cx.update(|window, app| {
+            root.update(app, |root, cx| {
+                let id = root
+                    .tabs
+                    .active()
+                    .unwrap_or_else(|| panic!("composition tab missing"));
+                append_ready_test_document(root, id, " pending", cx);
+                root.schedule_initial_document_analysis(id, cx);
+                assert!(matches!(
+                    root.sessions
+                        .get(&id)
+                        .unwrap_or_else(|| panic!("composition session missing"))
+                        .analysis()
+                        .state(),
+                    DocumentAnalysisState::Pending { .. }
+                ));
+
+                let document = root
+                    .sessions
+                    .get(&id)
+                    .and_then(|session| match &session.load_state {
+                        DocumentLoadState::Ready { session, .. } => {
+                            Some(session.document().clone())
+                        }
+                        DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+                    })
+                    .unwrap_or_else(|| panic!("composition document missing"));
+                let at = Utf8Offset::new(document.read(cx).len_bytes());
+                let before = Selection::collapsed_at(at, AnchorBias::After);
+                let after = Selection::collapsed_at(
+                    Utf8Offset::new(
+                        at.get()
+                            .checked_add(1)
+                            .unwrap_or_else(|| panic!("composition selection offset exhausted")),
+                    ),
+                    AnchorBias::After,
+                );
+                let revision = document.read(cx).revision();
+                document
+                    .update(cx, |document, _| {
+                        document.begin_composition(
+                            TransientEdit::new(
+                                TextEdit::new(SourceSpan::empty_at(at), "x"),
+                                after,
+                                revision,
+                            ),
+                            before,
+                        )
+                    })
+                    .unwrap_or_else(|error| {
+                        panic!("failed to begin cancellable composition: {error}")
+                    });
+                root.handle_document_composition_change(id, window, cx);
+                assert!(!matches!(
+                    root.sessions
+                        .get(&id)
+                        .unwrap_or_else(|| panic!("composition session missing"))
+                        .analysis()
+                        .state(),
+                    DocumentAnalysisState::Pending { .. }
+                ));
+
+                let revision = document.read(cx).revision();
+                document
+                    .update(cx, |document, _| document.cancel_composition(revision))
+                    .unwrap_or_else(|error| panic!("failed to cancel composition: {error}"));
+                root.handle_document_composition_change(id, window, cx);
+                assert!(matches!(
+                    root.sessions
+                        .get(&id)
+                        .unwrap_or_else(|| panic!("composition session missing"))
+                        .analysis()
+                        .state(),
+                    DocumentAnalysisState::Pending { .. }
+                ));
+            });
+        });
+        cx.run_until_parked();
+
+        cx.update(|window, app| {
+            root.update(app, |root, cx| {
+                let id = root
+                    .tabs
+                    .active()
+                    .unwrap_or_else(|| panic!("composition tab missing after cancel"));
+                let document = root
+                    .sessions
+                    .get(&id)
+                    .and_then(|session| match &session.load_state {
+                        DocumentLoadState::Ready { session, .. } => {
+                            Some(session.document().clone())
+                        }
+                        DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+                    })
+                    .unwrap_or_else(|| panic!("composition document missing after cancel"));
+                let accepted_revision = root
+                    .sessions
+                    .get(&id)
+                    .and_then(|session| session.analysis().current_revision())
+                    .unwrap_or_else(|| panic!("cancelled composition was not reparsed"));
+                assert_eq!(accepted_revision, document.read(cx).revision());
+
+                let at = Utf8Offset::new(document.read(cx).len_bytes());
+                let end = Utf8Offset::new(
+                    at.get()
+                        .checked_add(1)
+                        .unwrap_or_else(|| panic!("composition end exhausted")),
+                );
+                let before = Selection::collapsed_at(at, AnchorBias::After);
+                let after = Selection::collapsed_at(end, AnchorBias::After);
+                let revision = document.read(cx).revision();
+                document
+                    .update(cx, |document, _| {
+                        document.begin_composition(
+                            TransientEdit::new(
+                                TextEdit::new(SourceSpan::empty_at(at), "y"),
+                                after,
+                                revision,
+                            ),
+                            before,
+                        )
+                    })
+                    .unwrap_or_else(|error| {
+                        panic!("failed to begin committed composition: {error}")
+                    });
+                root.handle_document_composition_change(id, window, cx);
+                let revision = document.read(cx).revision();
+                document
+                    .update(cx, |document, _| {
+                        document.commit_composition(TransientEdit::new(
+                            TextEdit::new(
+                                SourceSpan::try_new(at, end).unwrap_or_else(|error| {
+                                    panic!("failed to build composition range: {error}")
+                                }),
+                                "y",
+                            ),
+                            after,
+                            revision,
+                        ))
+                    })
+                    .unwrap_or_else(|error| panic!("failed to commit composition: {error}"));
+                root.handle_document_composition_change(id, window, cx);
+                assert!(matches!(
+                    root.sessions
+                        .get(&id)
+                        .unwrap_or_else(|| panic!("composition session missing"))
+                        .analysis()
+                        .state(),
+                    DocumentAnalysisState::Pending { .. }
+                ));
+            });
+        });
+        cx.run_until_parked();
+
+        root.read_with(cx, |root, cx| {
+            let id = root
+                .tabs
+                .active()
+                .unwrap_or_else(|| panic!("composition tab missing after commit"));
+            let session = root
+                .sessions
+                .get(&id)
+                .unwrap_or_else(|| panic!("composition session missing after commit"));
+            let DocumentLoadState::Ready { session: ready, .. } = &session.load_state else {
+                panic!("composition document is not Ready after commit");
+            };
+            assert_eq!(
+                session.analysis().current_revision(),
+                Some(ready.document().read(cx).revision())
+            );
+            assert!(ready.document().read(cx).materialize_text().ends_with('y'));
+        });
+        std::fs::remove_dir_all(root_path)
+            .unwrap_or_else(|error| panic!("failed to clean composition fixture: {error}"));
+    }
+
     #[test]
     fn failed_last_good_shell_retry_branch_schedules_fresh_parser_work()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -19225,20 +21230,348 @@ mod tests {
     }
 
     #[test]
-    fn edit_menu_aliases_are_the_formal_source_editor_actions() {
-        assert_eq!(TypeId::of::<MenuUndo>(), TypeId::of::<SourceEditorUndo>());
-        assert_eq!(TypeId::of::<MenuRedo>(), TypeId::of::<SourceEditorRedo>());
-        assert_eq!(TypeId::of::<MenuCut>(), TypeId::of::<SourceEditorCut>());
-        assert_eq!(TypeId::of::<MenuCopy>(), TypeId::of::<SourceEditorCopy>());
-        assert_eq!(TypeId::of::<MenuPaste>(), TypeId::of::<SourceEditorPaste>());
-        assert_eq!(
+    fn edit_menu_actions_are_adapters_not_editor_action_aliases() {
+        assert_ne!(TypeId::of::<MenuUndo>(), TypeId::of::<SourceEditorUndo>());
+        assert_ne!(TypeId::of::<MenuUndo>(), TypeId::of::<RichUndo>());
+        assert_ne!(TypeId::of::<MenuRedo>(), TypeId::of::<SourceEditorRedo>());
+        assert_ne!(TypeId::of::<MenuRedo>(), TypeId::of::<RichRedo>());
+        assert_ne!(TypeId::of::<MenuCut>(), TypeId::of::<SourceEditorCut>());
+        assert_ne!(TypeId::of::<MenuCut>(), TypeId::of::<RichCut>());
+        assert_ne!(TypeId::of::<MenuCopy>(), TypeId::of::<SourceEditorCopy>());
+        assert_ne!(TypeId::of::<MenuCopy>(), TypeId::of::<RichCopy>());
+        assert_ne!(TypeId::of::<MenuPaste>(), TypeId::of::<SourceEditorPaste>());
+        assert_ne!(TypeId::of::<MenuPaste>(), TypeId::of::<RichPaste>());
+        assert_ne!(
             TypeId::of::<MenuSelectAll>(),
             TypeId::of::<SourceEditorSelectAll>()
         );
-        assert_eq!(
+        assert_ne!(TypeId::of::<MenuSelectAll>(), TypeId::of::<RichSelectAll>());
+        assert_ne!(
             TypeId::of::<MenuFind>(),
             TypeId::of::<SourceEditorFindOpen>()
         );
+    }
+
+    #[test]
+    fn editor_menu_adapter_policy_is_focus_scoped_and_read_only_safe() {
+        assert_eq!(
+            rich_menu_adapter_policy(false),
+            EditorMenuAdapterPolicy {
+                mutation_actions: true,
+            }
+        );
+        assert_eq!(
+            rich_menu_adapter_policy(true),
+            EditorMenuAdapterPolicy {
+                mutation_actions: false,
+            }
+        );
+    }
+
+    struct SourceMenuTestSurface {
+        document: Entity<DocumentBuffer>,
+        source: Entity<umark_source_editor::SourceEditor>,
+        input: Entity<InputState>,
+    }
+
+    impl Render for SourceMenuTestSurface {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            h_flex()
+                .size_full()
+                .child(
+                    crate::read_only_document_surface::render_input_menu_adapter(
+                        self.input.clone(),
+                        div()
+                            .w(px(240.))
+                            .child(self.input.clone())
+                            .into_any_element(),
+                        cx,
+                    ),
+                )
+                .child(
+                    crate::read_only_document_surface::render_source_editor_menu_adapter(
+                        self.source.clone(),
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(self.source.clone())
+                            .into_any_element(),
+                        cx,
+                    ),
+                )
+        }
+    }
+
+    #[gpui::test]
+    fn source_and_find_input_menu_actions_follow_the_exact_focused_subtree(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::init(cx);
+        });
+        let (surface, cx) = cx.add_window_view(|window, cx| {
+            let document = cx.new(|_| DocumentBuffer::from_text("menu"));
+            let editor_document = document.clone();
+            let source = cx.new(|cx| {
+                umark_source_editor::SourceEditor::new(
+                    editor_document,
+                    umark_theme::umark_light(),
+                    window,
+                    cx,
+                )
+            });
+            let input = cx.new(|cx| InputState::new(window, cx));
+            SourceMenuTestSurface {
+                document,
+                source,
+                input,
+            }
+        });
+        cx.run_until_parked();
+
+        let (document, source, find_input) = cx.update(|window, app| {
+            surface.update(app, |surface, cx| {
+                let end = Utf8Offset::new(surface.document.read(cx).len_bytes());
+                surface.source.update(cx, |editor, cx| {
+                    editor.set_selection(Selection::collapsed_at(end, AnchorBias::After), cx);
+                    editor.focus(window, cx);
+                });
+                (
+                    surface.document.clone(),
+                    surface.source.clone(),
+                    surface.input.clone(),
+                )
+            })
+        });
+        cx.run_until_parked();
+
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(String::from("DOC")));
+        assert!(cx.update(|window, app| window.is_action_available(&MenuPaste, app)));
+        cx.dispatch_action(MenuPaste);
+        assert_eq!(
+            document.read_with(cx, |document, _| document.materialize_text()),
+            "menuDOC"
+        );
+        cx.dispatch_action(MenuUndo);
+        assert_eq!(
+            document.read_with(cx, |document, _| document.materialize_text()),
+            "menu"
+        );
+
+        cx.update(|window, app| {
+            find_input.update(app, |input, cx| {
+                input.set_value("needle", window, cx);
+                input.focus(window, cx);
+            });
+        });
+        cx.run_until_parked();
+        let document_revision_before_find =
+            document.read_with(cx, |document, _| document.revision());
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(String::from("query")));
+        cx.dispatch_action(MenuSelectAll);
+        cx.dispatch_action(MenuPaste);
+        assert_eq!(
+            find_input.read_with(cx, |input, _| input.value().to_string()),
+            "query"
+        );
+        assert_eq!(
+            document.read_with(cx, |document, _| document.revision()),
+            document_revision_before_find
+        );
+        cx.dispatch_action(MenuUndo);
+        assert_eq!(
+            find_input.read_with(cx, |input, _| input.value().to_string()),
+            "needle"
+        );
+        cx.dispatch_action(MenuRedo);
+        assert_eq!(
+            find_input.read_with(cx, |input, _| input.value().to_string()),
+            "query"
+        );
+        assert_eq!(
+            document.read_with(cx, |document, _| document.revision()),
+            document_revision_before_find
+        );
+
+        cx.update(|window, app| {
+            surface.update(app, |_, cx| {
+                source.update(cx, |editor, cx| {
+                    editor.set_read_only(true, cx);
+                    editor.focus(window, cx);
+                });
+                cx.notify();
+            });
+        });
+        cx.run_until_parked();
+        assert!(!cx.update(|window, app| window.is_action_available(&MenuPaste, app)));
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(String::from("BLOCKED")));
+        cx.dispatch_action(MenuPaste);
+        assert_eq!(
+            document.read_with(cx, |document, _| document.revision()),
+            document_revision_before_find
+        );
+        assert_eq!(
+            document.read_with(cx, |document, _| document.materialize_text()),
+            "menu"
+        );
+    }
+
+    #[gpui::test]
+    fn product_find_from_rich_or_preview_enters_split_and_focuses_source(cx: &mut TestAppContext) {
+        let scratch = scratch_directory("product-find-route");
+        std::fs::create_dir_all(&scratch)
+            .unwrap_or_else(|error| panic!("failed to create Find fixture: {error}"));
+        let file = scratch.join("find.md");
+        std::fs::write(&file, b"Find this text")
+            .unwrap_or_else(|error| panic!("failed to write Find fixture: {error}"));
+        let canonical = std::fs::canonicalize(&file)
+            .unwrap_or_else(|error| panic!("failed to canonicalize Find fixture: {error}"));
+        let loaded = load_utf8_file_blocking(&canonical)
+            .unwrap_or_else(|error| panic!("failed to load Find fixture: {error}"));
+
+        let (_root, _cx) = cx.add_window_view(move |window, cx| {
+            let mut root = UmarkRoot::new(window, cx);
+            let id =
+                install_ready_test_document(&mut root, file, canonical, loaded, false, window, cx);
+            root.enable_safe_termination_editing(cx)
+                .unwrap_or_else(|error| panic!("failed to enable Find fixture: {error}"));
+            root.show_product_surface();
+            let (source, document, revision_before) = root
+                .sessions
+                .get(&id)
+                .and_then(|session| match &session.load_state {
+                    DocumentLoadState::Ready { session, .. } => Some((
+                        session.source_editor().clone(),
+                        session.document().clone(),
+                        session.document().read(cx).revision(),
+                    )),
+                    DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+                })
+                .unwrap_or_else(|| panic!("Find Ready entities missing"));
+
+            root.route_product_find_to_source(id, ProductFindCommand::Open, window, cx);
+            let session = root
+                .sessions
+                .get(&id)
+                .unwrap_or_else(|| panic!("Find session disappeared"));
+            assert_eq!(session.view_mode(), DocumentViewMode::Split);
+            assert!(session.source_focused());
+            assert!(source.read(cx).is_find_open());
+            assert!(source.read(cx).is_focused(window));
+            assert_eq!(document.read(cx).revision(), revision_before);
+
+            root.sessions
+                .get_mut(&id)
+                .unwrap_or_else(|| panic!("Find session disappeared before Preview route"))
+                .set_view_mode(DocumentViewMode::Preview);
+            root.route_product_find_to_source(id, ProductFindCommand::Next, window, cx);
+            let session = root
+                .sessions
+                .get(&id)
+                .unwrap_or_else(|| panic!("Find session disappeared after Preview route"));
+            assert_eq!(session.view_mode(), DocumentViewMode::Split);
+            assert!(session.source_focused());
+            assert_eq!(document.read(cx).revision(), revision_before);
+            root
+        });
+        std::fs::remove_dir_all(scratch)
+            .unwrap_or_else(|error| panic!("failed to clean Find fixture: {error}"));
+    }
+
+    #[gpui::test]
+    fn rich_link_owner_ticket_rejects_stale_mode_generation_selection_and_revision(
+        cx: &mut TestAppContext,
+    ) {
+        let root_path = scratch_directory("rich-link-owner");
+        std::fs::create_dir_all(&root_path)
+            .unwrap_or_else(|error| panic!("failed to create link-owner fixture: {error}"));
+        let file = root_path.join("owner.md");
+        std::fs::write(&file, b"link")
+            .unwrap_or_else(|error| panic!("failed to write link-owner fixture: {error}"));
+        let canonical = std::fs::canonicalize(&file)
+            .unwrap_or_else(|error| panic!("failed to canonicalize link-owner fixture: {error}"));
+        let loaded = load_utf8_file_blocking(&canonical)
+            .unwrap_or_else(|error| panic!("failed to load link-owner fixture: {error}"));
+
+        let (_root, _cx) = cx.add_window_view(move |window, cx| {
+            let mut root = UmarkRoot::new(window, cx);
+            let id =
+                install_ready_test_document(&mut root, file, canonical, loaded, false, window, cx);
+            let selection = root
+                .sessions
+                .get(&id)
+                .and_then(|session| match &session.load_state {
+                    DocumentLoadState::Ready { session, .. } => {
+                        Some(session.rich_editor().read(cx).selection())
+                    }
+                    DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+                })
+                .unwrap_or_else(|| panic!("link-owner Rich Editor missing"));
+
+            root.open_rich_link_edit(id, selection, None, window, cx);
+            assert!(
+                root.pending_rich_link_edit.is_none(),
+                "read-only gate must reject link edit"
+            );
+            root.enable_safe_termination_editing(cx)
+                .unwrap_or_else(|error| panic!("failed to enable link-owner editing: {error}"));
+            root.open_rich_link_edit(id, selection, None, window, cx);
+            let request = root
+                .pending_rich_link_edit
+                .clone()
+                .unwrap_or_else(|| panic!("current link owner ticket missing"));
+            assert!(root.current_rich_link_editor(&request, cx).is_ok());
+
+            let mut stale_generation = request.clone();
+            stale_generation.load_generation = stale_generation
+                .load_generation
+                .checked_add(1)
+                .unwrap_or_else(|| panic!("test load generation exhausted"));
+            assert!(
+                root.current_rich_link_editor(&stale_generation, cx)
+                    .is_err()
+            );
+
+            root.sessions
+                .get_mut(&id)
+                .unwrap_or_else(|| panic!("link-owner UI session missing"))
+                .set_view_mode(DocumentViewMode::Preview);
+            assert!(root.current_rich_link_editor(&request, cx).is_err());
+            root.sessions
+                .get_mut(&id)
+                .unwrap_or_else(|| panic!("link-owner UI session missing"))
+                .set_view_mode(DocumentViewMode::Edit);
+
+            let alternate = Selection::collapsed_at(Utf8Offset::new(1), AnchorBias::After);
+            let rich = root
+                .sessions
+                .get(&id)
+                .and_then(|session| match &session.load_state {
+                    DocumentLoadState::Ready { session, .. } => Some(session.rich_editor().clone()),
+                    DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+                })
+                .unwrap_or_else(|| panic!("link-owner Rich entity missing"));
+            rich.update(cx, |editor, cx| {
+                editor
+                    .set_selection(alternate, cx)
+                    .unwrap_or_else(|error| panic!("failed to move Rich selection: {error}"));
+            });
+            assert!(root.current_rich_link_editor(&request, cx).is_err());
+            rich.update(cx, |editor, cx| {
+                editor
+                    .set_selection(selection, cx)
+                    .unwrap_or_else(|error| panic!("failed to restore Rich selection: {error}"));
+            });
+
+            append_ready_test_document(&root, id, "!", cx);
+            assert!(root.current_rich_link_editor(&request, cx).is_err());
+            root.cancel_rich_link_edit(window, cx);
+            assert!(root.pending_rich_link_edit.is_none());
+            root
+        });
+        std::fs::remove_dir_all(root_path)
+            .unwrap_or_else(|error| panic!("failed to clean link-owner fixture: {error}"));
     }
 
     #[test]
@@ -19603,7 +21936,7 @@ mod tests {
     #[test]
     fn startup_restore_merges_user_touched_scopes_without_losing_saved_workspace() {
         let saved_root = PathBuf::from("/saved/workspace");
-        let saved = PersistedApplicationStateV3 {
+        let saved = PersistedApplicationStateV4 {
             shell: ShellUiPreferences {
                 theme_preference: ThemePreference::Light,
                 ..ShellUiPreferences::default()
@@ -19615,9 +21948,9 @@ mod tests {
                 open_tabs: vec![PathBuf::from("/saved/one.md")],
                 ..WorkspaceRestoreStateV1::default()
             },
-            ..PersistedApplicationStateV3::default()
+            ..PersistedApplicationStateV4::default()
         };
-        let current = PersistedApplicationStateV3 {
+        let current = PersistedApplicationStateV4 {
             shell: ShellUiPreferences {
                 theme_preference: ThemePreference::CatppuccinMacchiato,
                 ..ShellUiPreferences::default()
@@ -19630,7 +21963,7 @@ mod tests {
                 active_tab: Some(PathBuf::from("/new/two.md")),
                 ..WorkspaceRestoreStateV1::default()
             },
-            ..PersistedApplicationStateV3::default()
+            ..PersistedApplicationStateV4::default()
         };
 
         let (shell_merged, truncated) = merge_restore_with_user_state(
@@ -19708,22 +22041,22 @@ mod tests {
             mode: PersistedDocumentViewMode::Split,
             split_ratio: PersistedSplitRatio::try_new(0.64)
                 .unwrap_or_else(|error| panic!("saved ratio fixture failed: {error}")),
-            ..PersistedDocumentViewState::source_default(path.clone())
+            ..PersistedDocumentViewState::edit_default(path.clone())
         };
         let current_view = PersistedDocumentViewState {
             mode: PersistedDocumentViewMode::Preview,
             split_ratio: PersistedSplitRatio::try_new(0.38)
                 .unwrap_or_else(|error| panic!("current ratio fixture failed: {error}")),
-            ..PersistedDocumentViewState::source_default(path.clone())
+            ..PersistedDocumentViewState::edit_default(path.clone())
         };
-        let state = |view: PersistedDocumentViewState| PersistedApplicationStateV3 {
+        let state = |view: PersistedDocumentViewState| PersistedApplicationStateV4 {
             workspace: WorkspaceRestoreStateV1 {
                 open_tabs: vec![path.clone()],
                 active_tab: Some(path.clone()),
                 ..WorkspaceRestoreStateV1::default()
             },
             document_views: vec![view],
-            ..PersistedApplicationStateV3::default()
+            ..PersistedApplicationStateV4::default()
         };
 
         let (untouched, _) = merge_restore_with_user_state(
@@ -19741,7 +22074,7 @@ mod tests {
         assert_eq!(untouched.document_views, vec![saved_view]);
 
         let (touched, _) = merge_restore_with_user_state(
-            state(PersistedDocumentViewState::source_default(path.clone())),
+            state(PersistedDocumentViewState::edit_default(path.clone())),
             state(current_view.clone()),
             RestoreUserTouches {
                 shell_preferences: false,
@@ -19762,16 +22095,16 @@ mod tests {
             mode: PersistedDocumentViewMode::Split,
             split_ratio: PersistedSplitRatio::try_new(0.61)
                 .unwrap_or_else(|error| panic!("saved Recovery ratio fixture failed: {error}")),
-            ..PersistedDocumentViewState::source_default_recovery(recovery_id)
+            ..PersistedDocumentViewState::edit_default_recovery(recovery_id)
         };
-        let saved = PersistedApplicationStateV3 {
+        let saved = PersistedApplicationStateV4 {
             document_views: vec![saved_view.clone()],
-            ..PersistedApplicationStateV3::default()
+            ..PersistedApplicationStateV4::default()
         };
 
         let (untouched, _) = merge_restore_with_user_state(
             saved.clone(),
-            PersistedApplicationStateV3::default(),
+            PersistedApplicationStateV4::default(),
             RestoreUserTouches {
                 shell_preferences: false,
                 autosave_preferences: false,
@@ -19785,7 +22118,7 @@ mod tests {
 
         let (closed, _) = merge_restore_with_user_state(
             saved,
-            PersistedApplicationStateV3::default(),
+            PersistedApplicationStateV4::default(),
             RestoreUserTouches {
                 shell_preferences: false,
                 autosave_preferences: false,
@@ -19805,10 +22138,10 @@ mod tests {
         let pending_id = RecoveryId::from_stable_key(b"pending-recovery-view");
         let pending = PersistedDocumentViewState {
             mode: PersistedDocumentViewMode::Split,
-            ..PersistedDocumentViewState::source_default_recovery(pending_id)
+            ..PersistedDocumentViewState::edit_default_recovery(pending_id)
         };
         let live_path = PathBuf::from("/workspace/live.md");
-        let live = PersistedDocumentViewState::source_default(live_path.clone());
+        let live = PersistedDocumentViewState::edit_default(live_path.clone());
 
         let (snapshot, omitted) =
             bounded_document_view_snapshot(vec![pending.clone()], vec![live.clone()], 2);
@@ -19817,10 +22150,7 @@ mod tests {
 
         let (bounded, omitted) = bounded_document_view_snapshot(
             vec![pending.clone()],
-            vec![
-                pending,
-                PersistedDocumentViewState::source_default(live_path),
-            ],
+            vec![pending, PersistedDocumentViewState::edit_default(live_path)],
             1,
         );
         assert_eq!(bounded.len(), 1);
@@ -19832,28 +22162,44 @@ mod tests {
     }
 
     #[test]
-    fn outline_reveal_plan_targets_both_split_panes_and_focuses_source() {
+    fn outline_reveal_plan_targets_rich_preview_or_both_split_panes() {
         assert_eq!(
-            outline_reveal_targets(DocumentViewMode::Source),
+            outline_reveal_targets(DocumentViewMode::Edit, false),
             OutlineRevealTargets {
-                source: true,
-                preview: false,
-                focus_source: true,
-            }
-        );
-        assert_eq!(
-            outline_reveal_targets(DocumentViewMode::Preview),
-            OutlineRevealTargets {
+                rich: true,
                 source: false,
-                preview: true,
+                preview: false,
+                focus_rich: true,
                 focus_source: false,
             }
         );
         assert_eq!(
-            outline_reveal_targets(DocumentViewMode::Split),
+            outline_reveal_targets(DocumentViewMode::Preview, true),
             OutlineRevealTargets {
+                rich: false,
+                source: false,
+                preview: true,
+                focus_rich: false,
+                focus_source: false,
+            }
+        );
+        assert_eq!(
+            outline_reveal_targets(DocumentViewMode::Split, true),
+            OutlineRevealTargets {
+                rich: false,
                 source: true,
                 preview: true,
+                focus_rich: false,
+                focus_source: true,
+            }
+        );
+        assert_eq!(
+            outline_reveal_targets(DocumentViewMode::Split, false),
+            OutlineRevealTargets {
+                rich: false,
+                source: true,
+                preview: true,
+                focus_rich: false,
                 focus_source: true,
             }
         );
@@ -19882,8 +22228,8 @@ mod tests {
     #[test]
     fn split_activation_preserves_the_restored_authoritative_pane() {
         assert_eq!(
-            document_focus_target(DocumentViewMode::Source, false),
-            DocumentFocusTarget::Source
+            document_focus_target(DocumentViewMode::Edit, false),
+            DocumentFocusTarget::Rich
         );
         assert_eq!(
             document_focus_target(DocumentViewMode::Preview, true),
@@ -19956,7 +22302,7 @@ mod tests {
                 .unwrap_or_else(|error| panic!("Source scroll fixture failed: {error}")),
             preview_scroll: PersistedPreviewScrollPosition::try_new(7, 13.25)
                 .unwrap_or_else(|error| panic!("Preview scroll fixture failed: {error}")),
-            selection: PersistedTextSelection {
+            source_selection: PersistedTextSelection {
                 anchor: PersistedTextAnchor {
                     utf8_offset: 3,
                     bias: PersistedAnchorBias::After,
@@ -19966,6 +22312,26 @@ mod tests {
                     bias: PersistedAnchorBias::Before,
                 },
             },
+            rich_selection: PersistedTextSelection {
+                anchor: PersistedTextAnchor {
+                    utf8_offset: 5,
+                    bias: PersistedAnchorBias::Before,
+                },
+                head: PersistedTextAnchor {
+                    utf8_offset: 9,
+                    bias: PersistedAnchorBias::After,
+                },
+            },
+            rich_scroll_anchor: Some(
+                PersistedRichScrollAnchor::try_new(
+                    PersistedTextAnchor {
+                        utf8_offset: 9,
+                        bias: PersistedAnchorBias::Before,
+                    },
+                    4.5,
+                )
+                .unwrap_or_else(|error| panic!("Rich scroll fixture failed: {error}")),
+            ),
             outline_heading_utf8_offset: Some(9),
         };
 
@@ -19977,13 +22343,28 @@ mod tests {
         assert!((presentation.source_scroll_y - 240.0).abs() < f32::EPSILON);
         assert_eq!(presentation.preview_scroll.top_level_index, 7);
         assert!((presentation.preview_scroll.offset_within_block - 13.25).abs() < f32::EPSILON);
-        assert_eq!(presentation.selection.anchor.offset, Utf8Offset::new(1));
-        assert_eq!(presentation.selection.anchor.bias, AnchorBias::After);
         assert_eq!(
-            presentation.selection.head.offset,
+            presentation.source_selection.anchor.offset,
+            Utf8Offset::new(1)
+        );
+        assert_eq!(presentation.source_selection.anchor.bias, AnchorBias::After);
+        assert_eq!(
+            presentation.source_selection.head.offset,
             Utf8Offset::new(document.len_bytes())
         );
-        assert_eq!(presentation.selection.head.bias, AnchorBias::Before);
+        assert_eq!(presentation.source_selection.head.bias, AnchorBias::Before);
+        assert_eq!(
+            presentation.rich_selection.anchor.offset,
+            Utf8Offset::new(5)
+        );
+        assert_eq!(presentation.rich_selection.anchor.bias, AnchorBias::Before);
+        assert_eq!(presentation.rich_selection.head.offset, Utf8Offset::new(9));
+        assert_eq!(presentation.rich_selection.head.bias, AnchorBias::After);
+        assert_eq!(
+            presentation.rich_scroll.source_anchor(),
+            TextAnchor::new(Utf8Offset::new(9), AnchorBias::Before)
+        );
+        assert!((presentation.rich_scroll.offset_within_block() - 4.5).abs() < f32::EPSILON);
         assert_eq!(presentation.outline_heading, Some(Utf8Offset::new(9)));
     }
 
@@ -20010,13 +22391,13 @@ mod tests {
 
     #[test]
     fn user_tab_state_is_authoritative_bounded_and_keeps_its_active_tab() {
-        let saved = PersistedApplicationStateV3 {
+        let saved = PersistedApplicationStateV4 {
             workspace: WorkspaceRestoreStateV1 {
                 open_tabs: vec![PathBuf::from("/saved/closed.md")],
                 active_tab: Some(PathBuf::from("/saved/closed.md")),
                 ..WorkspaceRestoreStateV1::default()
             },
-            ..PersistedApplicationStateV3::default()
+            ..PersistedApplicationStateV4::default()
         };
         let active = PathBuf::from("/current/active.md");
         let mut current_tabs = (0..MAX_APPLICATION_RESTORE_TABS)
@@ -20024,13 +22405,13 @@ mod tests {
             .collect::<Vec<_>>();
         current_tabs.push(active.clone());
         current_tabs.push(PathBuf::from("/current/0.md"));
-        let current = PersistedApplicationStateV3 {
+        let current = PersistedApplicationStateV4 {
             workspace: WorkspaceRestoreStateV1 {
                 open_tabs: current_tabs,
                 active_tab: Some(active.clone()),
                 ..WorkspaceRestoreStateV1::default()
             },
-            ..PersistedApplicationStateV3::default()
+            ..PersistedApplicationStateV4::default()
         };
 
         let (merged, truncated) = merge_restore_with_user_state(
@@ -20116,7 +22497,7 @@ mod tests {
         let second = expanded.join("second.md");
         std::fs::write(&first, b"secret first document text")?;
         std::fs::write(&second, b"secret second document text")?;
-        let state = PersistedApplicationStateV3 {
+        let state = PersistedApplicationStateV4 {
             workspace: WorkspaceRestoreStateV1 {
                 root: Some(root.clone()),
                 expanded_directories: vec![expanded],
@@ -20124,8 +22505,8 @@ mod tests {
                 active_tab: Some(first.clone()),
                 ..WorkspaceRestoreStateV1::default()
             },
-            document_views: vec![PersistedDocumentViewState::source_default(first.clone())],
-            ..PersistedApplicationStateV3::default()
+            document_views: vec![PersistedDocumentViewState::edit_default(first.clone())],
+            ..PersistedApplicationStateV4::default()
         };
 
         let prepared = prepare_restore_state_blocking(state).map_err(std::io::Error::other)?;
@@ -20161,7 +22542,7 @@ mod tests {
             .join("..")
             .join("notes")
             .join("first.md");
-        let state = PersistedApplicationStateV3 {
+        let state = PersistedApplicationStateV4 {
             workspace: WorkspaceRestoreStateV1 {
                 root: Some(root.clone()),
                 open_tabs: vec![surviving.clone(), alias.clone(), second_alias.clone()],
@@ -20169,11 +22550,11 @@ mod tests {
                 ..WorkspaceRestoreStateV1::default()
             },
             document_views: vec![
-                PersistedDocumentViewState::source_default(surviving.clone()),
-                PersistedDocumentViewState::source_default(alias),
-                PersistedDocumentViewState::source_default(second_alias),
+                PersistedDocumentViewState::edit_default(surviving.clone()),
+                PersistedDocumentViewState::edit_default(alias),
+                PersistedDocumentViewState::edit_default(second_alias),
             ],
-            ..PersistedApplicationStateV3::default()
+            ..PersistedApplicationStateV4::default()
         };
 
         let prepared = prepare_restore_state_blocking(state).map_err(std::io::Error::other)?;
@@ -20198,7 +22579,7 @@ mod tests {
                 .any(|message| message.contains("coalesced duplicate tab aliases"))
         );
 
-        let normalized_state = PersistedApplicationStateV3 {
+        let normalized_state = PersistedApplicationStateV4 {
             workspace: WorkspaceRestoreStateV1 {
                 open_tabs: prepared
                     .documents
@@ -20209,10 +22590,10 @@ mod tests {
                 ..WorkspaceRestoreStateV1::default()
             },
             document_views: prepared.document_views.into_values().collect(),
-            ..PersistedApplicationStateV3::default()
+            ..PersistedApplicationStateV4::default()
         };
         normalized_state.validate()?;
-        PersistedApplicationStateV3::from_json(&normalized_state.to_json_pretty()?)?;
+        PersistedApplicationStateV4::from_json(&normalized_state.to_json_pretty()?)?;
 
         let candidate = RecoveryId::from_stable_key(b"candidate");
         let unreadable = RecoveryId::from_stable_key(b"unreadable");

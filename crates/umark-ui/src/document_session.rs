@@ -13,10 +13,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use gpui::{AppContext, Entity};
 use umark_document::{
     DocumentBuffer, DocumentReloadOutcome, DocumentRevision, FileIoError, LoadedDocument,
-    RecoveryId, Selection, Utf8Offset,
+    RecoveryId, Utf8Offset,
 };
 use umark_preview::NativePreview;
+use umark_rich_editor::RichEditor;
 use umark_source_editor::SourceEditor;
+use umark_theme::UmarkTheme;
 use umark_workspace::{
     DocumentAnalysisSession, DocumentOutlineEntry, DocumentPersistenceSession, DocumentSaveError,
     DocumentSessionId, PreviewRevealRequest, TabDescriptor,
@@ -24,15 +26,15 @@ use umark_workspace::{
 
 use crate::split_layout::SplitRatio;
 
-/// Per-tab product presentation over the same Source and Preview entities.
+/// Per-tab product presentation over persistent editors sharing one document.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub enum DocumentViewMode {
-    /// Formal Source Editor surface.
+    /// Formal source-driven Rich Editor surface.
     #[default]
-    Source,
+    Edit,
     /// Native GPUI Markdown Preview surface.
     Preview,
-    /// The existing Source and Preview entities side by side.
+    /// The persistent Source and Preview entities side by side.
     Split,
 }
 
@@ -58,6 +60,33 @@ impl PreviewDocumentGeneration {
             .ok_or(DocumentSessionError::IdentityExhausted {
                 identity: "preview-document-generation",
             })
+    }
+}
+
+/// Fully validated, renderer-neutral state for one accepted analysis fanout.
+///
+/// Preparing this value performs every fallible session-side operation before
+/// the shell mutates Rich, Preview, or Outline. The opaque plan is committed in
+/// the same main-thread turn after the Rich projection has accepted the shared
+/// parse, so a failed Rich preflight cannot advance only Outline.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct PreparedAnalysisProjection {
+    revision: DocumentRevision,
+    generation: PreviewDocumentGeneration,
+    outline_rows: Vec<DocumentOutlineEntry>,
+}
+
+impl PreparedAnalysisProjection {
+    /// Accepted document revision represented by this projection.
+    #[must_use]
+    pub(crate) const fn revision(&self) -> DocumentRevision {
+        self.revision
+    }
+
+    /// Generation to attach to Preview and Outline events after commit.
+    #[must_use]
+    pub(crate) const fn generation(&self) -> PreviewDocumentGeneration {
+        self.generation
     }
 }
 
@@ -464,6 +493,7 @@ impl DocumentOpenErrorView {
 pub struct ReadyDocumentSession {
     document: Entity<DocumentBuffer>,
     source_editor: Entity<SourceEditor>,
+    rich_editor: Entity<RichEditor>,
     preview: Entity<NativePreview>,
     persistence: DocumentPersistenceSession,
     recovery_id: RecoveryId,
@@ -486,6 +516,24 @@ impl ReadyFileBinding {
         Self {
             persistence,
             recovery_id,
+            editing_mode,
+        }
+    }
+}
+
+/// Renderer-independent persistence state for a pathless Ready view.
+pub(crate) struct ReadyUntitledBinding {
+    persistence: DocumentPersistenceSession,
+    editing_mode: RealFileEditingMode,
+}
+
+impl ReadyUntitledBinding {
+    pub(crate) const fn new(
+        persistence: DocumentPersistenceSession,
+        editing_mode: RealFileEditingMode,
+    ) -> Self {
+        Self {
+            persistence,
             editing_mode,
         }
     }
@@ -529,6 +577,7 @@ impl ReadyDocumentSession {
         descriptor: &TabDescriptor,
         document: Entity<DocumentBuffer>,
         source_editor: Entity<SourceEditor>,
+        rich_editor: Entity<RichEditor>,
         preview: Entity<NativePreview>,
         persistence: DocumentPersistenceSession,
         cx: &C,
@@ -537,6 +586,7 @@ impl ReadyDocumentSession {
             descriptor,
             document,
             source_editor,
+            rich_editor,
             preview,
             ReadyFileBinding::new(
                 persistence,
@@ -559,6 +609,7 @@ impl ReadyDocumentSession {
         descriptor: &TabDescriptor,
         document: Entity<DocumentBuffer>,
         source_editor: Entity<SourceEditor>,
+        rich_editor: Entity<RichEditor>,
         preview: Entity<NativePreview>,
         binding: ReadyFileBinding,
         cx: &C,
@@ -574,10 +625,22 @@ impl ReadyDocumentSession {
         if editor_document_id != document.entity_id() {
             return Err(DocumentSessionError::MismatchedDocumentEntity);
         }
+        let (rich_document_id, rich_read_only) = rich_editor.read_with(cx, |editor, _| {
+            (editor.document().entity_id(), editor.is_read_only())
+        });
+        if rich_document_id != document.entity_id() {
+            return Err(DocumentSessionError::MismatchedRichDocumentEntity);
+        }
         if read_only != editing_mode.is_read_only() {
             return Err(DocumentSessionError::SourceEditorEditingModeMismatch {
                 expected: editing_mode,
                 actual_read_only: read_only,
+            });
+        }
+        if rich_read_only != editing_mode.is_read_only() {
+            return Err(DocumentSessionError::RichEditorEditingModeMismatch {
+                expected: editing_mode,
+                actual_read_only: rich_read_only,
             });
         }
         if persistence.session_id() != descriptor.id {
@@ -603,6 +666,7 @@ impl ReadyDocumentSession {
         Ok(Self {
             document,
             source_editor,
+            rich_editor,
             preview,
             persistence,
             recovery_id,
@@ -619,11 +683,15 @@ impl ReadyDocumentSession {
         descriptor: &TabDescriptor,
         document: Entity<DocumentBuffer>,
         source_editor: Entity<SourceEditor>,
+        rich_editor: Entity<RichEditor>,
         preview: Entity<NativePreview>,
-        mut persistence: DocumentPersistenceSession,
-        editing_mode: RealFileEditingMode,
+        binding: ReadyUntitledBinding,
         cx: &C,
     ) -> Result<Self, DocumentSessionError> {
+        let ReadyUntitledBinding {
+            mut persistence,
+            editing_mode,
+        } = binding;
         let recovery_id =
             descriptor
                 .recovery_id()
@@ -637,10 +705,22 @@ impl ReadyDocumentSession {
         if editor_document_id != document.entity_id() {
             return Err(DocumentSessionError::MismatchedDocumentEntity);
         }
+        let (rich_document_id, rich_read_only) = rich_editor.read_with(cx, |editor, _| {
+            (editor.document().entity_id(), editor.is_read_only())
+        });
+        if rich_document_id != document.entity_id() {
+            return Err(DocumentSessionError::MismatchedRichDocumentEntity);
+        }
         if read_only != editing_mode.is_read_only() {
             return Err(DocumentSessionError::SourceEditorEditingModeMismatch {
                 expected: editing_mode,
                 actual_read_only: read_only,
+            });
+        }
+        if rich_read_only != editing_mode.is_read_only() {
+            return Err(DocumentSessionError::RichEditorEditingModeMismatch {
+                expected: editing_mode,
+                actual_read_only: rich_read_only,
             });
         }
         if persistence.session_id() != descriptor.id {
@@ -659,6 +739,7 @@ impl ReadyDocumentSession {
         Ok(Self {
             document,
             source_editor,
+            rich_editor,
             preview,
             persistence,
             recovery_id,
@@ -676,6 +757,12 @@ impl ReadyDocumentSession {
     #[must_use]
     pub const fn source_editor(&self) -> &Entity<SourceEditor> {
         &self.source_editor
+    }
+
+    /// Returns the persistent Rich Editor bound to [`Self::document`].
+    #[must_use]
+    pub const fn rich_editor(&self) -> &Entity<RichEditor> {
+        &self.rich_editor
     }
 
     /// Returns the persistent native Preview entity for this session.
@@ -713,7 +800,7 @@ impl ReadyDocumentSession {
         self.editing_mode
     }
 
-    /// Applies one explicit real-file editing mode to the formal Source Editor.
+    /// Applies one explicit editing mode to both formal editor surfaces.
     pub(crate) fn set_editing_mode<C: AppContext>(
         &mut self,
         editing_mode: RealFileEditingMode,
@@ -722,7 +809,45 @@ impl ReadyDocumentSession {
         self.source_editor.update(cx, |editor, cx| {
             editor.set_read_only(editing_mode.is_read_only(), cx);
         });
+        self.rich_editor.update(cx, |editor, cx| {
+            editor.set_read_only(editing_mode.is_read_only(), cx);
+        });
         self.editing_mode = editing_mode;
+    }
+
+    /// Applies one resolved semantic theme to Source, Rich, and Preview.
+    ///
+    /// Every entity remains stable; only renderer-owned presentation caches
+    /// are invalidated.
+    pub(crate) fn set_theme<C: AppContext>(&mut self, theme: UmarkTheme, cx: &mut C) -> bool {
+        let source_changed = self
+            .source_editor
+            .update(cx, |editor, cx| editor.set_theme(theme.clone(), cx));
+        let rich_changed = self
+            .rich_editor
+            .update(cx, |editor, cx| editor.set_theme(theme.clone(), cx));
+        let preview_changed = self
+            .preview
+            .update(cx, |preview, cx| preview.set_theme(theme, cx));
+        source_changed || rich_changed || preview_changed
+    }
+
+    /// Invalidates Rich after Source committed the shared document revision.
+    ///
+    /// Source remains untouched so its post-edit selection, composition, and
+    /// viewport state cannot be mistaken for external state.
+    pub(crate) fn sync_after_source_edit<C: AppContext>(&mut self, cx: &mut C) {
+        self.rich_editor
+            .update(cx, |editor, cx| editor.sync_with_external_revision(cx));
+    }
+
+    /// Invalidates Source after Rich committed the shared document revision.
+    ///
+    /// Rich retains its optimistic projection and post-edit source selection;
+    /// only the peer Source renderer refreshes against the shared buffer.
+    pub(crate) fn sync_after_rich_edit<C: AppContext>(&mut self, cx: &mut C) {
+        self.source_editor
+            .update(cx, |editor, cx| editor.sync_with_external_revision(cx));
     }
 
     /// Returns the authoritative dirty state from the shared document.
@@ -749,17 +874,28 @@ impl ReadyDocumentSession {
     pub(crate) fn reload_in_place<C: AppContext>(
         &mut self,
         loaded: LoadedDocument,
-        selection_before: Selection,
         cx: &mut C,
     ) -> Result<DocumentReloadOutcome, Box<DocumentSaveError>> {
+        let source_selection = self
+            .source_editor
+            .read_with(cx, |editor, _| editor.selection());
+        let rich_selection = self
+            .rich_editor
+            .read_with(cx, |editor, _| editor.selection());
+        let rich_scroll = self
+            .rich_editor
+            .read_with(cx, |editor, _| editor.capture_scroll_position());
         let persistence = &mut self.persistence;
         let outcome = self.document.update(cx, |document, _| {
             persistence
-                .reload_external_document(document, loaded, selection_before)
+                .reload_external_document(document, loaded, source_selection)
                 .map_err(Box::new)
         })?;
         self.source_editor.update(cx, |editor, cx| {
             editor.sync_after_document_reload(outcome.selection_suggestion(), cx);
+        });
+        self.rich_editor.update(cx, |editor, cx| {
+            editor.sync_after_document_reload(rich_selection, rich_scroll, cx);
         });
         Ok(outcome)
     }
@@ -800,6 +936,7 @@ pub struct UiDocumentSession {
     projected_revision: Option<DocumentRevision>,
     preview_generation: PreviewDocumentGeneration,
     outline_rows: Vec<DocumentOutlineEntry>,
+    rich_heading: Option<PreviewRevealRequest>,
     source_heading: Option<PreviewRevealRequest>,
     preview_heading: Option<PreviewRevealRequest>,
 }
@@ -815,12 +952,13 @@ impl UiDocumentSession {
             analysis: DocumentAnalysisSession::new(descriptor.id),
             descriptor,
             load_state: DocumentLoadState::Loading(ticket),
-            view_mode: DocumentViewMode::Source,
+            view_mode: DocumentViewMode::Edit,
             split_ratio: SplitRatio::default(),
             source_focused: true,
             projected_revision: None,
             preview_generation: PreviewDocumentGeneration::INITIAL,
             outline_rows: Vec::new(),
+            rich_heading: None,
             source_heading: None,
             preview_heading: None,
         })
@@ -847,12 +985,13 @@ impl UiDocumentSession {
                 generation: DocumentLoadGeneration(0),
                 session: Box::new(session),
             },
-            view_mode: DocumentViewMode::Source,
+            view_mode: DocumentViewMode::Edit,
             split_ratio: SplitRatio::default(),
             source_focused: true,
             projected_revision: None,
             preview_generation: PreviewDocumentGeneration::INITIAL,
             outline_rows: Vec::new(),
+            rich_heading: None,
             source_heading: None,
             preview_heading: None,
         })
@@ -886,12 +1025,13 @@ impl UiDocumentSession {
                 generation: DocumentLoadGeneration(0),
                 session: Box::new(session),
             },
-            view_mode: DocumentViewMode::Source,
+            view_mode: DocumentViewMode::Edit,
             split_ratio: SplitRatio::default(),
             source_focused: true,
             projected_revision: None,
             preview_generation: PreviewDocumentGeneration::INITIAL,
             outline_rows: Vec::new(),
+            rich_heading: None,
             source_heading: None,
             preview_heading: None,
         })
@@ -958,6 +1098,7 @@ impl UiDocumentSession {
         self.analysis = DocumentAnalysisSession::new(self.descriptor.id);
         self.projected_revision = None;
         self.outline_rows.clear();
+        self.rich_heading = None;
         self.source_heading = None;
         self.preview_heading = None;
     }
@@ -1060,22 +1201,42 @@ impl UiDocumentSession {
         self.source_focused
     }
 
-    /// Refreshes cached Outline rows after one newly accepted successful parse.
+    /// Prepares cached Outline state for one newly accepted successful parse.
     ///
-    /// Returns the new generation when a different revision was projected.
-    pub fn refresh_analysis_projection(
-        &mut self,
-    ) -> Result<Option<PreviewDocumentGeneration>, DocumentSessionError> {
-        let revision = self.analysis.current_revision();
-        if revision.is_none() || revision == self.projected_revision {
+    /// This method does not mutate the session. In particular, the checked
+    /// generation advance and Outline allocation finish before the shell asks
+    /// the Rich Editor to accept the shared parse. Callers must commit the
+    /// returned opaque plan in the same main-thread turn after that sole
+    /// fallible renderer update succeeds.
+    pub(crate) fn prepare_analysis_projection(
+        &self,
+    ) -> Result<Option<PreparedAnalysisProjection>, DocumentSessionError> {
+        let Some(revision) = self.analysis.current_revision() else {
+            return Ok(None);
+        };
+        if Some(revision) == self.projected_revision {
             return Ok(None);
         }
-        self.preview_generation = self.preview_generation.checked_next()?;
-        self.projected_revision = revision;
-        self.outline_rows = self.analysis.flattened_outline();
+        Ok(Some(PreparedAnalysisProjection {
+            revision,
+            generation: self.preview_generation.checked_next()?,
+            outline_rows: self.analysis.flattened_outline(),
+        }))
+    }
+
+    /// Commits a plan created by [`Self::prepare_analysis_projection`].
+    ///
+    /// The operation is deliberately infallible: all checked work and
+    /// allocations have already completed in the prepare phase. The shell
+    /// consumes the opaque plan immediately, without yielding the main-thread
+    /// turn, after Rich accepted the same immutable parse.
+    pub(crate) fn commit_analysis_projection(&mut self, plan: PreparedAnalysisProjection) {
+        self.preview_generation = plan.generation;
+        self.projected_revision = Some(plan.revision);
+        self.outline_rows = plan.outline_rows;
+        self.rich_heading = None;
         self.source_heading = None;
         self.preview_heading = None;
-        Ok(Some(self.preview_generation))
     }
 
     /// Current accepted Preview generation used to reject delayed events.
@@ -1093,6 +1254,15 @@ impl UiDocumentSession {
     /// Updates Source-mode current-heading state from a checked caret offset.
     pub fn update_source_heading(&mut self, revision: DocumentRevision, offset: Utf8Offset) {
         self.source_heading = if self.analysis.current_revision() == Some(revision) {
+            self.analysis.reveal_for_source_offset(offset)
+        } else {
+            None
+        };
+    }
+
+    /// Updates Edit-mode current-heading state from a checked Rich caret.
+    pub fn update_rich_heading(&mut self, revision: DocumentRevision, offset: Utf8Offset) {
+        self.rich_heading = if self.analysis.current_revision() == Some(revision) {
             self.analysis.reveal_for_source_offset(offset)
         } else {
             None
@@ -1117,7 +1287,7 @@ impl UiDocumentSession {
     #[must_use]
     pub fn current_heading(&self) -> Option<PreviewRevealRequest> {
         match self.view_mode {
-            DocumentViewMode::Source => self.source_heading,
+            DocumentViewMode::Edit => self.rich_heading,
             DocumentViewMode::Preview => self.preview_heading,
             DocumentViewMode::Split if self.source_focused => {
                 self.source_heading.or(self.preview_heading)
@@ -1202,6 +1372,8 @@ pub enum DocumentSessionError {
     },
     /// The Source Editor was constructed over a different document entity.
     MismatchedDocumentEntity,
+    /// The Rich Editor was constructed over a different document entity.
+    MismatchedRichDocumentEntity,
     /// Persistence was initialized for another process-local document session.
     PersistenceSessionMismatch {
         /// Descriptor identity expected by the renderer session.
@@ -1229,6 +1401,14 @@ pub enum DocumentSessionError {
         /// Mode required by the application safety boundary.
         expected: RealFileEditingMode,
         /// Actual state observed on the Source Editor entity.
+        actual_read_only: bool,
+    },
+    /// A real-file Rich Editor's actual read-only state disagreed with its
+    /// explicit fail-closed editing mode.
+    RichEditorEditingModeMismatch {
+        /// Mode required by the application safety boundary.
+        expected: RealFileEditingMode,
+        /// Actual state observed on the Rich Editor entity.
         actual_read_only: bool,
     },
     /// A test-only replacement candidate targeted a non-Ready state.
@@ -1263,6 +1443,9 @@ impl fmt::Display for DocumentSessionError {
             Self::MismatchedDocumentEntity => formatter.write_str(
                 "source editor and document session reference different document entities",
             ),
+            Self::MismatchedRichDocumentEntity => formatter.write_str(
+                "rich editor and document session reference different document entities",
+            ),
             Self::PersistenceSessionMismatch { expected, actual } => write!(
                 formatter,
                 "document persistence belongs to session {}, expected {}",
@@ -1285,6 +1468,13 @@ impl fmt::Display for DocumentSessionError {
                 formatter,
                 "real-file source editor mode {expected:?} disagrees with read_only={actual_read_only}"
             ),
+            Self::RichEditorEditingModeMismatch {
+                expected,
+                actual_read_only,
+            } => write!(
+                formatter,
+                "real-file rich editor mode {expected:?} disagrees with read_only={actual_read_only}"
+            ),
             #[cfg(test)]
             Self::ReloadRequiresReady => {
                 formatter.write_str("confirmed disk reload requires an existing Ready session")
@@ -1301,7 +1491,7 @@ mod tests {
     use std::sync::Arc;
 
     use gpui::{AppContext, Context, IntoElement, Render, TestAppContext, Window, div};
-    use umark_document::{FileContentHash, FileRevision, Selection};
+    use umark_document::{AnchorBias, FileContentHash, FileRevision, Selection, TextAnchor};
     use umark_preview::PreviewScrollPosition;
     use umark_theme::{catppuccin_macchiato, umark_light};
     use umark_workspace::{DocumentPersistenceState, SaveAcceptance, TabLocation};
@@ -1331,6 +1521,7 @@ mod tests {
         generation: DocumentLoadGeneration,
         document_entity: gpui::EntityId,
         source_editor_entity: gpui::EntityId,
+        rich_editor_entity: gpui::EntityId,
         preview_entity: gpui::EntityId,
         revision: DocumentRevision,
         selection: Selection,
@@ -1368,6 +1559,15 @@ mod tests {
             .unwrap_or_else(|| panic!("test descriptor must be file-backed"))
     }
 
+    fn pending_rich<C: AppContext>(
+        document: &Entity<DocumentBuffer>,
+        window: &mut Window,
+        cx: &mut C,
+    ) -> Entity<RichEditor> {
+        let rich_document = document.clone();
+        cx.new(|rich_cx| RichEditor::new_pending(rich_document, umark_light(), window, rich_cx))
+    }
+
     fn observe_ready<C: AppContext>(
         session: &UiDocumentSession,
         cx: &C,
@@ -1383,6 +1583,7 @@ mod tests {
             generation: *generation,
             document_entity: session.document().entity_id(),
             source_editor_entity: session.source_editor().entity_id(),
+            rich_editor_entity: session.rich_editor().entity_id(),
             preview_entity: session.preview().entity_id(),
             revision: session
                 .document()
@@ -1495,8 +1696,8 @@ mod tests {
         let mut first = UiDocumentSession::loading(first_descriptor, first_ticket.clone())?;
         let second = UiDocumentSession::loading(second_descriptor, second_ticket.clone())?;
 
-        assert_eq!(first.view_mode(), DocumentViewMode::Source);
-        assert_eq!(second.view_mode(), DocumentViewMode::Source);
+        assert_eq!(first.view_mode(), DocumentViewMode::Edit);
+        assert_eq!(second.view_mode(), DocumentViewMode::Edit);
         assert!(first.set_view_mode(DocumentViewMode::Preview));
         assert!(!first.set_view_mode(DocumentViewMode::Preview));
         assert!(first.set_view_mode(DocumentViewMode::Split));
@@ -1505,7 +1706,7 @@ mod tests {
         assert!(first.set_view_mode(DocumentViewMode::Preview));
 
         assert_eq!(first.view_mode(), DocumentViewMode::Preview);
-        assert_eq!(second.view_mode(), DocumentViewMode::Source);
+        assert_eq!(second.view_mode(), DocumentViewMode::Edit);
         assert_eq!(first.split_ratio().get(), 0.7);
         assert_eq!(second.split_ratio().get(), 0.5);
         assert!(matches!(
@@ -1577,15 +1778,23 @@ mod tests {
             ui_session.analysis_mut().accept_classified(job.run()),
             umark_workspace::AnalysisCompletionAcceptance::Accepted
         );
-        let generation = ui_session
-            .refresh_analysis_projection()?
+        let projection = ui_session
+            .prepare_analysis_projection()?
             .ok_or_else(|| io::Error::other("accepted analysis was not projected"))?;
+        let generation = projection.generation();
+        assert_eq!(
+            ui_session.preview_generation(),
+            PreviewDocumentGeneration::INITIAL
+        );
+        assert!(ui_session.outline_rows().is_empty());
+        ui_session.commit_analysis_projection(projection);
         let rows = ui_session.outline_rows().to_vec();
         assert_eq!(rows.len(), 2);
 
         let second_body = text
             .find("more")
             .ok_or_else(|| io::Error::other("test body marker missing"))?;
+        ui_session.update_rich_heading(original_revision, Utf8Offset::new(second_body));
         ui_session.update_source_heading(original_revision, Utf8Offset::new(second_body));
         assert_eq!(ui_session.current_heading(), Some(rows[1].reveal));
 
@@ -1615,6 +1824,251 @@ mod tests {
     }
 
     #[gpui::test]
+    fn editor_origin_sync_invalidates_only_the_peer_editor(cx: &mut TestAppContext) {
+        let (harness, cx) = cx.add_window_view(|window, cx| {
+            let id = session(38).unwrap_or_else(|error| panic!("invalid session: {error}"));
+            let descriptor = descriptor(id, "origin.md");
+            let mut coordinator = DocumentLoadCoordinator::new()
+                .unwrap_or_else(|error| panic!("load coordinator: {error}"));
+            let ticket = spawned(
+                coordinator
+                    .prepare(id, canonical(&descriptor))
+                    .unwrap_or_else(|error| panic!("load prepare: {error}")),
+            )
+            .unwrap_or_else(|error| panic!("load ticket: {error}"));
+            let generation = ticket.generation();
+            let document = cx.new(|_| DocumentBuffer::from_text("word"));
+            let snapshot = document
+                .read(cx)
+                .committed_snapshot()
+                .unwrap_or_else(|error| panic!("committed snapshot: {error}"));
+            let mut analysis = DocumentAnalysisSession::new(id);
+            let preparation = analysis
+                .prepare_default(snapshot)
+                .unwrap_or_else(|error| panic!("analysis prepare: {error}"));
+            let job = preparation
+                .into_job()
+                .unwrap_or_else(|| panic!("analysis unexpectedly coalesced"));
+            assert_eq!(
+                analysis.accept_classified(job.run()),
+                umark_workspace::AnalysisCompletionAcceptance::Accepted
+            );
+            let parsed = analysis
+                .current_parsed()
+                .unwrap_or_else(|| panic!("accepted parse"));
+            let source_document = document.clone();
+            let source_editor = cx.new(|editor_cx| {
+                SourceEditor::new(source_document, umark_light(), window, editor_cx)
+            });
+            let rich_document = document.clone();
+            let rich_editor = cx.new(|rich_cx| {
+                RichEditor::new(rich_document, parsed, umark_light(), window, rich_cx)
+                    .unwrap_or_else(|error| panic!("rich editor: {error}"))
+            });
+            let preview = cx.new(|preview_cx| {
+                NativePreview::new(Arc::new(Default::default()), umark_light(), preview_cx)
+            });
+            let persistence = DocumentPersistenceSession::for_loaded_file(
+                id,
+                canonical(&descriptor),
+                FileRevision::new(FileContentHash::from_bytes([8; 32]), 4),
+            )
+            .unwrap_or_else(|error| panic!("persistence: {error}"));
+            let ready = ReadyDocumentSession::try_new(
+                &descriptor,
+                document,
+                source_editor,
+                rich_editor,
+                preview,
+                persistence,
+                cx,
+            )
+            .unwrap_or_else(|error| panic!("ready: {error}"));
+            let mut session = UiDocumentSession::loading(descriptor, ticket)
+                .unwrap_or_else(|error| panic!("loading session: {error}"));
+            assert_eq!(
+                session.apply_ready(generation, ready),
+                SessionTransition::Applied
+            );
+            ReadySessionHarness { session }
+        });
+
+        let (document, source_editor, rich_editor) = harness.read_with(cx, |harness, _| {
+            let DocumentLoadState::Ready { session, .. } = &harness.session.load_state else {
+                panic!("origin session must remain Ready");
+            };
+            (
+                session.document().clone(),
+                session.source_editor().clone(),
+                session.rich_editor().clone(),
+            )
+        });
+        rich_editor.update(cx, |editor, cx| {
+            let visual_end = editor
+                .projection()
+                .map_or(0, |projection| projection.visual_index().len_utf16().get());
+            editor.replace_committed(Some(visual_end..visual_end), "!", cx);
+        });
+        harness.update(cx, |harness, cx| {
+            let DocumentLoadState::Ready { session, .. } = &mut harness.session.load_state else {
+                panic!("origin session must remain Ready");
+            };
+            session.sync_after_rich_edit(cx);
+        });
+        let revision_after_rich = document.read_with(cx, |document, _| document.revision());
+        assert_eq!(
+            rich_editor.read_with(cx, |editor, _| editor
+                .projection()
+                .map(umark_rich_editor::RichProjection::revision)),
+            Some(revision_after_rich),
+            "peer synchronization must retain Rich's own optimistic projection"
+        );
+
+        let mut analysis = DocumentAnalysisSession::new(
+            session(38).unwrap_or_else(|error| panic!("invalid session: {error}")),
+        );
+        let snapshot = document.read_with(cx, |document, _| {
+            document
+                .committed_snapshot()
+                .unwrap_or_else(|error| panic!("committed snapshot: {error}"))
+        });
+        let job = analysis
+            .prepare_default(snapshot)
+            .unwrap_or_else(|error| panic!("analysis prepare: {error}"))
+            .into_job()
+            .unwrap_or_else(|| panic!("analysis unexpectedly coalesced"));
+        assert_eq!(
+            analysis.accept_classified(job.run()),
+            umark_workspace::AnalysisCompletionAcceptance::Accepted
+        );
+        let parsed = analysis
+            .current_parsed()
+            .unwrap_or_else(|| panic!("accepted parse"));
+        rich_editor.update(cx, |editor, cx| {
+            assert!(matches!(editor.set_parsed_document(parsed, cx), Ok(true)));
+        });
+
+        let end = document.read_with(cx, |document, _| document.len_bytes());
+        source_editor.update(cx, |editor, cx| {
+            editor.set_selection(
+                Selection::collapsed_at(Utf8Offset::new(end), AnchorBias::After),
+                cx,
+            );
+            editor.replace_committed(None, "?", cx);
+        });
+        let source_selection = source_editor.read_with(cx, |editor, _| editor.selection());
+        harness.update(cx, |harness, cx| {
+            let DocumentLoadState::Ready { session, .. } = &mut harness.session.load_state else {
+                panic!("origin session must remain Ready");
+            };
+            session.sync_after_source_edit(cx);
+        });
+        assert_eq!(
+            source_editor.read_with(cx, |editor, _| editor.selection()),
+            source_selection
+        );
+        assert!(rich_editor.read_with(cx, |editor, _| editor.projection().is_none()));
+        assert_eq!(
+            document.read_with(cx, |document, _| document.materialize_text()),
+            "word!?"
+        );
+    }
+
+    #[gpui::test]
+    fn in_place_reload_preserves_independent_source_and_rich_selections(cx: &mut TestAppContext) {
+        let target = std::env::temp_dir().join(format!(
+            "umark-independent-reload-selection-{}.md",
+            std::process::id()
+        ));
+        std::fs::write(&target, "é😀")
+            .unwrap_or_else(|error| panic!("reload fixture write failed: {error}"));
+        let loaded = umark_document::load_utf8_file_blocking(&target)
+            .unwrap_or_else(|error| panic!("reload fixture load failed: {error}"));
+        let descriptor_target = target.clone();
+
+        let (_harness, _cx) = cx.add_window_view(move |window, cx| {
+            let id = session(40).unwrap_or_else(|error| panic!("invalid session: {error}"));
+            let descriptor = TabDescriptor {
+                id,
+                location: TabLocation::File {
+                    path: descriptor_target.clone(),
+                    canonical_path: descriptor_target.clone(),
+                },
+                title: OsString::from("reload-selection.md"),
+            };
+            let document = cx.new(|_| DocumentBuffer::from_text("0123456789中文😀"));
+            let document_id = document.entity_id();
+            let source_document = document.clone();
+            let source_editor = cx.new(|editor_cx| {
+                SourceEditor::new(source_document, umark_light(), window, editor_cx)
+            });
+            let source_editor_id = source_editor.entity_id();
+            let rich_editor = pending_rich(&document, window, cx);
+            let rich_editor_id = rich_editor.entity_id();
+            let preview = cx.new(|preview_cx| {
+                NativePreview::new(Arc::new(Default::default()), umark_light(), preview_cx)
+            });
+            let preview_id = preview.entity_id();
+            let persistence = DocumentPersistenceSession::for_loaded_file(
+                id,
+                descriptor_target,
+                FileRevision::new(FileContentHash::from_bytes([6; 32]), 20),
+            )
+            .unwrap_or_else(|error| panic!("persistence fixture failed: {error}"));
+            let mut ready = ReadyDocumentSession::try_new(
+                &descriptor,
+                document.clone(),
+                source_editor.clone(),
+                rich_editor.clone(),
+                preview.clone(),
+                persistence,
+                cx,
+            )
+            .unwrap_or_else(|error| panic!("ready fixture failed: {error}"));
+
+            let source_selection = Selection::new(
+                TextAnchor::new(Utf8Offset::new(2), AnchorBias::After),
+                TextAnchor::new(Utf8Offset::new(0), AnchorBias::Before),
+            );
+            source_editor.update(cx, |editor, cx| {
+                editor.set_selection(source_selection, cx);
+            });
+            let old_end = document.read(cx).len_bytes();
+            let rich_selection = Selection::new(
+                TextAnchor::new(Utf8Offset::new(old_end), AnchorBias::Before),
+                TextAnchor::new(Utf8Offset::new(2), AnchorBias::After),
+            );
+            rich_editor.update(cx, |editor, cx| {
+                assert!(matches!(editor.set_selection(rich_selection, cx), Ok(true)));
+            });
+
+            let outcome = ready
+                .reload_in_place(loaded, cx)
+                .unwrap_or_else(|error| panic!("in-place reload failed: {error}"));
+            let expected_rich_selection = Selection::new(
+                TextAnchor::new(Utf8Offset::new(6), AnchorBias::Before),
+                TextAnchor::new(Utf8Offset::new(2), AnchorBias::After),
+            );
+            assert_eq!(outcome.selection_suggestion(), source_selection);
+            assert_eq!(source_editor.read(cx).selection(), source_selection);
+            assert_eq!(rich_editor.read(cx).selection(), expected_rich_selection);
+            assert_ne!(
+                source_editor.read(cx).selection(),
+                rich_editor.read(cx).selection()
+            );
+            assert_eq!(ready.document().entity_id(), document_id);
+            assert_eq!(ready.source_editor().entity_id(), source_editor_id);
+            assert_eq!(ready.rich_editor().entity_id(), rich_editor_id);
+            assert_eq!(ready.preview().entity_id(), preview_id);
+            assert_eq!(document.read(cx).materialize_text(), "é😀");
+
+            EmptyHarness
+        });
+        std::fs::remove_file(target)
+            .unwrap_or_else(|error| panic!("reload fixture cleanup failed: {error}"));
+    }
+
+    #[gpui::test]
     fn ten_mib_split_keeps_one_document_editor_and_preview_entity(cx: &mut TestAppContext) {
         let paragraph = format!("# 大文档 😀\n{}\n", "正文 content ".repeat(512));
         let text = paragraph.repeat((10 * 1024 * 1024) / paragraph.len() + 1);
@@ -1637,6 +2091,8 @@ mod tests {
                 SourceEditor::new(editor_document, umark_light(), window, editor_cx)
             });
             let editor_id = editor.entity_id();
+            let rich_editor = pending_rich(&document, window, cx);
+            let rich_editor_id = rich_editor.entity_id();
             let preview = cx.new(|preview_cx| {
                 NativePreview::new(Arc::new(Default::default()), umark_light(), preview_cx)
             });
@@ -1656,6 +2112,7 @@ mod tests {
                 &descriptor,
                 document,
                 editor,
+                rich_editor,
                 preview,
                 persistence,
                 cx,
@@ -1672,6 +2129,7 @@ mod tests {
                 .unwrap_or_else(|error| panic!("ready observation failed: {error}"));
             assert_eq!(observation.document_entity, document_id);
             assert_eq!(observation.source_editor_entity, editor_id);
+            assert_eq!(observation.rich_editor_entity, rich_editor_id);
             assert_eq!(observation.preview_entity, preview_id);
             assert!(matches!(
                 &session.load_state,
@@ -1699,6 +2157,7 @@ mod tests {
                 assert!(editor.set_read_only(true, editor_cx));
                 editor
             });
+            let read_only_rich = pending_rich(&read_only_document, window, cx);
             let read_only_preview = cx.new(|preview_cx| {
                 NativePreview::new(Arc::new(Default::default()), umark_light(), preview_cx)
             });
@@ -1710,6 +2169,7 @@ mod tests {
                     &descriptor,
                     read_only_document,
                     read_only_editor,
+                    read_only_rich,
                     read_only_preview,
                     read_only_persistence,
                     cx,
@@ -1728,6 +2188,10 @@ mod tests {
                 assert!(editor.set_read_only(true, editor_cx));
                 editor
             });
+            let gated_rich = pending_rich(&gated_document, window, cx);
+            gated_rich.update(cx, |editor, cx| {
+                assert!(editor.set_read_only(true, cx));
+            });
             let gated_preview = cx.new(|preview_cx| {
                 NativePreview::new(Arc::new(Default::default()), umark_light(), preview_cx)
             });
@@ -1738,6 +2202,7 @@ mod tests {
                 &descriptor,
                 gated_document,
                 gated_editor,
+                gated_rich,
                 gated_preview,
                 ReadyFileBinding::new(
                     gated_persistence,
@@ -1752,16 +2217,20 @@ mod tests {
                 RealFileEditingMode::ReadOnlySafeTerminationUnavailable
             );
             assert!(gated.source_editor().read(cx).is_read_only());
+            assert!(gated.rich_editor().read(cx).is_read_only());
             gated.set_editing_mode(RealFileEditingMode::SuspendedForTerminationReview, cx);
             assert!(gated.source_editor().read(cx).is_read_only());
+            assert!(gated.rich_editor().read(cx).is_read_only());
             gated.set_editing_mode(RealFileEditingMode::Editable, cx);
             assert!(!gated.source_editor().read(cx).is_read_only());
+            assert!(!gated.rich_editor().read(cx).is_read_only());
 
             let document = cx.new(|_| DocumentBuffer::from_text("editable"));
             let different_document = cx.new(|_| DocumentBuffer::from_text("different"));
             let editor = cx.new(|editor_cx| {
                 SourceEditor::new(different_document, umark_light(), window, editor_cx)
             });
+            let rich_editor = pending_rich(&document, window, cx);
             let preview = cx.new(|preview_cx| {
                 NativePreview::new(Arc::new(Default::default()), umark_light(), preview_cx)
             });
@@ -1773,6 +2242,7 @@ mod tests {
                     &descriptor,
                     document,
                     editor,
+                    rich_editor,
                     preview,
                     persistence,
                     cx,
@@ -1785,6 +2255,64 @@ mod tests {
             let editor = cx.new(|editor_cx| {
                 SourceEditor::new(editor_document, umark_light(), window, editor_cx)
             });
+            let different_rich_document = cx.new(|_| DocumentBuffer::from_text("different"));
+            let rich_editor = pending_rich(&different_rich_document, window, cx);
+            let preview = cx.new(|preview_cx| {
+                NativePreview::new(Arc::new(Default::default()), umark_light(), preview_cx)
+            });
+            let persistence =
+                DocumentPersistenceSession::for_loaded_file(id, canonical(&descriptor), revision)
+                    .unwrap_or_else(|error| panic!("failed to initialize persistence: {error}"));
+            assert!(matches!(
+                ReadyDocumentSession::try_new(
+                    &descriptor,
+                    document,
+                    editor,
+                    rich_editor,
+                    preview,
+                    persistence,
+                    cx,
+                ),
+                Err(DocumentSessionError::MismatchedRichDocumentEntity)
+            ));
+
+            let document = cx.new(|_| DocumentBuffer::from_text("editable"));
+            let editor_document = document.clone();
+            let editor = cx.new(|editor_cx| {
+                SourceEditor::new(editor_document, umark_light(), window, editor_cx)
+            });
+            let rich_editor = pending_rich(&document, window, cx);
+            rich_editor.update(cx, |editor, cx| {
+                assert!(editor.set_read_only(true, cx));
+            });
+            let preview = cx.new(|preview_cx| {
+                NativePreview::new(Arc::new(Default::default()), umark_light(), preview_cx)
+            });
+            let persistence =
+                DocumentPersistenceSession::for_loaded_file(id, canonical(&descriptor), revision)
+                    .unwrap_or_else(|error| panic!("failed to initialize persistence: {error}"));
+            assert!(matches!(
+                ReadyDocumentSession::try_new(
+                    &descriptor,
+                    document,
+                    editor,
+                    rich_editor,
+                    preview,
+                    persistence,
+                    cx,
+                ),
+                Err(DocumentSessionError::RichEditorEditingModeMismatch {
+                    expected: RealFileEditingMode::Editable,
+                    actual_read_only: true,
+                })
+            ));
+
+            let document = cx.new(|_| DocumentBuffer::from_text("editable"));
+            let editor_document = document.clone();
+            let editor = cx.new(|editor_cx| {
+                SourceEditor::new(editor_document, umark_light(), window, editor_cx)
+            });
+            let rich_editor = pending_rich(&document, window, cx);
             let preview = cx.new(|preview_cx| {
                 NativePreview::new(Arc::new(Default::default()), umark_light(), preview_cx)
             });
@@ -1801,6 +2329,7 @@ mod tests {
                     &descriptor,
                     document,
                     editor,
+                    rich_editor,
                     preview,
                     persistence,
                     cx,
@@ -1843,6 +2372,7 @@ mod tests {
             let old_editor = cx.new(|editor_cx| {
                 SourceEditor::new(old_editor_document, umark_light(), window, editor_cx)
             });
+            let old_rich = pending_rich(&old_document, window, cx);
             let old_preview = cx.new(|preview_cx| {
                 NativePreview::new(Arc::new(Default::default()), umark_light(), preview_cx)
             });
@@ -1857,6 +2387,7 @@ mod tests {
                 &descriptor,
                 old_document.clone(),
                 old_editor,
+                old_rich,
                 old_preview,
                 old_persistence,
                 cx,
@@ -1879,6 +2410,7 @@ mod tests {
                 assert!(editor.set_read_only(true, editor_cx));
                 editor
             });
+            let rejected_rich = pending_rich(&rejected_document, window, cx);
             let rejected_preview = cx.new(|preview_cx| {
                 NativePreview::new(Arc::new(Default::default()), umark_light(), preview_cx)
             });
@@ -1893,6 +2425,7 @@ mod tests {
                     &descriptor,
                     rejected_document,
                     rejected_editor,
+                    rejected_rich,
                     rejected_preview,
                     rejected_persistence,
                     cx,
@@ -1928,6 +2461,7 @@ mod tests {
             let new_editor = cx.new(|editor_cx| {
                 SourceEditor::new(new_editor_document, umark_light(), window, editor_cx)
             });
+            let new_rich = pending_rich(&new_document, window, cx);
             let new_preview = cx.new(|preview_cx| {
                 NativePreview::new(Arc::new(Default::default()), umark_light(), preview_cx)
             });
@@ -1942,6 +2476,7 @@ mod tests {
                 &descriptor,
                 new_document.clone(),
                 new_editor,
+                new_rich,
                 new_preview,
                 new_persistence,
                 cx,
@@ -1956,6 +2491,7 @@ mod tests {
             assert_eq!(after.generation, before.generation);
             assert_ne!(after.document_entity, before.document_entity);
             assert_ne!(after.source_editor_entity, before.source_editor_entity);
+            assert_ne!(after.rich_editor_entity, before.rich_editor_entity);
             assert_ne!(after.preview_entity, before.preview_entity);
             assert_eq!(after.file_revision, Some(new_file_revision));
             assert_eq!(new_document.read(cx).materialize_text(), "new disk text");
@@ -2006,6 +2542,7 @@ mod tests {
             let candidate_editor = cx.new(|editor_cx| {
                 SourceEditor::new(candidate_editor_document, umark_light(), window, editor_cx)
             });
+            let candidate_rich = pending_rich(&candidate_document, window, cx);
             let candidate_preview = cx.new(|preview_cx| {
                 NativePreview::new(Arc::new(Default::default()), umark_light(), preview_cx)
             });
@@ -2019,6 +2556,7 @@ mod tests {
                 &non_ready_descriptor,
                 candidate_document,
                 candidate_editor,
+                candidate_rich,
                 candidate_preview,
                 candidate_persistence,
                 cx,
@@ -2047,6 +2585,7 @@ mod tests {
             let source_editor = cx.new(|editor_cx| {
                 SourceEditor::new(editor_document, umark_light(), window, editor_cx)
             });
+            let rich_editor = pending_rich(&document, window, cx);
             let preview = cx.new(|preview_cx| {
                 NativePreview::new(Arc::new(Default::default()), umark_light(), preview_cx)
             });
@@ -2061,6 +2600,7 @@ mod tests {
                 &descriptor,
                 document,
                 source_editor,
+                rich_editor,
                 preview,
                 persistence,
                 cx,
@@ -2078,11 +2618,15 @@ mod tests {
         });
 
         let before = harness.read_with(cx, |harness, app| observe_ready(&harness.session, app))?;
-        let (source_editor, preview) = harness.read_with(cx, |harness, _| {
+        let (source_editor, rich_editor, preview) = harness.read_with(cx, |harness, _| {
             let DocumentLoadState::Ready { session, .. } = &harness.session.load_state else {
                 panic!("identity harness must remain ready");
             };
-            (session.source_editor().clone(), session.preview().clone())
+            (
+                session.source_editor().clone(),
+                session.rich_editor().clone(),
+                session.preview().clone(),
+            )
         });
         let preview_before = preview.read_with(cx, |preview, _| preview.capture_scroll_position());
         source_editor.update(cx, |editor, cx| {
@@ -2101,16 +2645,29 @@ mod tests {
             source_editor.read_with(cx, |editor, _| editor.vertical_scroll_offset()),
             source_after_scroll
         );
+        let rich_scroll =
+            umark_rich_editor::RichScrollPosition::new(TextAnchor::after(Utf8Offset::new(0)), 12.0);
+        rich_editor.update(cx, |editor, cx| {
+            assert!(editor.restore_scroll_position(rich_scroll, cx));
+        });
+        assert_eq!(
+            rich_editor.read_with(cx, |editor, _| editor.capture_scroll_position()),
+            rich_scroll
+        );
 
         let macchiato = catppuccin_macchiato();
-        source_editor.update(cx, |editor, cx| {
-            editor.set_theme(macchiato.clone(), cx);
-        });
-        preview.update(cx, |preview, cx| {
-            preview.set_theme(macchiato.clone(), cx);
+        harness.update(cx, |harness, cx| {
+            let DocumentLoadState::Ready { session, .. } = &mut harness.session.load_state else {
+                panic!("identity harness must remain ready");
+            };
+            assert!(session.set_theme(macchiato.clone(), cx));
         });
         assert_eq!(
             source_editor.read_with(cx, |editor, _| editor.resolved_theme_id().clone()),
+            macchiato.id.clone()
+        );
+        assert_eq!(
+            rich_editor.read_with(cx, |editor, _| editor.resolved_theme_id().clone()),
             macchiato.id.clone()
         );
         assert_eq!(
@@ -2130,7 +2687,7 @@ mod tests {
         harness.update(cx, |harness, _| {
             assert!(harness.session.set_view_mode(DocumentViewMode::Split));
             assert!(harness.session.set_split_ratio(0.68));
-            assert!(harness.session.set_view_mode(DocumentViewMode::Source));
+            assert!(harness.session.set_view_mode(DocumentViewMode::Edit));
         });
         let after_source = harness.read_with(cx, |harness, app| {
             assert_eq!(harness.session.split_ratio().get(), 0.68);
@@ -2142,7 +2699,7 @@ mod tests {
         assert_eq!(before, after_source);
         assert_eq!(
             harness.read_with(cx, |harness, _| harness.session.view_mode()),
-            DocumentViewMode::Source
+            DocumentViewMode::Edit
         );
         Ok(())
     }

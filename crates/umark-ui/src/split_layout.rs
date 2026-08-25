@@ -1,4 +1,4 @@
-//! Pure Source/Preview split-layout planning.
+//! Pure Edit/Preview/Split layout planning.
 //!
 //! The planner owns no GPUI entity and never rewrites a tab's requested mode.
 //! A narrow window may temporarily present Source while retaining Split as the
@@ -50,7 +50,9 @@ impl SplitRatio {
 /// Effective central presentation for one frame.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum EffectiveDocumentLayout {
-    /// Render only the existing Source entity.
+    /// Render only the existing Rich Edit entity.
+    Edit,
+    /// Render only the existing Source entity as a narrow Split fallback.
     Source,
     /// Render only the existing Preview entity.
     Preview,
@@ -74,7 +76,7 @@ pub fn resolve_document_layout(
     source_focused: bool,
 ) -> EffectiveDocumentLayout {
     match requested {
-        DocumentViewMode::Source => EffectiveDocumentLayout::Source,
+        DocumentViewMode::Edit => EffectiveDocumentLayout::Edit,
         DocumentViewMode::Preview => EffectiveDocumentLayout::Preview,
         DocumentViewMode::Split => {
             let center_width = if center_width.is_finite() {
@@ -145,12 +147,12 @@ mod tests {
     fn single_surface_modes_ignore_split_geometry() {
         assert_eq!(
             resolve_document_layout(
-                DocumentViewMode::Source,
+                DocumentViewMode::Edit,
                 SplitRatio::default(),
                 f32::NAN,
                 false,
             ),
-            EffectiveDocumentLayout::Source
+            EffectiveDocumentLayout::Edit
         );
         assert_eq!(
             resolve_document_layout(DocumentViewMode::Preview, SplitRatio::default(), 0.0, true,),

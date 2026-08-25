@@ -9,14 +9,15 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use gpui::{
-    App, Bounds, ContentMask, Context, CursorStyle, Element, ElementId, ElementInputHandler,
-    Entity, FocusHandle, Focusable, GlobalElementId, InspectorElementId, IntoElement, LayoutId,
-    MouseButton, PaintQuad, Pixels, Render, RenderImage, ScrollWheelEvent, Style, Subscription,
-    TextAlign, TextRun, Window, div, fill, point, prelude::*, px, relative, size,
+    App, AppContext, Bounds, ContentMask, Context, CursorStyle, Element, ElementId,
+    ElementInputHandler, Entity, FocusHandle, Focusable, GlobalElementId, InspectorElementId,
+    IntoElement, LayoutId, MouseButton, PaintQuad, Pixels, Render, RenderImage, ScrollWheelEvent,
+    Style, Subscription, TextAlign, TextRun, Window, div, fill, point, prelude::*, px, relative,
+    size,
 };
 use umark_document::{
-    AnchorBias, DocumentBuffer, DocumentRevision, EditKind, HistoryDirection, Selection,
-    SourceSpan, TextAnchor, Utf8Offset,
+    AnchorBias, DocumentBuffer, DocumentRevision, DocumentSnapshot, EditKind, HistoryDirection,
+    Selection, SourceSpan, TextAnchor, Utf8Offset,
 };
 use umark_markdown::ParsedDocument;
 use umark_theme::{ThemeId, UmarkTheme};
@@ -61,6 +62,59 @@ pub enum RichEditorError {
     FormattingRejected(crate::formatting::FormattingIssue),
     /// Pure block planning could not prove an exact source-preserving edit.
     BlockPlanRejected(crate::input_rules::BlockPlanIssue),
+}
+
+/// Renderer-neutral Rich Editor position used for persistence and mode changes.
+///
+/// The canonical source anchor, rather than a parser node or Rope position,
+/// remains stable across accepted parse generations. The finite non-negative
+/// logical-pixel offset retains the viewport's position within that source
+/// block. Restoration validates both fields against the current document and
+/// projection without materializing Markdown text.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RichScrollPosition {
+    source_anchor: TextAnchor,
+    offset_within_block: f32,
+}
+
+impl RichScrollPosition {
+    /// Creates a source-anchored renderer-neutral scroll position.
+    ///
+    /// Validation is deferred to [`RichEditor::restore_scroll_position`]
+    /// because persisted values are untrusted input.
+    #[must_use]
+    pub const fn new(source_anchor: TextAnchor, offset_within_block: f32) -> Self {
+        Self {
+            source_anchor,
+            offset_within_block,
+        }
+    }
+
+    /// Canonical source anchor at the top-visible Rich block.
+    #[must_use]
+    pub const fn source_anchor(self) -> TextAnchor {
+        self.source_anchor
+    }
+
+    /// Logical-pixel offset below the anchored block's top.
+    #[must_use]
+    pub const fn offset_within_block(self) -> f32 {
+        self.offset_within_block
+    }
+}
+
+impl Default for RichScrollPosition {
+    fn default() -> Self {
+        Self::new(TextAnchor::after(Utf8Offset::new(0)), 0.0)
+    }
+}
+
+fn clamp_anchor_to_snapshot(snapshot: &DocumentSnapshot, anchor: TextAnchor) -> TextAnchor {
+    let mut value = anchor.offset.get().min(snapshot.len_bytes());
+    while snapshot.utf8_to_char(Utf8Offset::new(value)).is_err() && value > 0 {
+        value -= 1;
+    }
+    TextAnchor::new(Utf8Offset::new(value), anchor.bias)
 }
 
 impl core::fmt::Display for RichEditorError {
@@ -151,6 +205,7 @@ pub struct RichEditor {
     preferred_vertical_x: Option<Pixels>,
     image_resources: crate::image_resource::RichImageResourceStore,
     image_requests_deferred: bool,
+    pending_scroll_restore: Option<RichScrollPosition>,
     _subscriptions: [Subscription; 2],
 }
 
@@ -213,6 +268,7 @@ impl RichEditor {
             preferred_vertical_x: None,
             image_resources: crate::image_resource::RichImageResourceStore::default(),
             image_requests_deferred: false,
+            pending_scroll_restore: None,
             _subscriptions: [focus_subscription, blur_subscription],
         }
     }
@@ -276,6 +332,7 @@ impl RichEditor {
         {
             return Ok(false);
         }
+        let scroll_before = self.capture_scroll_position();
         let scroll_anchor = self.projection.as_ref().and_then(|current| {
             let top_block = self
                 .state
@@ -339,6 +396,9 @@ impl RichEditor {
         {
             self.state.scroll_y = gpui::px(top.max(0.0));
         }
+        if let Some(pending) = self.pending_scroll_restore.take() {
+            let _ = self.apply_validated_scroll_position(pending);
+        }
         self.state.layout_revision = revision;
         self.state.clear_error();
         if let Some(projection) = self.projection.as_ref()
@@ -347,6 +407,9 @@ impl RichEditor {
             self.state.record_error("rich image resource prune", error);
         }
         self.image_requests_deferred = true;
+        if self.capture_scroll_position() != scroll_before {
+            cx.emit(RichEditorEvent::ScrollPositionChanged);
+        }
         cx.emit(RichEditorEvent::ProjectionChanged { revision });
         cx.notify();
         Ok(true)
@@ -524,6 +587,207 @@ impl RichEditor {
     #[must_use]
     pub const fn selection(&self) -> Selection {
         self.state.selection
+    }
+
+    /// Captures a source-anchored scroll position without materializing text.
+    ///
+    /// A restore queued before the first accepted parse is returned verbatim.
+    /// Otherwise the variable-height viewport index supplies the top block and
+    /// its within-block offset in logarithmic time.
+    #[must_use]
+    pub fn capture_scroll_position(&self) -> RichScrollPosition {
+        if let Some(pending) = self.pending_scroll_restore {
+            return pending;
+        }
+        let scroll_y = f32::from(self.state.scroll_y);
+        let Some(projection) = self.projection.as_ref() else {
+            return RichScrollPosition::new(self.state.selection.head, 0.0);
+        };
+        let Some(block_index) = self.state.block_viewport.block_at_y(scroll_y) else {
+            return RichScrollPosition::new(self.state.selection.head, 0.0);
+        };
+        let Some(block) = projection.block(block_index) else {
+            return RichScrollPosition::new(self.state.selection.head, 0.0);
+        };
+        let top = self
+            .state
+            .block_viewport
+            .block_top(block_index)
+            .unwrap_or(0.0);
+        RichScrollPosition::new(block.source_anchor, (scroll_y - top).max(0.0))
+    }
+
+    /// Restores one persisted source-anchored position without moving focus.
+    ///
+    /// Non-finite offsets, out-of-bounds anchors, and non-UTF-8 boundaries are
+    /// rejected without mutation. A valid request made before the matching
+    /// projection arrives remains pending and is applied by
+    /// [`Self::set_parsed_document`].
+    pub fn restore_scroll_position(
+        &mut self,
+        position: RichScrollPosition,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !position.offset_within_block.is_finite()
+            || position.offset_within_block.is_sign_negative()
+            || self
+                .document
+                .read(cx)
+                .utf8_to_char(position.source_anchor.offset)
+                .is_err()
+        {
+            self.state.record_error(
+                "scroll restore",
+                "source anchor must be an exact document boundary and offset must be finite and non-negative",
+            );
+            cx.notify();
+            return false;
+        }
+        if self.capture_scroll_position() == position {
+            return false;
+        }
+        if self.projection.is_none() {
+            self.pending_scroll_restore = Some(position);
+        } else {
+            let _ = self.apply_validated_scroll_position(position);
+        }
+        self.state.layouts.clear();
+        self.state.caret_bounds = None;
+        cx.emit(RichEditorEvent::ScrollPositionChanged);
+        cx.notify();
+        true
+    }
+
+    /// Invalidates parse-derived state after another view committed a revision.
+    ///
+    /// The editor and shared document entities remain unchanged. Selection and
+    /// source-anchored scroll state are retained at exact UTF-8 boundaries,
+    /// while stale projection geometry fails closed until the shell supplies a
+    /// matching accepted parse.
+    pub fn sync_with_external_revision(&mut self, cx: &mut Context<Self>) {
+        let position = self.clamp_scroll_position_to_document(self.capture_scroll_position(), cx);
+        let selection = self.clamp_selection_to_document(self.state.selection, cx);
+        self.invalidate_projection_for_external_change(selection, position, cx);
+    }
+
+    /// Rebinds derived state after an external file reload on the same entity.
+    ///
+    /// The caller captures `scroll_before` before mutating the shared document.
+    /// The document core supplies `selection`; both are clamped to exact UTF-8
+    /// boundaries in the newly loaded content. No text or second buffer is
+    /// copied by this operation.
+    pub fn sync_after_document_reload(
+        &mut self,
+        selection: Selection,
+        scroll_before: RichScrollPosition,
+        cx: &mut Context<Self>,
+    ) {
+        let selection = self.clamp_selection_to_document(selection, cx);
+        let position = self.clamp_scroll_position_to_document(scroll_before, cx);
+        self.invalidate_projection_for_external_change(selection, position, cx);
+        self.image_resources.clear();
+        self.image_requests_deferred = true;
+    }
+
+    fn apply_validated_scroll_position(&mut self, position: RichScrollPosition) -> bool {
+        let Some(projection) = self.projection.as_ref() else {
+            self.pending_scroll_restore = Some(position);
+            return false;
+        };
+        let Some(block_index) = projection.block_for_source(position.source_anchor.offset) else {
+            self.pending_scroll_restore = Some(position);
+            return false;
+        };
+        let Some(top) = self.state.block_viewport.block_top(block_index) else {
+            self.pending_scroll_restore = Some(position);
+            return false;
+        };
+        let target_is_mounted = self
+            .state
+            .layouts
+            .iter()
+            .any(|layout| layout.block_index == block_index);
+        if !target_is_mounted {
+            let next = top.max(0.0);
+            let changed = next != f32::from(self.state.scroll_y);
+            self.state.scroll_y = px(next);
+            self.pending_scroll_restore = Some(position);
+            return changed;
+        }
+        let within = self
+            .state
+            .block_viewport
+            .block_height(block_index)
+            .map_or(position.offset_within_block, |height| {
+                position.offset_within_block.min(height.max(0.0))
+            });
+        let next = (top + within)
+            .max(0.0)
+            .min(self.state.block_viewport.total_height().max(0.0));
+        let changed = next != f32::from(self.state.scroll_y);
+        self.state.scroll_y = px(next);
+        self.pending_scroll_restore = None;
+        changed
+    }
+
+    fn clamp_selection_to_document(&self, selection: Selection, cx: &impl AppContext) -> Selection {
+        let document = self
+            .document
+            .read_with(cx, |document, _| document.snapshot());
+        Selection::new(
+            clamp_anchor_to_snapshot(&document, selection.anchor),
+            clamp_anchor_to_snapshot(&document, selection.head),
+        )
+    }
+
+    fn clamp_scroll_position_to_document(
+        &self,
+        position: RichScrollPosition,
+        cx: &impl AppContext,
+    ) -> RichScrollPosition {
+        let document = self
+            .document
+            .read_with(cx, |document, _| document.snapshot());
+        RichScrollPosition::new(
+            clamp_anchor_to_snapshot(&document, position.source_anchor),
+            if position.offset_within_block.is_finite() {
+                position.offset_within_block.max(0.0)
+            } else {
+                0.0
+            },
+        )
+    }
+
+    fn invalidate_projection_for_external_change(
+        &mut self,
+        selection: Selection,
+        position: RichScrollPosition,
+        cx: &mut Context<Self>,
+    ) {
+        let revision = self.document.read(cx).revision();
+        let selection_changed = self.state.selection != selection;
+        self.parsed = None;
+        self.projection = None;
+        self.pending_composition_template = None;
+        self.block_input_origin = None;
+        self.pending_block_input = None;
+        self.preferred_vertical_x = None;
+        self.state.selection = selection;
+        self.state.pending_reparse = true;
+        let pending_inline_format_cleared = self.state.pending_inline_format.take().is_some();
+        self.state.layout_revision = revision;
+        self.state.reveal_span = None;
+        self.state.reset_blocks(0);
+        self.pending_scroll_restore = Some(position);
+        self.image_requests_deferred = true;
+        if selection_changed {
+            cx.emit(RichEditorEvent::SelectionChanged { selection });
+        }
+        if pending_inline_format_cleared {
+            cx.emit(RichEditorEvent::PendingInlineFormatChanged { state: None });
+        }
+        cx.emit(RichEditorEvent::ScrollPositionChanged);
+        cx.notify();
     }
 
     /// Current collapsed-caret inline formatting state.
@@ -983,7 +1247,11 @@ impl RichEditor {
             && let Some(block) = projection.block_for_source(source_span.start())
             && let Some(top) = self.state.block_viewport.block_top(block)
         {
-            self.state.scroll_y = gpui::px(top.max(0.0));
+            let requested = gpui::px(top.max(0.0));
+            if self.state.scroll_y != requested {
+                self.state.scroll_y = requested;
+                cx.emit(RichEditorEvent::ScrollPositionChanged);
+            }
         }
         cx.notify();
         true
@@ -3489,6 +3757,7 @@ impl RichEditor {
             self.state.scroll_y = px(clamped);
             self.state.layouts.clear();
             self.state.caret_bounds = None;
+            cx.emit(RichEditorEvent::ScrollPositionChanged);
             cx.notify();
         }
     }
@@ -3859,6 +4128,7 @@ impl Element for RichEditorElement {
             }
         }
         self.editor.update(cx, |editor, editor_cx| {
+            let scroll_y_before = editor.state.scroll_y;
             let previous_width = editor
                 .state
                 .viewport_bounds
@@ -3925,6 +4195,9 @@ impl Element for RichEditorElement {
             {
                 editor.state.scroll_y = px(top + within.min(height));
             }
+            if let Some(pending) = editor.pending_scroll_restore {
+                let _ = editor.apply_validated_scroll_position(pending);
+            }
             let mut failure_changed = false;
             if let Some(error) = failure {
                 let message = format!("rich layout: {error}");
@@ -3936,6 +4209,9 @@ impl Element for RichEditorElement {
             if width_changed || measurement_changed || failure_changed || structured_scroll_changed
             {
                 editor_cx.notify();
+            }
+            if editor.state.scroll_y != scroll_y_before {
+                editor_cx.emit(RichEditorEvent::ScrollPositionChanged);
             }
         });
 

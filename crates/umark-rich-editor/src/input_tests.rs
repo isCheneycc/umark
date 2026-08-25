@@ -1,10 +1,11 @@
 use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{AppContext as _, TestAppContext};
 use umark_document::{
-    AnchorBias, DocumentBuffer, DocumentMetadata, EditKind, HistoryDirection, LineEnding,
-    Selection, SourceSpan, TextAnchor, TextEncoding, Utf8Bom, Utf8Offset,
+    AnchorBias, DocumentBuffer, DocumentMetadata, EditKind, EditTransaction, HistoryDirection,
+    LineEnding, Selection, SourceSpan, TextAnchor, TextEdit, TextEncoding, Utf8Bom, Utf8Offset,
 };
 use umark_markdown::{MarkdownOptions, ParsedDocument, parse_snapshot};
 
@@ -446,6 +447,145 @@ fn code_language_badge_inset_is_used_for_ime_candidate_geometry(cx: &mut TestApp
         candidate.origin.y >= gpui::px(24.0),
         "language badge header must move candidate below chrome: {candidate:?}"
     );
+}
+
+#[gpui::test]
+fn source_anchored_scroll_restores_before_and_after_first_parse(cx: &mut TestAppContext) {
+    let source = "first\n\nsecond 😀\n\nthird\n";
+    let second = source
+        .find("second")
+        .unwrap_or_else(|| panic!("test second paragraph"));
+    let requested =
+        crate::RichScrollPosition::new(TextAnchor::after(Utf8Offset::new(second)), 11.5);
+    let (editor, cx) = cx.add_window_view(|window, cx| {
+        let document = cx.new(|_| DocumentBuffer::from_text(source));
+        crate::editor::RichEditor::new_pending(document, umark_theme::umark_light(), window, cx)
+    });
+    let scroll_events = Rc::new(Cell::new(0_usize));
+    editor.update(cx, {
+        let scroll_events = Rc::clone(&scroll_events);
+        |_, cx| {
+            cx.subscribe(
+                &cx.entity(),
+                move |_, _, event: &crate::RichEditorEvent, _| {
+                    if matches!(event, crate::RichEditorEvent::ScrollPositionChanged) {
+                        scroll_events.set(scroll_events.get() + 1);
+                    }
+                },
+            )
+            .detach();
+        }
+    });
+
+    editor.update(cx, |editor, cx| {
+        assert!(editor.restore_scroll_position(requested, cx));
+        assert_eq!(editor.capture_scroll_position(), requested);
+        let parsed = Arc::new(parse(editor.document().read(cx)));
+        assert!(matches!(editor.set_parsed_document(parsed, cx), Ok(true)));
+    });
+    editor.read_with(cx, |editor, _| {
+        let restored = editor.capture_scroll_position();
+        assert_eq!(
+            restored.source_anchor().offset,
+            requested.source_anchor().offset
+        );
+        assert_eq!(
+            restored.offset_within_block(),
+            requested.offset_within_block()
+        );
+    });
+    assert!(scroll_events.get() >= 1);
+}
+
+#[gpui::test]
+fn invalid_rich_scroll_restore_is_rejected_without_mutation(cx: &mut TestAppContext) {
+    let (editor, cx) = cx.add_window_view(|window, cx| {
+        let document = cx.new(|_| DocumentBuffer::from_text("中😀"));
+        let parsed = Arc::new(parse(document.read(cx)));
+        match crate::editor::RichEditor::new(
+            document,
+            parsed,
+            umark_theme::umark_light(),
+            window,
+            cx,
+        ) {
+            Ok(editor) => editor,
+            Err(error) => panic!("test rich editor: {error}"),
+        }
+    });
+    let before = editor.read_with(cx, |editor, _| editor.capture_scroll_position());
+    editor.update(cx, |editor, cx| {
+        assert!(!editor.restore_scroll_position(
+            crate::RichScrollPosition::new(TextAnchor::after(Utf8Offset::new(1)), 4.0),
+            cx,
+        ));
+        assert!(!editor.restore_scroll_position(
+            crate::RichScrollPosition::new(TextAnchor::after(Utf8Offset::new(0)), f32::NAN),
+            cx,
+        ));
+    });
+    assert_eq!(
+        editor.read_with(cx, |editor, _| editor.capture_scroll_position()),
+        before
+    );
+}
+
+#[gpui::test]
+fn external_revision_invalidates_projection_but_rich_own_edit_keeps_optimistic_state(
+    cx: &mut TestAppContext,
+) {
+    let (editor, cx) = cx.add_window_view(|window, cx| {
+        let document = cx.new(|_| DocumentBuffer::from_text("word"));
+        let parsed = Arc::new(parse(document.read(cx)));
+        match crate::editor::RichEditor::new(
+            document,
+            parsed,
+            umark_theme::umark_light(),
+            window,
+            cx,
+        ) {
+            Ok(editor) => editor,
+            Err(error) => panic!("test rich editor: {error}"),
+        }
+    });
+
+    editor.update(cx, |editor, cx| {
+        let visual_end = editor
+            .projection()
+            .map_or(0, |projection| projection.visual_index().len_utf16().get());
+        editor.replace_committed(Some(visual_end..visual_end), "!", cx);
+        let revision = editor.document().read(cx).revision();
+        assert_eq!(
+            editor.projection().map(crate::RichProjection::revision),
+            Some(revision)
+        );
+    });
+
+    let document = editor.read_with(cx, |editor, _| editor.document().clone());
+    document.update(cx, |document, _| {
+        let revision = document.revision();
+        let end = document.len_bytes();
+        let transaction = EditTransaction::try_new(
+            [TextEdit::new(
+                SourceSpan::empty_at(Utf8Offset::new(end)),
+                "?",
+            )],
+            collapsed(end),
+            collapsed(end + 1),
+            EditKind::Source,
+            revision,
+        )
+        .unwrap_or_else(|error| panic!("external transaction: {error}"));
+        document
+            .apply_transaction(transaction)
+            .unwrap_or_else(|error| panic!("external mutation: {error}"));
+    });
+    editor.update(cx, |editor, cx| editor.sync_with_external_revision(cx));
+    editor.read_with(cx, |editor, cx| {
+        assert!(editor.projection().is_none());
+        assert!(editor.parsed_document().is_none());
+        assert_eq!(editor.document().read(cx).materialize_text(), "word!?");
+    });
 }
 
 #[test]

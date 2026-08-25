@@ -9,7 +9,9 @@ sessions, and Crash Recovery. Step 10C adds generation-checked native file
 observation, exact external-state confirmation, and same-entity reload. Step
 10D adds Source/Preview Split over those same entities. Step 10E adds controlled
 Workspace creation and path operations, public macOS Trash/Finder integration,
-and relative Markdown document navigation.
+and relative Markdown document navigation. Step 11D adds one persistent Rich
+Editor to each Ready session and makes it the formal Edit surface without
+changing Workspace, persistence, watcher, or document ownership.
 
 ## Ownership and data flow
 
@@ -31,7 +33,8 @@ umark-ui background preparation
                   v
           one Entity<DocumentBuffer>
                   |
-                  +--> one editable SourceEditor
+                  +--> one RichEditor ----------- Edit
+                  +--> one SourceEditor --------- Split left
                   |
                   v
           committed DocumentSnapshot
@@ -45,6 +48,7 @@ umark-ui background preparation
                   v
           one accepted ParsedDocument
                   |
+                  +--> existing RichEditor
                   +--> existing NativePreview
                   `--> virtualized Outline
 
@@ -177,7 +181,8 @@ selected path
   -> background load_utf8_file_blocking
   -> generation acceptance on the main context
   -> one Entity<DocumentBuffer>
-  -> SourceEditor over that same Entity
+  -> RichEditor and SourceEditor over that same Entity
+  -> persistent NativePreview
   -> Ready
 ```
 
@@ -199,20 +204,21 @@ during load, and the 64 MiB physical-file limit become typed, user-readable
 error-tab states. A failure in one tab does not block another tab. Retry uses a
 new load generation.
 
-A Ready session contains exactly one `Entity<DocumentBuffer>`. Its
-`SourceEditor` receives that same entity, and the session invariant checks the
-entity identity before accepting Ready state. Step 9C extends that same UI
-session with one analysis owner and one persistent Native Preview. Step 10A
-adds renderer-neutral persistence identity and the loaded file revision; it
-does not add text ownership. Tab switching, theme/mode changes, save, Save As,
-sidebar changes, accepted reparses, and tree refreshes retain all entities; no
-second Rope, source text copy, or Undo stack is created.
+A Ready session contains exactly one `Entity<DocumentBuffer>`. Its Rich and
+Source editors receive that same entity, and the session invariant checks both
+identities before accepting Ready state. The session also retains one analysis
+owner and one persistent Native Preview. Persistence identity and loaded file
+revision do not add text ownership. Tab switching, Edit/Preview/Split changes,
+theme, save, Save As, sidebar changes, accepted reparses, and tree refreshes
+retain all entities; no second Rope, source text copy, Rich AST, or Undo stack
+is created.
 
 Step 10C extends the same invariant to external reload. Freshly loaded bytes
 are adopted by `DocumentBuffer::reload_from_loaded_document` inside the
-existing entity. Source Editor and Native Preview entities remain, while their
-identity-bound caches/analysis are reset and repopulated from the new committed
-snapshot. The tab and Recovery session identities also remain unchanged.
+existing entity. Rich Editor, Source Editor, and Native Preview entities
+remain, while identity-bound caches/analysis are reset and repopulated from
+the new committed snapshot. The tab and Recovery session identities also
+remain unchanged.
 
 ## Editable real-file contract
 
@@ -221,7 +227,7 @@ session remains read-only until the application bootstrap has installed the
 cancellable macOS termination bridge, attached its application coordinator,
 validated the writable Recovery root, and obtained active native-watcher
 coverage for that file's current path. The Shell evaluates these as one
-compound gate; no individual success blindly sets the Source Editor editable.
+compound gate; no individual success blindly sets either editor editable.
 A permanent failure keeps Preview, Copy, Find, selection, and scrolling
 available but blocks real-file mutation with an explicit diagnostic. The
 formal mutation boundary then enables:
@@ -234,9 +240,9 @@ formal mutation boundary then enables:
 - committed change events that update dirty state and schedule the existing
   revision-aware analysis.
 
-The product wrapper is `DocumentSourceSurface`; it retains Find and does not
-own text. Centralized `SaveDocument` and `SaveDocumentAs` actions bind Cmd-S
-and Cmd-Shift-S once for both Source and Preview presentation.
+Rich Edit is the default product surface. Source remains available in Split
+and owns Find; neither renderer wrapper owns text. Centralized `SaveDocument`
+and `SaveDocumentAs` actions bind Cmd-S and Cmd-Shift-S once for every mode.
 
 Failed loads, unsupported encoding, oversized files, and explicit permission
 or read-only failures remain non-editable. Active composition blocks committed
@@ -245,12 +251,11 @@ navigation, links, Copy Code, and mode switching still cannot create a
 document transaction.
 
 Dirty, saving, save-failed, and conflict states have distinct restrained tab
-indicators. Cmd-S in Source or Preview captures `snapshot_for_save`, dispatches
-the exact candidate through the background atomic writer, and acknowledges
-only that candidate after an accepted ordinary success. Source remains
-editable; Preview remains a read-only view of the same document. The
-development Source Editor demo is still identified as development-only and is
-not a persisted file session.
+indicators. Cmd-S in Edit, Preview, or Split captures `snapshot_for_save`,
+dispatches the exact candidate through the background atomic writer, and
+acknowledges only that candidate after an accepted ordinary success. Rich and
+Source share the same editability gate; Preview remains read-only. Development
+Source/Rich demos remain development-only and are not persisted sessions.
 
 ## Tabs and central surfaces
 
@@ -273,19 +278,19 @@ Central surface selection is truthful:
 - no Workspace and no tab: Welcome with real Open File/Open Folder actions;
 - Workspace but no tab: select-a-Markdown-file empty state;
 - loading tab: restrained loading state;
-- ready Source-mode tab: formal editable Source Editor;
+- ready Edit-mode tab: formal source-driven Rich Editor;
 - ready Preview-mode tab with accepted analysis: native Preview;
+- ready Split-mode tab: existing Source Editor and Native Preview;
 - pending Preview without last-good content: restrained preparation state;
 - pending/failed Preview with last-good content: retained Preview plus an
   observable status/error and Retry;
 - failed tab: typed message, Retry, and Close;
-- development action: the pre-existing editable Source Editor demo.
+- development action: explicitly separate Source-only, Rich, and input demos.
 
 Closing the last tab returns to the appropriate Welcome or Workspace-empty
-surface without closing the application or discarding the tree. Source and
-Preview are enabled honestly for the active Ready session; Split remains
-disabled and no working WYSIWYG Edit is shown. Source is a temporary mode, not
-the future Edit surface.
+surface without closing the application or discarding the tree. Edit, Preview,
+and Split are enabled honestly for the active Ready session. Source-only has
+left ordinary product chrome and remains a Developer surface.
 
 Startup restore treats a user-mutated tab set as authoritative. It does not
 blindly append saved tabs after an Open/Close operation. If the user changes
@@ -301,13 +306,13 @@ When a real load becomes Ready, the UI obtains a committed snapshot from the
 session's sole document entity and asks `DocumentAnalysisSession` to prepare.
 Any new `ParseJob` runs on GPUI's background executor. Completion returns to
 the main context and must pass tab-exists, session, revision, generation,
-origin, and duplicate checks before it can update the existing Preview and
-Outline.
+origin, and duplicate checks before it can update Rich, Preview, or Outline.
 
-The accepted `ParsedDocument` is shared. Its `Arc<RenderDocument>` is installed
-with `NativePreview::set_document`; its existing Outline drives the right
-sidebar. Neither consumer parses Markdown. An accepted latest error remains
-visible and retains last-good Preview/Outline when present. A closed tab or
+The accepted `Arc<ParsedDocument>` is obtained once. The same Arc is installed
+into the existing Rich Editor, its `Arc<RenderDocument>` is installed with
+`NativePreview::set_document`, and its existing Outline drives the right
+sidebar. No consumer parses Markdown. An accepted latest error remains visible
+and retains last-good Rich/Preview/Outline when present. A closed tab or
 obsolete worker cannot resurrect a session or roll its accepted state back.
 
 The editable development demo listens to the formal Source Editor document-
@@ -317,10 +322,10 @@ snapshot/job creation; composition commit or cancel schedules the resulting
 committed revision. The input path never waits for parsing, and no Tokio
 runtime is introduced.
 
-Each tab retains Source/Preview mode, Preview scroll, Source selection,
-visible heading, and last accepted revision in memory. Step 9C does not add
-those derived/transient values to application state; restored tabs start in
-Source and analyze asynchronously after their normal Ready transition.
+Each tab retains Edit/Preview/Split mode, independent Source/Rich selections
+and scroll, Preview semantic scroll, Split focus/ratio, visible heading, and
+last accepted revision. Version 4 persists only the bounded presentation DTO;
+restored tabs default to Edit and analyze asynchronously after Ready.
 
 ## Outline integration
 
@@ -329,16 +334,16 @@ lightweight depth-first rows and uses a virtual list. Pending/error states
 retain last-good rows and show an honest status. Long headings use ellipsis
 and a tooltip; duplicate titles retain distinct parser-assigned identities.
 
-In Source mode, a row click uses the current Outline item's `SourceSpan` to
-move/reveal a collapsed selection and focus the existing editor. In
-Preview mode, the same item's `RenderNodeId` reveals the existing Preview.
-Clicking never changes mode or document revision.
+In Edit, a row click uses the current Outline item's `SourceSpan` to reveal and
+focus Rich. In Preview, the item's `RenderNodeId` reveals the existing Preview.
+In Split, accepted Source/Preview mappings are coordinated and explicit Rich
+fallback focuses Source. Clicking never changes the document revision.
 
-Source current-heading selection uses the active selection head and the
-analysis session's source-offset query. Preview current-heading selection uses
-a `VisibleHeadingChanged` event qualified by the generation that installed
-the current Render Document. Old events and non-active-session selection
-events are rejected.
+Rich and Source current-heading selection use their independent active
+selection heads and the analysis session's source-offset query. Preview uses a
+`VisibleHeadingChanged` event qualified by the generation that installed the
+current Render Document. Split uses its active pane, Source initially. Old
+events and non-active-session selection events are rejected.
 
 ## Preview side effects
 
@@ -471,11 +476,12 @@ reconciliation pause until path handoff completes.
 After success, the main context updates TabModel and UI descriptors,
 persistence/file-revision identity, path-only application state, Workspace
 selection/expansion, watcher probes/targets, and Recovery metadata. The same
-DocumentBuffer, Source Editor, Preview, analysis session, selection, dirty
-state, save point, and Undo stack remain. Rename/Move is not a document
-transaction. Path-sensitive Preview image requests and decoded resources are
-invalidated so an old-parent completion cannot repopulate the same Preview
-entity. One scanner refresh remains the only tree update authority.
+DocumentBuffer, Rich Editor, Source Editor, Preview, analysis session,
+independent selections, dirty state, save point, and Undo stack remain.
+Rename/Move is not a document transaction. Path-sensitive Preview and Rich
+image requests/decoded resources are invalidated so an old-parent completion
+cannot repopulate either existing renderer. One scanner refresh remains the
+only tree update authority.
 
 Tree and tab context menus expose only applicable operations and disable
 mutating choices while another operation/dialog owns the interaction. Tree
@@ -519,7 +525,8 @@ is accepted, then reveals the shared heading mapping in Source and Preview. A
 missing heading leaves the file open and emits a notice. Schemes,
 absolute/network paths, query semantics, non-Markdown targets, and missing
 targets are rejected with typed diagnostics. Relative image destinations stay
-on the existing bounded Preview resource lane.
+on the existing bounded local-resource lane, which both Preview and Rich
+request through the UI boundary.
 
 See `RELATIVE_MARKDOWN_LINKS.md` for the complete resolution and fragment
 policy.
@@ -576,12 +583,25 @@ handoff.
 
 See `FILE_EDITING_AND_MANUAL_SAVE.md` and ADR 023 for the exact flow.
 
-## Deliberate boundaries
+## Step 11D Rich integration and deliberate boundaries
 
-Step 10E still does not implement inode-based external rename tracking, a
-second realtime tree index, automatic link/image rewriting, tree drag, batch
-Rename, Git operations, cross-volume copy/remove, permanent Delete, WYSIWYG
-Edit, file associations, `.app` packaging, or DMG work. Preview remains native
-and uses no WebView; raw HTML and diagrams remain inert. Document text,
-Undo/Recovery payload, parse/render data, and clipboard content are not stored
-in application state. Step 11 owns Rich Editor and was not executed here.
+Step 11D makes Rich the default Edit surface while reusing every Workspace and
+file-lifecycle authority above. Rich commits produce ordinary document
+transactions; the existing dirty/save/Autosave/Recovery/watcher/conflict and
+termination coordinators require no second implementation. A Source commit in
+Split invalidates Rich against the shared revision; a Rich commit invalidates
+Source presentation without replacing either entity.
+
+Version 4 state retains independent Source/Rich selections, Rich source-anchor
+scroll, Source/Preview scroll, Edit/Preview/Split mode, Split focus/ratio, and
+Outline position. It contains no Markdown or Rich projection. Version 3 Source
+migrates explicitly to Edit; Preview and Split preserve their meanings.
+
+The current product still does not implement inode-based external rename
+tracking, a second realtime tree index, automatic link/image rewriting, tree
+drag, batch Rename, Git operations, cross-volume copy/remove, permanent Delete,
+Rich Table editing, attachment insertion/copying, file associations, `.app`
+packaging, or DMG work. Preview remains native and uses no WebView; raw HTML
+and diagrams remain inert. Document text, Undo/Recovery payload, parse/render/
+Rich projection data, images, and clipboard content are not stored in
+application state.

@@ -6,17 +6,31 @@
 //! Persistence remains owned by the document session and shell, not by this
 //! renderer-only wrapper.
 
+use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AppContext as _, ClickEvent, Context, Entity, Focusable as _, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Window, div, px,
+    AnyElement, AppContext as _, ClickEvent, Context, Entity, Focusable as _,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px,
 };
 use gpui_component::{
     ActiveTheme as _, StyledExt as _,
     button::Button,
     h_flex,
-    input::{Input, InputEvent, InputState},
+    input::{
+        Copy as InputCopy, Cut as InputCut, Input, InputEvent, InputState, Paste as InputPaste,
+        Redo as InputRedo, SelectAll as InputSelectAll, Undo as InputUndo,
+    },
     v_flex,
+};
+use umark_source_editor::actions::{
+    SourceEditorCopy, SourceEditorCut, SourceEditorFindNext, SourceEditorFindOpen,
+    SourceEditorFindPrevious, SourceEditorPaste, SourceEditorRedo, SourceEditorSelectAll,
+    SourceEditorUndo,
+};
+
+use crate::shell::{
+    MenuCopy, MenuCut, MenuFind, MenuFindNext, MenuFindPrevious, MenuPaste, MenuRedo,
+    MenuSelectAll, MenuUndo,
 };
 
 const SOURCE_MODE_LABEL: &str = "SOURCE";
@@ -127,14 +141,19 @@ impl Render for DocumentSourceSurface {
                             .child(SOURCE_MODE_LABEL),
                     )
                     .child(
-                        div()
-                            .flex_1()
-                            .border_1()
-                            .border_color(cx.theme().border)
-                            .rounded_md()
-                            .px_2()
-                            .py_1()
-                            .child(Input::new(&self.find_input)),
+                        div().flex_1().min_w_0().child(render_input_menu_adapter(
+                            self.find_input.clone(),
+                            div()
+                                .w_full()
+                                .border_1()
+                                .border_color(cx.theme().border)
+                                .rounded_md()
+                                .px_2()
+                                .py_1()
+                                .child(Input::new(&self.find_input))
+                                .into_any_element(),
+                            cx,
+                        )),
                     )
                     .child(
                         div()
@@ -162,7 +181,8 @@ impl Render for DocumentSourceSurface {
                             .on_click(cx.listener(Self::focus_editor_click)),
                     ),
             )
-            .child(
+            .child(render_source_editor_menu_adapter(
+                self.editor.clone(),
                 div()
                     .id("source-editor-container")
                     .key_context(umark_source_editor::KEY_CONTEXT)
@@ -170,9 +190,141 @@ impl Render for DocumentSourceSurface {
                     .flex_1()
                     .overflow_hidden()
                     .track_focus(&self.editor.read(cx).focus_handle(cx))
-                    .child(self.editor.clone()),
-            )
+                    .child(self.editor.clone())
+                    .into_any_element(),
+                cx,
+            ))
     }
+}
+
+/// Wraps only a Source Editor lane in application-menu action adapters.
+///
+/// Keeping this wrapper below the surface's find toolbar ensures that an
+/// `InputState` focus path never reaches document mutation listeners.
+pub(crate) fn render_source_editor_menu_adapter<T: 'static>(
+    editor: Entity<umark_source_editor::SourceEditor>,
+    child: AnyElement,
+    cx: &mut Context<T>,
+) -> AnyElement {
+    let (focus, read_only) = editor.read_with(cx, |editor, cx| {
+        (editor.focus_handle(cx), editor.is_read_only())
+    });
+    let undo_focus = focus.clone();
+    let redo_focus = focus.clone();
+    let cut_focus = focus.clone();
+    let copy_focus = focus.clone();
+    let paste_focus = focus.clone();
+    let select_all_focus = focus.clone();
+    let find_focus = focus.clone();
+    let find_next_focus = focus.clone();
+    let find_previous_focus = focus;
+    div()
+        .size_full()
+        .min_w_0()
+        .min_h_0()
+        .on_action(cx.listener(move |_, _: &MenuCopy, window, cx| {
+            if copy_focus.is_focused(window) {
+                copy_focus.dispatch_action(&SourceEditorCopy, window, cx);
+            }
+        }))
+        .on_action(cx.listener(move |_, _: &MenuSelectAll, window, cx| {
+            if select_all_focus.is_focused(window) {
+                select_all_focus.dispatch_action(&SourceEditorSelectAll, window, cx);
+            }
+        }))
+        .on_action(cx.listener(move |_, _: &MenuFind, window, cx| {
+            if find_focus.is_focused(window) {
+                find_focus.dispatch_action(&SourceEditorFindOpen, window, cx);
+            }
+        }))
+        .on_action(cx.listener(move |_, _: &MenuFindNext, window, cx| {
+            if find_next_focus.is_focused(window) {
+                find_next_focus.dispatch_action(&SourceEditorFindNext, window, cx);
+            }
+        }))
+        .on_action(cx.listener(move |_, _: &MenuFindPrevious, window, cx| {
+            if find_previous_focus.is_focused(window) {
+                find_previous_focus.dispatch_action(&SourceEditorFindPrevious, window, cx);
+            }
+        }))
+        .when(!read_only, |adapter| {
+            adapter
+                .on_action(cx.listener(move |_, _: &MenuUndo, window, cx| {
+                    if undo_focus.is_focused(window) {
+                        undo_focus.dispatch_action(&SourceEditorUndo, window, cx);
+                    }
+                }))
+                .on_action(cx.listener(move |_, _: &MenuRedo, window, cx| {
+                    if redo_focus.is_focused(window) {
+                        redo_focus.dispatch_action(&SourceEditorRedo, window, cx);
+                    }
+                }))
+                .on_action(cx.listener(move |_, _: &MenuCut, window, cx| {
+                    if cut_focus.is_focused(window) {
+                        cut_focus.dispatch_action(&SourceEditorCut, window, cx);
+                    }
+                }))
+                .on_action(cx.listener(move |_, _: &MenuPaste, window, cx| {
+                    if paste_focus.is_focused(window) {
+                        paste_focus.dispatch_action(&SourceEditorPaste, window, cx);
+                    }
+                }))
+        })
+        .child(child)
+        .into_any_element()
+}
+
+/// Wraps one component input in menu adapters scoped to that input's focus.
+///
+/// Input editing remains available even when the backing document is
+/// read-only; the wrapper cannot dispatch a Source or Rich mutation action.
+pub(crate) fn render_input_menu_adapter<T: 'static>(
+    input: Entity<InputState>,
+    child: AnyElement,
+    cx: &mut Context<T>,
+) -> AnyElement {
+    let focus = input.read(cx).focus_handle(cx);
+    let undo_focus = focus.clone();
+    let redo_focus = focus.clone();
+    let cut_focus = focus.clone();
+    let copy_focus = focus.clone();
+    let paste_focus = focus.clone();
+    let select_all_focus = focus;
+    div()
+        .size_full()
+        .min_w_0()
+        .on_action(cx.listener(move |_, _: &MenuUndo, window, cx| {
+            if undo_focus.is_focused(window) {
+                undo_focus.dispatch_action(&InputUndo, window, cx);
+            }
+        }))
+        .on_action(cx.listener(move |_, _: &MenuRedo, window, cx| {
+            if redo_focus.is_focused(window) {
+                redo_focus.dispatch_action(&InputRedo, window, cx);
+            }
+        }))
+        .on_action(cx.listener(move |_, _: &MenuCut, window, cx| {
+            if cut_focus.is_focused(window) {
+                cut_focus.dispatch_action(&InputCut, window, cx);
+            }
+        }))
+        .on_action(cx.listener(move |_, _: &MenuCopy, window, cx| {
+            if copy_focus.is_focused(window) {
+                copy_focus.dispatch_action(&InputCopy, window, cx);
+            }
+        }))
+        .on_action(cx.listener(move |_, _: &MenuPaste, window, cx| {
+            if paste_focus.is_focused(window) {
+                paste_focus.dispatch_action(&InputPaste, window, cx);
+            }
+        }))
+        .on_action(cx.listener(move |_, _: &MenuSelectAll, window, cx| {
+            if select_all_focus.is_focused(window) {
+                select_all_focus.dispatch_action(&InputSelectAll, window, cx);
+            }
+        }))
+        .child(child)
+        .into_any_element()
 }
 
 #[cfg(test)]

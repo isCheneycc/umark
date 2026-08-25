@@ -2,33 +2,40 @@
 
 ## Current milestone
 
-M0 — Step 11C: Block Markdown Editing and Safe Fallbacks — **implemented; full
-locked automated gate and FFI F1 passed; native/manual interaction evidence and
-the independent completion commit remain pending**
+M0 — Step 11D: Final Edit / Preview / Split Integration — **implemented and
+accepted by the locked automated gate; independent local completion commit is
+this change; native/manual interaction evidence pending**
 
 ## Outcome
 
-> **Step 11C adds parser-proven List, Task, Blockquote, closed Fenced Code,
-> Thematic, Table, Raw, and Image projection plus pure `Apply` / `NoOp` /
-> `RequiresSplit` block planners over the sole injected
-> `Entity<DocumentBuffer>`. Exact markers, CR/LF/CRLF, Unicode, selection, and
-> task/fence bytes remain source-owned; every applicable operation is one
-> checked transaction and one Undo unit. Input rules run only on a bounded
-> complete Paragraph prefix after ordinary or final IME commit. Uncertain
-> marker, subtree, indentation, fence, cross-block, giant-block, or semantic
-> evidence fails closed before mutation. Typed semantic regions are bounded,
-> touched-block proof is cleared, and unaffected source spans migrate through
-> the exact transaction anchor transform. Interactive shaping and code-hazard
-> proof share one 256 KiB ceiling. No second Rope, full Markdown copy, Rich AST
-> serializer, synchronous parse, filesystem/network access, or duplicate
-> history exists. The locked gate passes 57 Markdown, 245 Rich Editor, 37
-> Preview, 191 UI, and 1,092 total Workspace tests, plus Workspace check,
-> Rustfmt, all-target warning-denied Clippy, warning-denied Rustdoc, dependency
-> guards, and FFI F1. Native visual, Chinese IME,
-> candidate-window, pointer, Table, Image, and Split-reveal QA remain pending
-> manual verification. Step 11D product-mode integration remains absent.**
+> **Step 11D makes Rich Editor the formal Edit surface, retains Native Preview,
+> and keeps Split as Source Editor + Native Preview. Every Ready session owns
+> one `Entity<DocumentBuffer>` plus one persistent Rich, Source, and Preview
+> entity. One accepted `Arc<ParsedDocument>` fans out to Rich, Preview, and
+> Outline after revision/generation acceptance; stale work updates none of
+> them. Rich mutations reuse the established history, dirty/save point,
+> Save/Autosave/Recovery, watcher/conflict, termination, and file-operation
+> lifecycle. Application State Version 4 persists bounded independent
+> Source/Rich selections and scroll plus Preview scroll/Split state, with exact
+> V3 Source-to-Edit migration. Native menu actions use a focus-scoped adapter,
+> session-bound Rich link editing cannot target another tab, and relative Rich
+> images reuse the bounded background loader. No second Rope, full Markdown
+> copy, Rich AST serializer, parser, history, or persistence authority exists.
+> The accepted gate passes 57 Markdown, 248 Rich, 206 UI, and 1,110 complete
+> Workspace unit/integration tests plus one doctest, warning-denied
+> Clippy/Rustdoc, exact dependency guards, and FFI F1 on arm64/macOS minos
+> 14.0. Native visual, Chinese IME, candidate-window, mode, lifecycle, image,
+> 10 MiB interaction, and normal-close QA remains pending user manual
+> verification.**
 
 The prior milestone results remain accepted:
+
+- Step 11C provides exact parser-proven List/Task/Quote/Fenced Code editing,
+  bounded Table/Raw/Image/Thematic/diagram fallbacks, real structured GPUI
+  paint, and revision-checked local-image request/cache boundaries. Its full
+  locked gate passed 57 Markdown, 245 Rich, 37 Preview, 191 UI, 1,092 Workspace
+  tests, dependency guards, warning-denied checks, and FFI F1. Native/manual
+  evidence remains pending in `docs/STEP_11C_HANDOFF.md`.
 
 - Step 11B provides exact-source Bold, Italic, Strike, Inline Code, simple
   Link, pending formatting, IME-commit, and marker-free clipboard operations.
@@ -60,7 +67,7 @@ The prior milestone results remain accepted:
 > 35 interactive native/manual checks remain pending; no such result is claimed
 > by automated suites. Cross-volume
 > Move, link rewriting, tree drag, batch Rename, permanent Delete, Git operations,
-> and Step 11 Rich Editor remain absent.**
+> and the then-future Step 11 Rich Editor were outside that milestone.**
 
 - Step 10D provides truthful Source, Preview, and Split presentations over the
   same document/editor/Preview/analysis identities, checked 25%–75% ratios,
@@ -205,6 +212,8 @@ verification** per the handoff.
 
 ## Baseline and locked environment
 
+- Step 11D baseline: `4853e87977bfdf750e7b9c1509640b5a1288f063`.
+- Baseline subject: `feat(rich-editor): add block markdown editing and fallbacks`.
 - Step 11C baseline: `c7150ded526887fb54aebed6bb4e03767d18c09a`.
 - Baseline subject: `feat(rich-editor): add inline markdown formatting`.
 - Step 11B baseline: `c319cd72d5dbd1db90b69bab0e56d807c13e5a8c`.
@@ -275,6 +284,52 @@ verification** per the handoff.
 Release-sensitive builds continue to use the official rustup toolchain. The
 Homebrew Rust installation remains present but is not used to produce Umark
 release artifacts.
+
+## Step 11D final editor-mode integration
+
+`DocumentViewMode` now has exactly Edit, Preview, and Split. Edit mounts the
+persistent Rich Editor and is the default; Preview mounts the persistent Native
+Preview; Split remains persistent Source Editor + Native Preview. Raw Source is
+available only through the development surface. Mode, theme, tab, path, and
+same-entity reload changes do not reconstruct any document or renderer entity.
+
+Every Ready session validates that Rich and Source share its sole
+`Entity<DocumentBuffer>`. Rich/Source committed events enter the same document-
+change coordinator, so dirty/save point, manual Save, Autosave, Recovery,
+watcher/conflict, safe termination, and Rename/Move/Trash/Save As remain the
+accepted Step 10 authorities. Source and Rich invalidate only peer renderer
+caches after a shared revision change. Their histories are the one document
+history.
+
+After `DocumentAnalysisSession` accepts a completion, the Shell obtains one
+`Arc<ParsedDocument>`. The same Arc updates Rich, its shared Render Document
+updates Preview, and the same accepted analysis drives Outline. Stale/foreign/
+duplicate/closed completions update none of them. Composition marked text is
+not parsed; last-good Rich/Preview/Outline remains available on failure.
+
+Outline reveals/focuses Rich in Edit, Preview in Preview, and the exact Source
+fallback plus accepted Preview mapping in Split. Source and Rich retain
+independent directional selections. Version 4 state adds Rich selection and a
+source-stable Rich scroll anchor while retaining Source/Preview scroll, Split
+focus/ratio, and Outline Source position. Historical V3 Source maps strictly to
+Edit; Preview/Split preserve meaning; a missing V4 mode defaults to Edit.
+
+The native Edit menu uses a Shell-owned target adapter instead of routing every
+action to Source. Rich is the target in Edit and focused Source is the target
+in Split; Preview is non-mutating. Find deliberately reveals Source in Split.
+Rich link editing is session-bound, and file-backed relative images reuse the
+bounded Preview local-image loader without giving Rich filesystem/network
+authority. Path changes clear Rich request/cache state before re-request.
+
+The accepted Step 11D gate passes **57 Markdown**, **248 Rich Editor**, and
+**206 UI** tests. The complete Workspace run passes **1,110 unit/integration
+tests plus one doctest**, together with Workspace check, format, all-target
+Clippy with `-D warnings`, warning-denied Rustdoc, dependency guards, and FFI
+F1 on arm64/macOS minos 14.0. The native app built and launched, installed its
+termination bridge, validated Recovery storage, and opened the editing gate;
+normal window-close exit and full native UI/IME/lifecycle/visual QA remain
+**Needs user manual verification** because the raw Cargo process could not be
+addressed by the available bundle-ID-based UI controller.
 
 ## Step 11C block editing and fallback implementation
 
@@ -1184,6 +1239,31 @@ Step 11C adds no dependency, internal crate edge, ABI change, or release-target
 change. Its fresh isolated FFI rebuild returned exactly `F1`: staticlib and
 Swift Probe remain arm64, the Probe platform is macOS, and minos is 14.0.
 
+Step 11D adds no dependency, internal crate edge, ABI change, or release-target
+change. Its fresh isolated FFI rebuild returned exactly `F1`: the staticlib and
+Swift Probe are arm64, the Probe platform is macOS, and minos is 14.0.
+
+## Step 11D quality gate
+
+| Validation | Result |
+|---|---|
+| Focused `umark-rich-editor` suite | **248 passed, 0 failed** |
+| Focused `umark-markdown` suite | **57 passed, 0 failed** |
+| Focused `umark-ui` suite | **206 passed, 0 failed** |
+| Full Workspace tests | **1,110 unit/integration + 1 doctest passed, 0 failed** |
+| Workspace check / all-target Clippy `-D warnings` | **Passed** |
+| Rustfmt / `git diff --check` | **Passed** |
+| Entity identity / V4 migration / mode and outline integration | **Passed, including 10 MiB and stale-result gates** |
+| Warning-denied Rustdoc | **Passed** |
+| GPUI revision / exact crate graph | **Passed; locked revisions unchanged** |
+| FFI staticlib / Swift Probe | **F1; both arm64; Probe macOS minos 14.0** |
+| Native application launch | **Built/launched; termination and Recovery gates passed; normal close manual-pending** |
+| Native/manual Edit/Preview/Split scenarios | **Needs user manual verification** |
+
+Resolve the independent completion SHA after commit with
+`git log -1 --format=%H -- docs/STEP_11D_HANDOFF.md` and verify subject
+`feat(editor): complete edit preview and split modes`.
+
 ## Step 11C quality gate
 
 | Validation | Result |
@@ -1343,6 +1423,11 @@ Step 10C commit is checked out.
 
 ## Documentation
 
+- Final Rich product integration: `docs/RICH_EDITOR_INTEGRATION.md`.
+- Edit / Preview / Split contract: `docs/EDIT_PREVIEW_SPLIT_MODES.md`.
+- Final editor-mode integration architecture decision:
+  `docs/adr/032-final-editor-mode-integration.md`.
+- Step 11D handoff: `docs/STEP_11D_HANDOFF.md`.
 - Rich block-editing contract: `docs/RICH_EDITOR_BLOCK_EDITING.md`.
 - Rich fallback contract: `docs/RICH_EDITOR_FALLBACKS.md`.
 - Block-editing and fallback architecture decision:
@@ -1439,14 +1524,12 @@ Step 10C commit is checked out.
 
 ## Remaining scope boundary
 
-Step 11C locally implements conservative List, Task, Quote, closed Fenced Code,
-Thematic, Table, Raw, and Image projection/planning over the Step 11A/11B Rich
-Editor authority. It does not yet make Rich Editor the formal product Edit
-surface, connect product Rich/Preview/Source/Split modes, add Table cell
-editing, execute diagrams/HTML, or add image insertion/attachment operations.
-Step 11D is the next allowed scope after the independent Step 11C commit. Its
-formal product integration owns file-backed Rich image loading end to end; Step
-11C has already completed the request, decoded-cache, and actual paint boundary.
+Step 11D integrates formal Rich Edit, Native Preview, and Source/Preview Split
+over one Ready session and one document/history/lifecycle authority. It does
+not add Rich Table cell editing, execute diagrams/HTML, fetch remote images, or
+add image insertion/copying/attachment operations. Those resource operations
+remain Step 12 scope. Step 13 Quick Look and later packaging work were not
+executed.
 
 Workspace Restore V1 intentionally rejects non-UTF-8 paths during JSON
 serialization rather than writing lossy identity. Literal Dock-menu and full
@@ -1456,8 +1539,7 @@ Step 10C native watcher/conflict flows retain their recorded manual status.
 Earlier editor, parser, document, and disk limitations remain as recorded in
 their handoffs.
 
-**Steps 10A through 10E, Step 11A, and Step 11B have accepted independent
-commits. Step 11C is implemented and its full locked Workspace/FFI F1 gate is
-accepted in `docs/STEP_11C_HANDOFF.md`; native manual QA and the independent
-Step 11C commit remain pending. Step 11D must not begin until that commit is
-complete.**
+**Steps 10A through 10E and Steps 11A through 11C have accepted independent
+commits. Step 11D implementation is present; its final locked root-task gate,
+independent commit, and user-native QA remain pending. Step 12 and Step 13 have
+not started.**

@@ -69,4 +69,9 @@ pub enum RichEditorEvent {
     },
     /// The container should scroll the selection into view.
     RequestRevealSelection,
+    /// The renderer-neutral, source-anchored vertical scroll position changed.
+    ///
+    /// The event carries no GPUI geometry. Persistence callers capture the
+    /// current value through `RichEditor::capture_scroll_position`.
+    ScrollPositionChanged,
 }

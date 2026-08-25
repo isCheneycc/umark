@@ -14,7 +14,7 @@ use anyhow::{Context as _, Result};
 use gpui::{App, AppContext as _, Context, Entity, Task, WindowHandle};
 use gpui_component::Root;
 use umark_ui::{
-    application_state::PersistedApplicationStateV3,
+    application_state::PersistedApplicationStateV4,
     shell::{UmarkRoot, UmarkShellEvent},
 };
 
@@ -30,7 +30,7 @@ const APPLICATION_STATE_DEBOUNCE: Duration = Duration::from_millis(400);
 enum RestoreOutcome {
     Missing,
     Restored {
-        state: PersistedApplicationStateV3,
+        state: PersistedApplicationStateV4,
         canonical_bytes: Vec<u8>,
     },
     CorruptBackedUp {
@@ -584,7 +584,7 @@ fn load_restore_state_blocking(path: &Path) -> RestoreOutcome {
         }
     };
 
-    let state = match PersistedApplicationStateV3::from_json(&bytes) {
+    let state = match PersistedApplicationStateV4::from_json(&bytes) {
         Ok(state) => state,
         Err(error) => return backup_invalid_state(path, error.to_string()),
     };
@@ -621,7 +621,8 @@ mod tests {
 
     use umark_ui::application_state::{
         APPLICATION_STATE_VERSION, PersistedApplicationStateV1, PersistedApplicationStateV2,
-        PersistedApplicationStateV3, PersistedDocumentViewMode, PersistedDocumentViewState,
+        PersistedApplicationStateV3, PersistedApplicationStateV4, PersistedDocumentViewMode,
+        PersistedDocumentViewModeV3, PersistedDocumentViewState, PersistedDocumentViewStateV3,
         PersistedSplitRatio,
     };
 
@@ -756,7 +757,7 @@ mod tests {
     }
 
     #[test]
-    fn restore_loader_migrates_v1_to_canonical_v3_without_losing_paths()
+    fn restore_loader_migrates_v1_to_canonical_v4_without_losing_paths()
     -> Result<(), Box<dyn std::error::Error>> {
         let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
         let directory = std::env::temp_dir().join(format!(
@@ -779,11 +780,11 @@ mod tests {
                 assert_eq!(state.version, APPLICATION_STATE_VERSION);
                 assert_eq!(
                     state.autosave,
-                    PersistedApplicationStateV3::default().autosave
+                    PersistedApplicationStateV4::default().autosave
                 );
                 assert_eq!(state.workspace, legacy.workspace);
 
-                let canonical = PersistedApplicationStateV3::from_json(&canonical_bytes)?;
+                let canonical = PersistedApplicationStateV4::from_json(&canonical_bytes)?;
                 assert_eq!(canonical, state);
             }
             RestoreOutcome::Missing => panic!("legacy state unexpectedly disappeared"),
@@ -800,7 +801,7 @@ mod tests {
     }
 
     #[test]
-    fn restore_loader_migrates_v2_to_canonical_v3_without_losing_autosave_or_paths()
+    fn restore_loader_migrates_v2_to_canonical_v4_without_losing_autosave_or_paths()
     -> Result<(), Box<dyn std::error::Error>> {
         let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
         let directory = std::env::temp_dir().join(format!(
@@ -827,7 +828,7 @@ mod tests {
                 assert_eq!(state.workspace, legacy.workspace);
                 assert!(state.document_views.is_empty());
 
-                let canonical = PersistedApplicationStateV3::from_json(&canonical_bytes)?;
+                let canonical = PersistedApplicationStateV4::from_json(&canonical_bytes)?;
                 assert_eq!(canonical, state);
             }
             RestoreOutcome::Missing => panic!("legacy version-2 state unexpectedly disappeared"),
@@ -844,7 +845,7 @@ mod tests {
     }
 
     #[test]
-    fn restore_loader_preserves_canonical_version_three_document_views()
+    fn restore_loader_migrates_version_three_document_views_to_canonical_v4()
     -> Result<(), Box<dyn std::error::Error>> {
         let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
         let directory = std::env::temp_dir().join(format!(
@@ -857,10 +858,61 @@ mod tests {
         let mut state = PersistedApplicationStateV3::default();
         state.workspace.open_tabs = vec![document_path.clone()];
         state.workspace.active_tab = Some(document_path.clone());
-        state.document_views = vec![PersistedDocumentViewState {
-            mode: PersistedDocumentViewMode::Split,
+        state.document_views = vec![PersistedDocumentViewStateV3 {
+            mode: PersistedDocumentViewModeV3::Split,
             split_ratio: PersistedSplitRatio::try_new(0.625)?,
-            ..PersistedDocumentViewState::source_default(document_path)
+            ..PersistedDocumentViewStateV3::source_default(document_path)
+        }];
+        fs::write(&state_path, state.to_json_pretty()?)?;
+
+        match load_restore_state_blocking(&state_path) {
+            RestoreOutcome::Restored {
+                state: restored,
+                canonical_bytes,
+            } => {
+                assert_eq!(restored.version, APPLICATION_STATE_VERSION);
+                assert_eq!(restored.workspace, state.workspace);
+                assert_eq!(restored.document_views.len(), 1);
+                assert_eq!(
+                    restored.document_views[0].mode,
+                    PersistedDocumentViewMode::Split
+                );
+                assert_eq!(
+                    PersistedApplicationStateV4::from_json(&canonical_bytes)?,
+                    restored
+                );
+            }
+            RestoreOutcome::Missing => panic!("version-3 state unexpectedly disappeared"),
+            RestoreOutcome::CorruptBackedUp { reason, .. } => {
+                panic!("valid version-3 state was quarantined: {reason}")
+            }
+            RestoreOutcome::Failed(message) => {
+                panic!("valid version-3 state could not be restored: {message}")
+            }
+        }
+
+        fs::remove_dir_all(directory)?;
+        Ok(())
+    }
+
+    #[test]
+    fn restore_loader_preserves_canonical_version_four_document_views()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        let directory = std::env::temp_dir().join(format!(
+            "umark-application-state-v4-roundtrip-{}-{nonce}",
+            std::process::id()
+        ));
+        fs::create_dir(&directory)?;
+        let state_path = directory.join("state.json");
+        let document_path = PathBuf::from("/tmp/version-four-note.md");
+        let mut state = PersistedApplicationStateV4::default();
+        state.workspace.open_tabs = vec![document_path.clone()];
+        state.workspace.active_tab = Some(document_path.clone());
+        state.document_views = vec![PersistedDocumentViewState {
+            mode: PersistedDocumentViewMode::Edit,
+            split_ratio: PersistedSplitRatio::try_new(0.625)?,
+            ..PersistedDocumentViewState::edit_default(document_path)
         }];
         fs::write(&state_path, state.to_json_pretty()?)?;
 
@@ -871,16 +923,16 @@ mod tests {
             } => {
                 assert_eq!(restored, state);
                 assert_eq!(
-                    PersistedApplicationStateV3::from_json(&canonical_bytes)?,
+                    PersistedApplicationStateV4::from_json(&canonical_bytes)?,
                     state
                 );
             }
-            RestoreOutcome::Missing => panic!("version-3 state unexpectedly disappeared"),
+            RestoreOutcome::Missing => panic!("version-4 state unexpectedly disappeared"),
             RestoreOutcome::CorruptBackedUp { reason, .. } => {
-                panic!("valid version-3 state was quarantined: {reason}")
+                panic!("valid version-4 state was quarantined: {reason}")
             }
             RestoreOutcome::Failed(message) => {
-                panic!("valid version-3 state could not be restored: {message}")
+                panic!("valid version-4 state could not be restored: {message}")
             }
         }
 
