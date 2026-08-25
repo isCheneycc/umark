@@ -46,7 +46,7 @@ The authoritative direct **internal** dependency graph is:
 | `umark-rich-editor` | `umark-document`, `umark-markdown`, `umark-render-model`, `umark-theme` |
 | `umark-workspace` | `umark-assets`, `umark-document`, `umark-markdown`, `umark-render-model` |
 | `umark-ffi` | `umark-markdown`, `umark-render-html` |
-| `umark-ui` | `umark-document`, `umark-macos`, `umark-preview`, `umark-rich-editor`, `umark-source-editor`, `umark-theme`, `umark-workspace` |
+| `umark-ui` | `umark-assets`, `umark-document`, `umark-macos`, `umark-preview`, `umark-rich-editor`, `umark-source-editor`, `umark-theme`, `umark-workspace` |
 | `umark-app` | `umark-macos`, `umark-ui` |
 
 The graph can be read in topological layers:
@@ -134,6 +134,21 @@ the graph remains acyclic and the Workspace Core remains GPUI/AppKit-free.
 No Preview-to-Workspace edge, parser dependency, external package, GPUI
 revision, or topological layer changes. ADR 021 records the analysis-session
 ownership and acceptance protocol.
+
+## Step 12B amendment
+
+Step 12B adds the direct renderer-neutral edge:
+
+```text
+umark-ui -> umark-assets
+```
+
+The UI composition layer constructs attachment plans from public GPUI
+`ExternalPaths`/`ClipboardItem` values and schedules `AttachmentImportJob` on
+the background executor. Naming `umark-assets` only through the transitive
+Workspace edge would hide this real dependency. The edge remains from layer 3
+to layer 0 and introduces no cycle; Editors and Preview still do not depend on
+assets or Workspace.
 
 ## Alternatives rejected
 

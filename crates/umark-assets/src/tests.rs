@@ -332,3 +332,39 @@ fn content_hash_and_absolute_link_strategies_are_deterministic() {
     );
     assert!(outcome.markdown_destination().starts_with('/'));
 }
+
+#[test]
+fn encoded_clipboard_bytes_use_the_same_bounded_publish_lane_without_debugging_bytes() {
+    let scratch = ScratchDirectory::new("encoded-bytes");
+    let document = scratch.path().join("clipboard.md");
+    fs::write(&document, b"# clipboard\n")
+        .unwrap_or_else(|error| panic!("failed to write document: {error}"));
+    let request = AttachmentImportRequest::from_encoded_bytes(
+        b"public GPUI image bytes".to_vec(),
+        "pasted-image.TIFF",
+        document,
+    );
+    let debug = format!("{request:?}");
+    assert!(!debug.contains("112, 117, 98"));
+    assert!(debug.contains("byte_len"));
+    let plan = AttachmentImportPlan::try_new(request, AttachmentPolicy::default())
+        .unwrap_or_else(|error| panic!("encoded-byte plan failed: {error}"));
+    let mut outcome = AttachmentImportJob::new(plan)
+        .run_blocking()
+        .unwrap_or_else(|error| panic!("encoded-byte import failed: {error}"));
+    assert_eq!(
+        outcome.target_path().file_name(),
+        Some(std::ffi::OsStr::new("pasted-image.tiff"))
+    );
+    assert_eq!(
+        fs::read(outcome.target_path())
+            .unwrap_or_else(|error| panic!("failed to read encoded-byte target: {error}")),
+        b"public GPUI image bytes"
+    );
+    assert_eq!(
+        outcome
+            .finalize_after_markdown_commit_blocking()
+            .unwrap_or_else(|error| panic!("encoded-byte finalize failed: {error}")),
+        AttachmentMoveOutcome::NotMove
+    );
+}

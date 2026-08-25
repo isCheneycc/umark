@@ -33,6 +33,7 @@ use gpui_component::{
     tooltip::Tooltip,
     v_flex,
 };
+use umark_assets::{AttachmentImportRequest, AttachmentPolicy};
 use umark_document::{
     AnchorBias, DocumentBuffer, DocumentIdentity, DocumentRevision, FileIoError, FileRevision,
     LoadedDocument, RecoveryId, SavePrecondition, Selection, TextAnchor, Utf8Offset,
@@ -43,6 +44,7 @@ use umark_preview::{
 };
 use umark_rich_editor::actions::{RichCopy, RichCut, RichPaste, RichRedo, RichSelectAll, RichUndo};
 use umark_rich_editor::{LinkEditDescriptor, RichEditor, RichEditorEvent, RichScrollPosition};
+use umark_source_editor::actions::SourceEditorPaste;
 use umark_workspace::{
     AnalysisCompletionAcceptance, AutosaveAcceptance, AutosavePreferences, AutosaveTrigger,
     ConfirmedFileWatchState, DocumentAnalysisState, DocumentOutlineEntry,
@@ -88,13 +90,19 @@ use crate::{
         render_workspace_empty_document_surface, render_workspace_welcome_surface,
     },
     file_sidebar::{WorkspaceSidebarHandlers, render_workspace_file_sidebar},
+    image_import::{
+        ImageImportAcceptance, ImageImportBatchJob, ImageImportBatchResult, ImageImportCoordinator,
+        ImageImportObservedState, ImageImportOrigin, ImageImportTicket, ImageInsertionLane,
+        attachment_requests_from_clipboard, clipboard_contains_images, image_import_transaction,
+        is_image_path as is_attachment_image_path,
+    },
     mode_switcher::{ModeSwitcherHandlers, ModeSwitcherState},
     outline_sidebar::{OutlineSidebarStatus, render_outline_row, render_workspace_outline_sidebar},
     preview_integration::{
         LocalImageLoadAcceptance, LocalImageLoadCoordinator, LocalImageLoadPreparation,
         load_local_image_blocking, resolve_local_image_path_blocking,
     },
-    read_only_document_surface::DocumentSourceSurface,
+    read_only_document_surface::{DocumentSourceSurface, DocumentSourceSurfaceEvent},
     settings::{AutosaveSelectionHandler, ThemeSelectionHandler, render_settings_content},
     shell_layout::ShellLayout,
     shell_state::{AppShellState, ShellSurface, SystemAppearance, ThemePreference},
@@ -440,6 +448,7 @@ struct SplitResizeDrag {
 
 struct DocumentSessionSubscriptions {
     _source: Subscription,
+    _source_surface: Subscription,
     _rich: Subscription,
     preview: Option<Subscription>,
 }
@@ -1047,6 +1056,10 @@ pub struct UmarkRoot {
     scan_coordinator: Option<WorkspaceScanCoordinator>,
     load_coordinator: Option<DocumentLoadCoordinator>,
     image_load_coordinator: Option<LocalImageLoadCoordinator>,
+    image_import_coordinator: Option<ImageImportCoordinator>,
+    attachment_policy: AttachmentPolicy,
+    image_import_naming_generation: u64,
+    image_import_progress: HashMap<DocumentSessionId, (u64, usize)>,
     file_watch_service: Option<FileWatchService>,
     file_watch_coordinator: Option<FileWatchCoordinator>,
     file_watch_submitted_configuration: Option<FileWatchConfiguration>,
@@ -1229,6 +1242,16 @@ impl UmarkRoot {
             scan_coordinator,
             load_coordinator,
             image_load_coordinator,
+            image_import_coordinator: match ImageImportCoordinator::new() {
+                Ok(coordinator) => Some(coordinator),
+                Err(error) => {
+                    eprintln!("Umark shell: image import coordinator unavailable: {error:?}");
+                    None
+                }
+            },
+            attachment_policy: AttachmentPolicy::default(),
+            image_import_naming_generation: 0,
+            image_import_progress: HashMap::new(),
             file_watch_service: None,
             file_watch_coordinator: None,
             file_watch_submitted_configuration: None,
@@ -2147,12 +2170,21 @@ impl UmarkRoot {
         self.schedule_current_file_watch_probe(session_id, window, cx);
         let editor_for_subscription = editor.clone();
         let surface = cx.new(|cx| DocumentSourceSurface::new(editor, window, cx));
-        self.source_surfaces.insert(session_id, surface);
+        self.source_surfaces.insert(session_id, surface.clone());
         let source_subscription = cx.subscribe_in(
             &editor_for_subscription,
             window,
             move |this, _, event: &umark_source_editor::SourceEditorEvent, window, cx| {
                 this.handle_document_source_event(session_id, *event, window, cx);
+            },
+        );
+        let source_surface_subscription = cx.subscribe_in(
+            &surface,
+            window,
+            move |this, _, event: &DocumentSourceSurfaceEvent, window, cx| match event {
+                DocumentSourceSurfaceEvent::PasteRequested => {
+                    this.paste_images_or_dispatch_source(session_id, window, cx);
+                }
             },
         );
         let Some(rich_editor) = rich_editor else {
@@ -2173,6 +2205,7 @@ impl UmarkRoot {
             session_id,
             DocumentSessionSubscriptions {
                 _source: source_subscription,
+                _source_surface: source_surface_subscription,
                 _rich: rich_subscription,
                 preview: None,
             },
@@ -5657,12 +5690,21 @@ impl UmarkRoot {
                         self.refresh_file_watch_editing_gate(cx);
                         let editor_for_subscription = editor.clone();
                         let surface = cx.new(|cx| DocumentSourceSurface::new(editor, window, cx));
-                        self.source_surfaces.insert(session_id, surface);
+                        self.source_surfaces.insert(session_id, surface.clone());
                         let source_subscription = cx.subscribe_in(
                             &editor_for_subscription,
                             window,
                             move |this, _, event: &umark_source_editor::SourceEditorEvent, window, cx| {
                                 this.handle_document_source_event(session_id, *event, window, cx);
+                            },
+                        );
+                        let source_surface_subscription = cx.subscribe_in(
+                            &surface,
+                            window,
+                            move |this, _, event: &DocumentSourceSurfaceEvent, window, cx| match event {
+                                DocumentSourceSurfaceEvent::PasteRequested => {
+                                    this.paste_images_or_dispatch_source(session_id, window, cx);
+                                }
                             },
                         );
                         let rich_subscription = cx.subscribe_in(
@@ -5681,6 +5723,7 @@ impl UmarkRoot {
                             session_id,
                             DocumentSessionSubscriptions {
                                 _source: source_subscription,
+                                _source_surface: source_surface_subscription,
                                 _rich: rich_subscription,
                                 preview: None,
                             },
@@ -6954,6 +6997,7 @@ impl UmarkRoot {
             match origin {
                 DocumentEditOrigin::Source => session.sync_after_source_edit(cx),
                 DocumentEditOrigin::Rich => session.sync_after_rich_edit(cx),
+                DocumentEditOrigin::Attachment => {}
             }
             let dirty = session.synchronize_document_dirty(cx);
             let external_state = session.persistence().external_file_state();
@@ -7032,6 +7076,534 @@ impl UmarkRoot {
         }
         self.schedule_debounced_recovery(session_id, window, cx);
         self.schedule_initial_document_analysis(session_id, cx);
+    }
+
+    fn paste_images_or_dispatch_source(
+        &mut self,
+        session_id: DocumentSessionId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(clipboard) = cx.read_from_clipboard() else {
+            self.dispatch_source_paste(session_id, window, cx);
+            return;
+        };
+        if !clipboard_contains_images(&clipboard) {
+            self.dispatch_source_paste(session_id, window, cx);
+            return;
+        }
+        self.start_clipboard_image_import(session_id, clipboard, window, cx);
+    }
+
+    fn paste_images_or_dispatch_rich(
+        &mut self,
+        session_id: DocumentSessionId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(clipboard) = cx.read_from_clipboard() else {
+            self.dispatch_rich_paste(session_id, window, cx);
+            return;
+        };
+        if !clipboard_contains_images(&clipboard) {
+            self.dispatch_rich_paste(session_id, window, cx);
+            return;
+        }
+        self.start_clipboard_image_import(session_id, clipboard, window, cx);
+    }
+
+    fn dispatch_source_paste(
+        &self,
+        session_id: DocumentSessionId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(focus) =
+            self.sessions
+                .get(&session_id)
+                .and_then(|session| match &session.load_state {
+                    DocumentLoadState::Ready { session, .. } => {
+                        Some(session.source_editor().read(cx).focus_handle(cx))
+                    }
+                    DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+                })
+        else {
+            return;
+        };
+        focus.dispatch_action(&SourceEditorPaste, window, cx);
+    }
+
+    fn dispatch_rich_paste(
+        &self,
+        session_id: DocumentSessionId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(focus) =
+            self.sessions
+                .get(&session_id)
+                .and_then(|session| match &session.load_state {
+                    DocumentLoadState::Ready { session, .. } => {
+                        Some(session.rich_editor().read(cx).focus_handle(cx))
+                    }
+                    DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+                })
+        else {
+            return;
+        };
+        focus.dispatch_action(&RichPaste, window, cx);
+    }
+
+    fn start_clipboard_image_import(
+        &mut self,
+        session_id: DocumentSessionId,
+        clipboard: gpui::ClipboardItem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(document_path) = self.image_import_document_path(session_id, cx) else {
+            self.record_shell_notice(
+                String::from("Save the Untitled document before importing image attachments."),
+                cx,
+            );
+            return;
+        };
+        let Some(naming_generation) = self.image_import_naming_generation.checked_add(1) else {
+            self.record_shell_error(
+                String::from("Image paste naming generation is exhausted."),
+                cx,
+            );
+            return;
+        };
+        self.image_import_naming_generation = naming_generation;
+        let extracted =
+            attachment_requests_from_clipboard(clipboard, &document_path, naming_generation);
+        if extracted.requests.is_empty() {
+            return;
+        }
+        let origin = if extracted
+            .origins
+            .contains(&ImageImportOrigin::ClipboardBitmap)
+        {
+            ImageImportOrigin::ClipboardBitmap
+        } else {
+            ImageImportOrigin::ClipboardFile
+        };
+        self.start_image_import_batch(session_id, extracted.requests, origin, window, cx);
+    }
+
+    fn image_import_document_path(
+        &self,
+        session_id: DocumentSessionId,
+        _cx: &Context<Self>,
+    ) -> Option<PathBuf> {
+        self.sessions
+            .get(&session_id)
+            .and_then(|session| match &session.load_state {
+                DocumentLoadState::Ready { session, .. } => {
+                    session.persistence().target().map(Path::to_path_buf)
+                }
+                DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+            })
+            .filter(|path| {
+                self.tabs
+                    .descriptor(session_id)
+                    .and_then(|descriptor| descriptor.canonical_path())
+                    == Some(path.as_path())
+                    && !path.as_os_str().is_empty()
+                    && path.is_absolute()
+            })
+    }
+
+    fn start_image_import_batch(
+        &mut self,
+        session_id: DocumentSessionId,
+        requests: Vec<AttachmentImportRequest>,
+        origin: ImageImportOrigin,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if requests.is_empty() {
+            return;
+        }
+        if self.file_operation_active || self.file_operation_sessions.contains(&session_id) {
+            self.record_shell_notice(
+                String::from("Image import is blocked during a Workspace file operation."),
+                cx,
+            );
+            return;
+        }
+        let Some((
+            ready_generation,
+            canonical_path,
+            document_identity,
+            document_revision,
+            selection,
+            lane,
+        )) = self.sessions.get(&session_id).and_then(|ui_session| {
+            let (generation, session) = match &ui_session.load_state {
+                DocumentLoadState::Ready {
+                    generation,
+                    session,
+                } => (generation.get(), session.as_ref()),
+                DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => {
+                    return None;
+                }
+            };
+            let lane = match ui_session.view_mode() {
+                DocumentViewMode::Edit => ImageInsertionLane::Rich,
+                DocumentViewMode::Split => ImageInsertionLane::Source,
+                DocumentViewMode::Preview => return None,
+            };
+            if session.editing_mode() != RealFileEditingMode::Editable
+                || session.persistence().external_file_state() != ExternalFileState::InSync
+                || session.persistence().has_pending_save_work()
+                || !matches!(
+                    session.persistence().state(),
+                    DocumentPersistenceState::Clean | DocumentPersistenceState::Dirty
+                )
+                || session.document().read(cx).composition().is_some()
+                || self.conflict_prompt_sessions.contains(&session_id)
+                || self.conflict_reload_requests.contains_key(&session_id)
+                || self.file_watch_fail_closed_sessions.contains(&session_id)
+                || self
+                    .persistence_identity_fail_closed_sessions
+                    .contains(&session_id)
+            {
+                return None;
+            }
+            let canonical_path = session.persistence().target()?.to_path_buf();
+            let snapshot = session.document().read(cx).snapshot();
+            let selection = match lane {
+                ImageInsertionLane::Rich => session.rich_editor().read(cx).selection(),
+                ImageInsertionLane::Source => session.source_editor().read(cx).selection(),
+            };
+            Some((
+                generation,
+                canonical_path,
+                snapshot.document_identity().clone(),
+                snapshot.revision(),
+                selection,
+                lane,
+            ))
+        })
+        else {
+            let message = if self
+                .sessions
+                .get(&session_id)
+                .is_some_and(|session| session.view_mode() == DocumentViewMode::Preview)
+            {
+                "Preview is read-only. Switch to Edit or Split to insert images."
+            } else {
+                "Image import is unavailable while the document is read-only, saving, conflicting, inaccessible, deleted on disk, or composing text."
+            };
+            self.record_shell_notice(String::from(message), cx);
+            return;
+        };
+        if requests
+            .iter()
+            .any(|request| request.document_path() != canonical_path)
+        {
+            self.record_shell_error(
+                String::from("Image import request path changed before background work started."),
+                cx,
+            );
+            return;
+        }
+        let item_count = requests.len();
+        let ticket = match self
+            .image_import_coordinator
+            .as_mut()
+            .and_then(|coordinator| {
+                coordinator
+                    .prepare(
+                        session_id,
+                        ready_generation,
+                        canonical_path,
+                        document_identity,
+                        document_revision,
+                        selection,
+                        lane,
+                        origin,
+                        item_count,
+                    )
+                    .ok()
+            }) {
+            Some(ticket) => ticket,
+            None => {
+                self.record_shell_error(
+                    String::from("Image import coordinator could not prepare the user action."),
+                    cx,
+                );
+                return;
+            }
+        };
+        self.image_import_progress
+            .insert(session_id, (ticket.generation(), item_count));
+        self.last_shell_notice = None;
+        cx.notify();
+        let policy = self.attachment_policy.clone();
+        let task = cx
+            .background_executor()
+            .spawn(async move { ImageImportBatchJob::new(requests, policy).run_blocking() });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            if let Err(error) = this.update_in(cx, |this, window, cx| {
+                this.accept_image_import_batch(ticket, result, window, cx);
+            }) {
+                eprintln!("Umark image import completion lost its window: {error}");
+            }
+        })
+        .detach();
+    }
+
+    fn observed_image_import_state(
+        &self,
+        ticket: &ImageImportTicket,
+        cx: &Context<Self>,
+    ) -> Option<ImageImportObservedState> {
+        let ui_session = self.sessions.get(&ticket.session_id())?;
+        let (generation, session) = match &ui_session.load_state {
+            DocumentLoadState::Ready {
+                generation,
+                session,
+            } => (generation.get(), session.as_ref()),
+            DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => return None,
+        };
+        let lane = match ui_session.view_mode() {
+            DocumentViewMode::Edit => ImageInsertionLane::Rich,
+            DocumentViewMode::Split => ImageInsertionLane::Source,
+            DocumentViewMode::Preview => ticket.lane(),
+        };
+        let snapshot = session.document().read(cx).snapshot();
+        let selection = match ticket.lane() {
+            ImageInsertionLane::Rich => session.rich_editor().read(cx).selection(),
+            ImageInsertionLane::Source => session.source_editor().read(cx).selection(),
+        };
+        Some(ImageImportObservedState {
+            ready_generation: generation,
+            canonical_path: session.persistence().target()?.to_path_buf(),
+            document_identity: snapshot.document_identity().clone(),
+            document_revision: snapshot.revision(),
+            selection,
+            lane,
+            eligible: ui_session.view_mode() != DocumentViewMode::Preview
+                && session.editing_mode() == RealFileEditingMode::Editable
+                && session.persistence().external_file_state() == ExternalFileState::InSync
+                && !session.persistence().has_pending_save_work()
+                && matches!(
+                    session.persistence().state(),
+                    DocumentPersistenceState::Clean | DocumentPersistenceState::Dirty
+                )
+                && session.document().read(cx).composition().is_none()
+                && !self.file_operation_active
+                && !self.file_operation_sessions.contains(&ticket.session_id())
+                && !self.conflict_prompt_sessions.contains(&ticket.session_id())
+                && !self
+                    .conflict_reload_requests
+                    .contains_key(&ticket.session_id())
+                && !self
+                    .file_watch_fail_closed_sessions
+                    .contains(&ticket.session_id())
+                && !self
+                    .persistence_identity_fail_closed_sessions
+                    .contains(&ticket.session_id()),
+        })
+    }
+
+    fn accept_image_import_batch(
+        &mut self,
+        ticket: ImageImportTicket,
+        mut result: ImageImportBatchResult,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .image_import_progress
+            .get(&ticket.session_id())
+            .is_some_and(|(generation, _)| *generation == ticket.generation())
+        {
+            self.image_import_progress.remove(&ticket.session_id());
+        }
+        let observed = self.observed_image_import_state(&ticket, cx);
+        let acceptance = self
+            .image_import_coordinator
+            .as_mut()
+            .map_or(ImageImportAcceptance::ForeignCoordinator, |coordinator| {
+                coordinator.accept(&ticket, observed.as_ref())
+            });
+        if acceptance != ImageImportAcceptance::Accepted {
+            eprintln!(
+                "Umark image import rejected: session={} generation={} origin={:?} acceptance={acceptance:?}",
+                ticket.session_id().get(),
+                ticket.generation(),
+                ticket.origin()
+            );
+            self.cleanup_rejected_image_import(result, acceptance, window, cx);
+            return;
+        }
+        let failure_messages = result.failure_messages();
+        let transaction = match image_import_transaction(&ticket, &result) {
+            Ok(Some(transaction)) => transaction,
+            Ok(None) => {
+                self.report_image_import_result(0, failure_messages, cx);
+                return;
+            }
+            Err(error) => {
+                self.cleanup_rejected_image_import(
+                    result,
+                    ImageImportAcceptance::DocumentChanged,
+                    window,
+                    cx,
+                );
+                self.record_shell_error(
+                    format!("Image Markdown transaction could not be constructed: {error}"),
+                    cx,
+                );
+                return;
+            }
+        };
+        let selection_after = transaction.selection_after();
+        let Some((document, source_editor, rich_editor)) = self
+            .sessions
+            .get(&ticket.session_id())
+            .and_then(|ui_session| match &ui_session.load_state {
+                DocumentLoadState::Ready { session, .. } => Some((
+                    session.document().clone(),
+                    session.source_editor().clone(),
+                    session.rich_editor().clone(),
+                )),
+                DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+            })
+        else {
+            self.cleanup_rejected_image_import(result, ImageImportAcceptance::Closed, window, cx);
+            return;
+        };
+        if let Err(error) =
+            document.update(cx, |document, _| document.apply_transaction(transaction))
+        {
+            self.cleanup_rejected_image_import(
+                result,
+                ImageImportAcceptance::DocumentChanged,
+                window,
+                cx,
+            );
+            self.record_shell_error(
+                format!("Image Markdown transaction failed atomically: {error}"),
+                cx,
+            );
+            return;
+        }
+        source_editor.update(cx, |editor, cx| {
+            editor.sync_with_external_revision(cx);
+            editor.set_selection(selection_after, cx);
+        });
+        let rich_selection_result = rich_editor.update(cx, |editor, cx| {
+            editor.sync_with_external_revision(cx);
+            editor.set_selection(selection_after, cx)
+        });
+        if let Err(error) = rich_selection_result {
+            self.record_shell_error(
+                format!("Rich image insertion selection reconciliation failed: {error}"),
+                cx,
+            );
+        }
+        self.handle_committed_document_change(
+            ticket.session_id(),
+            DocumentEditOrigin::Attachment,
+            window,
+            cx,
+        );
+        let success_count = result.success_count();
+        self.report_image_import_result(success_count, failure_messages, cx);
+        let task = cx
+            .background_executor()
+            .spawn(async move { result.finalize_after_commit_blocking() });
+        cx.spawn_in(window, async move |this, cx| {
+            let errors = task.await;
+            if errors.is_empty() {
+                return;
+            }
+            if let Err(error) = this.update_in(cx, |this, _, cx| {
+                this.record_shell_error(
+                    format!(
+                        "Image import committed, but Move source finalization failed: {}",
+                        errors
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>()
+                            .join("; ")
+                    ),
+                    cx,
+                );
+            }) {
+                eprintln!("Umark image Move diagnostic lost its window: {error}");
+            }
+        })
+        .detach();
+    }
+
+    fn cleanup_rejected_image_import(
+        &mut self,
+        mut result: ImageImportBatchResult,
+        acceptance: ImageImportAcceptance,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let task = cx
+            .background_executor()
+            .spawn(async move { result.cleanup_after_rejection_blocking() });
+        cx.spawn_in(window, async move |this, cx| {
+            let orphans = task.await;
+            if let Err(error) = this.update_in(cx, |this, _, cx| {
+                if orphans.is_empty() {
+                    this.record_shell_notice(
+                        format!("Image import was cancelled safely ({acceptance:?})."),
+                        cx,
+                    );
+                } else {
+                    this.record_shell_error(
+                        format!(
+                            "Image import was rejected ({acceptance:?}); exact cleanup left orphan diagnostics: {}",
+                            orphans
+                                .iter()
+                                .map(ToString::to_string)
+                                .collect::<Vec<_>>()
+                                .join("; ")
+                        ),
+                        cx,
+                    );
+                }
+            }) {
+                eprintln!("Umark image cleanup diagnostic lost its window: {error}");
+            }
+        })
+        .detach();
+    }
+
+    fn report_image_import_result(
+        &mut self,
+        success_count: usize,
+        failure_messages: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if failure_messages.is_empty() {
+            self.record_shell_notice(format!("Inserted {success_count} image(s)."), cx);
+        } else if success_count == 0 {
+            self.record_shell_error(
+                format!("Image import failed: {}", failure_messages.join("; ")),
+                cx,
+            );
+        } else {
+            self.record_shell_notice(
+                format!(
+                    "Inserted {success_count} image(s); {} item(s) failed: {}",
+                    failure_messages.len(),
+                    failure_messages.join("; ")
+                ),
+                cx,
+            );
+        }
     }
 
     fn schedule_debounced_autosave(
@@ -9306,6 +9878,10 @@ impl UmarkRoot {
                 if let Some(coordinator) = self.image_load_coordinator.as_mut() {
                     coordinator.close(id);
                 }
+                if let Some(coordinator) = self.image_import_coordinator.as_mut() {
+                    coordinator.close_session(id);
+                }
+                self.image_import_progress.remove(&id);
                 self.reveal_active_document(cx);
                 self.focus_active_document(window, cx);
                 self.mark_tab_state_changed(cx);
@@ -11876,6 +12452,40 @@ impl UmarkRoot {
             );
             return;
         }
+        let dropped = paths.paths().to_vec();
+        let (image_paths, dropped): (Vec<_>, Vec<_>) = dropped
+            .into_iter()
+            .partition(|path| is_attachment_image_path(path));
+        if !image_paths.is_empty() {
+            let Some(session_id) = self.tabs.active() else {
+                self.record_shell_notice(
+                    String::from("Open a document before dropping image attachments."),
+                    cx,
+                );
+                return;
+            };
+            let Some(document_path) = self.image_import_document_path(session_id, cx) else {
+                self.record_shell_notice(
+                    String::from("Save the Untitled document before importing image attachments."),
+                    cx,
+                );
+                return;
+            };
+            let requests = image_paths
+                .into_iter()
+                .map(|path| AttachmentImportRequest::new(path, document_path.clone()))
+                .collect();
+            self.start_image_import_batch(
+                session_id,
+                requests,
+                ImageImportOrigin::FinderDrop,
+                window,
+                cx,
+            );
+        }
+        if dropped.is_empty() {
+            return;
+        }
         let Some(drop_generation) = self.external_drop_generation.checked_add(1) else {
             self.record_shell_error(String::from("External drop generation is exhausted."), cx);
             return;
@@ -11886,7 +12496,6 @@ impl UmarkRoot {
         self.external_drop_generation = drop_generation;
         self.invalidate_pending_restore(cx);
         let drop_epoch = self.external_drop_epoch;
-        let dropped = paths.paths().to_vec();
         let task = cx
             .background_executor()
             .spawn(async move { classify_dropped_paths_blocking(dropped) });
@@ -12694,6 +13303,7 @@ impl UmarkRoot {
         let cut_focus = focus.clone();
         let copy_focus = focus.clone();
         let paste_focus = focus.clone();
+        let paste_session = product_session;
         let select_all_focus = focus.clone();
         let find_focus = focus.clone();
         let find_next_focus = focus.clone();
@@ -12762,9 +13372,13 @@ impl UmarkRoot {
                             cut_focus.dispatch_action(&RichCut, window, cx);
                         }
                     }))
-                    .on_action(cx.listener(move |_, _: &MenuPaste, window, cx| {
+                    .on_action(cx.listener(move |this, _: &MenuPaste, window, cx| {
                         if paste_focus.is_focused(window) {
-                            paste_focus.dispatch_action(&RichPaste, window, cx);
+                            if let Some(session_id) = paste_session {
+                                this.paste_images_or_dispatch_rich(session_id, window, cx);
+                            } else {
+                                paste_focus.dispatch_action(&RichPaste, window, cx);
+                            }
                         }
                     }))
             })
@@ -12780,6 +13394,7 @@ impl UmarkRoot {
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let focus = preview.read(cx).focus_handle(cx);
+        let paste_focus = focus.clone();
         let find_focus = focus.clone();
         let find_next_focus = focus.clone();
         let find_previous_focus = focus;
@@ -12787,6 +13402,16 @@ impl UmarkRoot {
             .size_full()
             .min_w_0()
             .min_h_0()
+            .on_action(cx.listener(move |this, _: &MenuPaste, window, cx| {
+                if paste_focus.is_focused(window) {
+                    this.record_shell_notice(
+                        String::from(
+                            "Preview is read-only. Switch to Edit or Split to insert images.",
+                        ),
+                        cx,
+                    );
+                }
+            }))
             .on_action(cx.listener(move |this, _: &MenuFind, window, cx| {
                 if find_focus.is_focused(window) {
                     this.route_product_find_to_source(
@@ -13759,6 +14384,11 @@ impl Render for UmarkRoot {
             .is_none()
             .then(|| self.last_shell_notice.clone())
             .flatten();
+        let visible_image_progress = self.tabs.active().and_then(|session_id| {
+            self.image_import_progress
+                .get(&session_id)
+                .map(|(_, count)| format!("Importing {count} image(s)…"))
+        });
 
         let root = v_flex()
             .id("umark-formal-shell")
@@ -13893,6 +14523,19 @@ impl Render for UmarkRoot {
                             .into_any_element()
                     })),
             )
+            .children(visible_image_progress.map(|message| {
+                div()
+                    .absolute()
+                    .top(px(52.0))
+                    .right_2()
+                    .px_3()
+                    .py_2()
+                    .rounded_md()
+                    .bg(palette.selection)
+                    .text_color(palette.text_primary)
+                    .text_sm()
+                    .child(message)
+            }))
             .children(visible_error.map(|message| {
                 div()
                     .absolute()
@@ -14499,6 +15142,7 @@ enum DocumentFocusTarget {
 enum DocumentEditOrigin {
     Source,
     Rich,
+    Attachment,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -15067,6 +15711,157 @@ mod tests {
         SourceEditorCopy, SourceEditorCut, SourceEditorFindOpen, SourceEditorPaste,
         SourceEditorRedo, SourceEditorSelectAll, SourceEditorUndo,
     };
+
+    fn one_pixel_png() -> &'static [u8] {
+        &[
+            0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x04, 0x00, 0x00,
+            0x00, 0xb5, 0x1c, 0x0c, 0x02, 0x00, 0x00, 0x00, 0x0b, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0xda, 0x63, 0x64, 0xf8, 0x0f, 0x00, 0x01, 0x05, 0x01, 0x01, 0x27, 0x18, 0xe3, 0x66,
+            0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+        ]
+    }
+
+    #[gpui::test]
+    fn finder_drop_and_public_clipboard_bitmap_commit_one_transaction_each(
+        cx: &mut TestAppContext,
+    ) {
+        let scratch = scratch_directory("image-import-shell");
+        std::fs::create_dir_all(&scratch)
+            .unwrap_or_else(|error| panic!("failed to create image import fixture: {error}"));
+        let file = scratch.join("document.md");
+        let finder_image = scratch.join("Finder 中文 😀.PNG");
+        std::fs::write(&file, b"replace tail")
+            .unwrap_or_else(|error| panic!("failed to write image import document: {error}"));
+        std::fs::write(&finder_image, one_pixel_png())
+            .unwrap_or_else(|error| panic!("failed to write Finder image: {error}"));
+        let canonical = std::fs::canonicalize(&file).unwrap_or_else(|error| {
+            panic!("failed to canonicalize image import document: {error}")
+        });
+        let loaded = load_utf8_file_blocking(&canonical)
+            .unwrap_or_else(|error| panic!("failed to load image import document: {error}"));
+        let finder_for_window = finder_image.clone();
+
+        let (root, cx) = cx.add_window_view(move |window, cx| {
+            let mut root = UmarkRoot::new(window, cx);
+            let id =
+                install_ready_test_document(&mut root, file, canonical, loaded, false, window, cx);
+            root.enable_safe_termination_editing(cx)
+                .unwrap_or_else(|error| panic!("failed to enable image import fixture: {error}"));
+            let (source, rich) = {
+                let session = root
+                    .sessions
+                    .get_mut(&id)
+                    .unwrap_or_else(|| panic!("image import session missing"));
+                session.set_view_mode(DocumentViewMode::Split);
+                match &session.load_state {
+                    DocumentLoadState::Ready { session, .. } => (
+                        session.source_editor().clone(),
+                        session.rich_editor().clone(),
+                    ),
+                    DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => {
+                        panic!("image import session not Ready")
+                    }
+                }
+            };
+            root.session_subscriptions.insert(
+                id,
+                DocumentSessionSubscriptions {
+                    _source: cx.subscribe(&source, |_, _, _, _| {}),
+                    _source_surface: cx.subscribe(&source, |_, _, _, _| {}),
+                    _rich: cx.subscribe(&rich, |_, _, _, _| {}),
+                    preview: None,
+                },
+            );
+            source.update(cx, |editor, cx| {
+                editor.set_selection(
+                    Selection::new(
+                        TextAnchor::new(Utf8Offset::new(0), AnchorBias::Before),
+                        TextAnchor::new(Utf8Offset::new(7), AnchorBias::After),
+                    ),
+                    cx,
+                );
+            });
+            root.external_paths_dropped(&ExternalPaths(vec![finder_for_window].into()), window, cx);
+            root
+        });
+        cx.run_until_parked();
+
+        root.update(cx, |root, cx| {
+            let id = root
+                .tabs
+                .active()
+                .unwrap_or_else(|| panic!("image import tab disappeared"));
+            let session = root
+                .sessions
+                .get_mut(&id)
+                .unwrap_or_else(|| panic!("image import session disappeared"));
+            session.set_view_mode(DocumentViewMode::Edit);
+            let ready = match &session.load_state {
+                DocumentLoadState::Ready { session, .. } => session,
+                DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => {
+                    panic!("image import Ready session disappeared")
+                }
+            };
+            let first_text = ready.document().read(cx).materialize_text();
+            assert!(first_text.starts_with("![Finder 中文 😀]("));
+            assert!(first_text.ends_with(" tail"));
+            assert!(scratch.join("assets/document/Finder 中文 😀.png").exists());
+            let end = ready.document().read(cx).len_bytes();
+            ready.rich_editor().update(cx, |editor, cx| {
+                editor
+                    .set_selection(
+                        Selection::collapsed_at(Utf8Offset::new(end), AnchorBias::After),
+                        cx,
+                    )
+                    .unwrap_or_else(|error| {
+                        panic!("failed to place Rich image selection: {error}")
+                    });
+            });
+            cx.write_to_clipboard(gpui::ClipboardItem {
+                entries: vec![gpui::ClipboardEntry::Image(gpui::Image::from_bytes(
+                    gpui::ImageFormat::Png,
+                    one_pixel_png().to_vec(),
+                ))],
+            });
+        });
+        cx.update(|window, app| {
+            root.update(app, |root, cx| {
+                let id = root
+                    .tabs
+                    .active()
+                    .unwrap_or_else(|| panic!("clipboard image tab disappeared"));
+                root.paste_images_or_dispatch_rich(id, window, cx);
+            });
+        });
+        cx.run_until_parked();
+
+        root.read_with(cx, |root, cx| {
+            let id = root
+                .tabs
+                .active()
+                .unwrap_or_else(|| panic!("clipboard result tab disappeared"));
+            let text = root
+                .sessions
+                .get(&id)
+                .and_then(|session| match &session.load_state {
+                    DocumentLoadState::Ready { session, .. } => {
+                        Some(session.document().read(cx).materialize_text())
+                    }
+                    DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+                })
+                .unwrap_or_else(|| panic!("clipboard image document disappeared"));
+            assert!(text.contains("![pasted-image-1-1]("));
+            assert!(
+                scratch
+                    .join("assets/document/pasted-image-1-1.png")
+                    .exists()
+            );
+            assert!(root.image_import_progress.is_empty());
+        });
+        std::fs::remove_dir_all(scratch)
+            .unwrap_or_else(|error| panic!("failed to clean image import fixture: {error}"));
+    }
 
     #[test]
     fn file_watch_targets_use_one_recursive_root_and_only_outside_loose_files()
@@ -20738,6 +21533,7 @@ mod tests {
                 id,
                 DocumentSessionSubscriptions {
                     _source: cx.subscribe(&source, |_, _, _, _| {}),
+                    _source_surface: cx.subscribe(&source, |_, _, _, _| {}),
                     _rich: cx.subscribe(&rich, |_, _, _, _| {}),
                     preview: None,
                 },
@@ -20882,6 +21678,7 @@ mod tests {
                 id,
                 DocumentSessionSubscriptions {
                     _source: cx.subscribe(&source, |_, _, _, _| {}),
+                    _source_surface: cx.subscribe(&source, |_, _, _, _| {}),
                     _rich: cx.subscribe(&rich, |_, _, _, _| {}),
                     preview: None,
                 },
@@ -21000,6 +21797,7 @@ mod tests {
                 id,
                 DocumentSessionSubscriptions {
                     _source: source_subscription,
+                    _source_surface: cx.subscribe(&source, |_, _, _, _| {}),
                     _rich: rich_subscription,
                     preview: None,
                 },
@@ -21296,6 +22094,7 @@ mod tests {
                             .min_w_0()
                             .child(self.source.clone())
                             .into_any_element(),
+                        true,
                         cx,
                     ),
                 )

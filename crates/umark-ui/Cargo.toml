@@ -9,6 +9,7 @@ gpui.workspace = true
 gpui-component.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+umark-assets.workspace = true
 umark-document.workspace = true
 umark-macos.workspace = true
 umark-preview.workspace = true

@@ -17,7 +17,7 @@ mod tests;
 
 pub use importer::{
     AttachmentCleanupOutcome, AttachmentImportJob, AttachmentImportOutcome, AttachmentImportPlan,
-    AttachmentImportRequest, AttachmentImportState, AttachmentMoveOutcome,
+    AttachmentImportRequest, AttachmentImportSource, AttachmentImportState, AttachmentMoveOutcome,
 };
 pub use link::{alt_text_from_path, markdown_image, percent_decode_path, percent_encode_path};
 pub use orphan::{CreatedAttachmentIdentity, OrphanDiagnostic, OrphanStage};

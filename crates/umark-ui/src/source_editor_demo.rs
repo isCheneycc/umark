@@ -912,6 +912,7 @@ impl Render for SourceEditorDemo {
                     .track_focus(&self.editor.read(cx).focus_handle(cx))
                     .child(self.editor.clone())
                     .into_any_element(),
+                true,
                 cx,
             ))
             .into_any_element()

@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::os::unix::fs::MetadataExt as _;
 
 use gpui::{Image, ImageFormat, RenderImage, SvgRenderer};
+use umark_assets::percent_decode_path;
 use umark_workspace::DocumentSessionId;
 
 use crate::document_session::PreviewDocumentGeneration;
@@ -169,7 +170,7 @@ pub fn load_local_image_blocking(
     destination: &str,
 ) -> Result<LoadedLocalImage, LocalImageLoadError> {
     let relative = validated_local_image_destination(destination)?;
-    let format = image_format_for_path(relative).ok_or(LocalImageLoadError::UnsupportedFormat)?;
+    let format = image_format_for_path(&relative).ok_or(LocalImageLoadError::UnsupportedFormat)?;
     let (path, _, metadata) = resolve_local_image_file_blocking(document_path, destination)?;
     if metadata.len() > MAX_LOCAL_IMAGE_BYTES {
         return Err(LocalImageLoadError::TooLarge {
@@ -268,7 +269,7 @@ fn resolve_local_image_file_blocking(
     let parent = document_path
         .parent()
         .ok_or(LocalImageLoadError::MissingDocumentDirectory)?;
-    let path = checked_descendant_path(parent, relative)?;
+    let path = checked_descendant_path(parent, &relative)?;
     let canonical_parent =
         std::fs::canonicalize(parent).map_err(|error| LocalImageLoadError::Io {
             stage: "canonicalize document directory",
@@ -294,7 +295,7 @@ fn resolve_local_image_file_blocking(
     Ok((path, canonical_path, metadata))
 }
 
-fn validated_local_image_destination(destination: &str) -> Result<&Path, LocalImageLoadError> {
+fn validated_local_image_destination(destination: &str) -> Result<PathBuf, LocalImageLoadError> {
     let path_part = match destination.split(['?', '#']).next() {
         Some(path_part) => path_part,
         None => return Err(LocalImageLoadError::EmptyDestination),
@@ -302,13 +303,17 @@ fn validated_local_image_destination(destination: &str) -> Result<&Path, LocalIm
     if path_part.is_empty() {
         return Err(LocalImageLoadError::EmptyDestination);
     }
-    let relative = Path::new(path_part);
+    let relative =
+        percent_decode_path(path_part).map_err(|_| LocalImageLoadError::UnsafeDestination)?;
+    let decoded = relative
+        .to_str()
+        .ok_or(LocalImageLoadError::UnsafeDestination)?;
     if relative.is_absolute()
-        || path_part.starts_with("//")
-        || path_part.starts_with('\\')
-        || path_part.contains(':')
-        || path_part.trim() != path_part
-        || path_part.chars().any(char::is_control)
+        || decoded.starts_with("//")
+        || decoded.starts_with('\\')
+        || decoded.contains(':')
+        || decoded.trim() != decoded
+        || decoded.chars().any(char::is_control)
         || relative.components().any(|component| {
             matches!(
                 component,
@@ -354,6 +359,8 @@ fn image_format_for_path(path: &Path) -> Option<ImageFormat> {
         Some(ImageFormat::Jpeg)
     } else if extension.eq_ignore_ascii_case("webp") {
         Some(ImageFormat::Webp)
+    } else if extension.eq_ignore_ascii_case("tif") || extension.eq_ignore_ascii_case("tiff") {
+        Some(ImageFormat::Tiff)
     } else {
         None
     }
@@ -373,8 +380,74 @@ fn preflight_dimensions(
         ImageFormat::Png => png_dimensions(bytes),
         ImageFormat::Jpeg => jpeg_dimensions(bytes),
         ImageFormat::Webp => webp_dimensions(bytes),
+        ImageFormat::Tiff => tiff_dimensions(bytes),
         _ => Err(LocalImageLoadError::UnsupportedFormat),
     }
+}
+
+fn tiff_dimensions(bytes: &[u8]) -> Result<ImageDimensions, LocalImageLoadError> {
+    if bytes.len() < 10 {
+        return Err(LocalImageLoadError::DecodeFailed);
+    }
+    let little_endian = match &bytes[..4] {
+        b"II*\0" => true,
+        b"MM\0*" => false,
+        _ => return Err(LocalImageLoadError::DecodeFailed),
+    };
+    let read_u16 = |offset: usize| -> Option<u16> {
+        let value = bytes.get(offset..offset.checked_add(2)?)?;
+        Some(if little_endian {
+            u16::from_le_bytes([value[0], value[1]])
+        } else {
+            u16::from_be_bytes([value[0], value[1]])
+        })
+    };
+    let read_u32 = |offset: usize| -> Option<u32> {
+        let value = bytes.get(offset..offset.checked_add(4)?)?;
+        Some(if little_endian {
+            u32::from_le_bytes([value[0], value[1], value[2], value[3]])
+        } else {
+            u32::from_be_bytes([value[0], value[1], value[2], value[3]])
+        })
+    };
+    let ifd_offset = usize::try_from(read_u32(4).ok_or(LocalImageLoadError::DecodeFailed)?)
+        .map_err(|_| LocalImageLoadError::DecodeFailed)?;
+    let entry_count = usize::from(read_u16(ifd_offset).ok_or(LocalImageLoadError::DecodeFailed)?);
+    let mut width = None;
+    let mut height = None;
+    for index in 0..entry_count {
+        let offset = ifd_offset
+            .checked_add(2)
+            .and_then(|offset| {
+                index
+                    .checked_mul(12)
+                    .and_then(|entry| offset.checked_add(entry))
+            })
+            .ok_or(LocalImageLoadError::DecodeFailed)?;
+        let tag = read_u16(offset).ok_or(LocalImageLoadError::DecodeFailed)?;
+        if !matches!(tag, 256 | 257) {
+            continue;
+        }
+        let field_type = read_u16(offset + 2).ok_or(LocalImageLoadError::DecodeFailed)?;
+        let count = read_u32(offset + 4).ok_or(LocalImageLoadError::DecodeFailed)?;
+        if count != 1 {
+            return Err(LocalImageLoadError::DecodeFailed);
+        }
+        let value = match field_type {
+            3 => u32::from(read_u16(offset + 8).ok_or(LocalImageLoadError::DecodeFailed)?),
+            4 => read_u32(offset + 8).ok_or(LocalImageLoadError::DecodeFailed)?,
+            _ => return Err(LocalImageLoadError::DecodeFailed),
+        };
+        if tag == 256 {
+            width = Some(value);
+        } else {
+            height = Some(value);
+        }
+    }
+    Ok(ImageDimensions {
+        width: width.ok_or(LocalImageLoadError::DecodeFailed)?,
+        height: height.ok_or(LocalImageLoadError::DecodeFailed)?,
+    })
 }
 
 fn validate_dimensions(dimensions: ImageDimensions) -> Result<(), LocalImageLoadError> {
@@ -815,6 +888,24 @@ mod tests {
         ]
     }
 
+    fn one_pixel_tiff_header() -> Vec<u8> {
+        vec![
+            b'I', b'I', 42, 0, 8, 0, 0, 0, 2, 0, 0, 1, 3, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 1, 3, 0, 1,
+            0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0,
+        ]
+    }
+
+    #[test]
+    fn tiff_preflight_reads_bounded_classic_ifd_dimensions() {
+        assert_eq!(
+            preflight_dimensions(ImageFormat::Tiff, &one_pixel_tiff_header()),
+            Ok(ImageDimensions {
+                width: 1,
+                height: 1,
+            })
+        );
+    }
+
     fn valid_jpeg() -> &'static [u8] {
         &[
             0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0x01, 0x00,
@@ -897,7 +988,7 @@ mod tests {
         let images = root.join("images");
         std::fs::create_dir_all(&images)?;
         let document = root.join("note.md");
-        let image_path = images.join("中文😀.PNG");
+        let image_path = images.join("中文 😀.PNG");
         let jpeg_path = images.join("photo.jpeg");
         let webp_path = images.join("photo.webp");
         let reveal_only_path = images.join("reveal.gif");
@@ -907,7 +998,7 @@ mod tests {
         std::fs::write(&webp_path, valid_webp())?;
         std::fs::write(&reveal_only_path, b"GIF89a")?;
 
-        let loaded = load_local_image_blocking(&document, "images/中文😀.PNG#ignored")?;
+        let loaded = load_local_image_blocking(&document, "images/中文%20😀.PNG#ignored")?;
         assert_eq!(loaded.source_path(), image_path);
         assert_eq!(loaded.image().frame_count(), 1);
         assert_eq!(loaded.image().size(0).width.0, 1);

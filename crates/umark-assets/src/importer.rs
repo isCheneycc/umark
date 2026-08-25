@@ -1,7 +1,8 @@
 //! Staged attachment import job and transaction-aware cleanup.
 
+use std::fmt;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read as _, Write as _};
+use std::io::{self, Cursor, Read as _, Write as _};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -20,9 +21,39 @@ static NEXT_STAGING_ID: AtomicU64 = AtomicU64::new(1);
 /// One renderer-neutral import request.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AttachmentImportRequest {
-    source_path: PathBuf,
+    source: AttachmentImportSource,
     document_path: PathBuf,
     alt_text: Option<String>,
+}
+
+/// Local input accepted by the import core.
+#[derive(Clone, Eq, PartialEq)]
+pub enum AttachmentImportSource {
+    /// Existing local ordinary file.
+    File(PathBuf),
+    /// Already-encoded image bytes supplied by a trusted local input boundary.
+    EncodedBytes {
+        /// Suggested single-component file name including format extension.
+        suggested_file_name: String,
+        /// Encoded bytes; never included in Debug output outside this crate.
+        bytes: Vec<u8>,
+    },
+}
+
+impl fmt::Debug for AttachmentImportSource {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::File(path) => formatter.debug_tuple("File").field(path).finish(),
+            Self::EncodedBytes {
+                suggested_file_name,
+                bytes,
+            } => formatter
+                .debug_struct("EncodedBytes")
+                .field("suggested_file_name", suggested_file_name)
+                .field("byte_len", &bytes.len())
+                .finish_non_exhaustive(),
+        }
+    }
 }
 
 impl AttachmentImportRequest {
@@ -30,7 +61,24 @@ impl AttachmentImportRequest {
     #[must_use]
     pub fn new(source_path: PathBuf, document_path: PathBuf) -> Self {
         Self {
-            source_path,
+            source: AttachmentImportSource::File(source_path),
+            document_path,
+            alt_text: None,
+        }
+    }
+
+    /// Creates a request from public clipboard image bytes.
+    #[must_use]
+    pub fn from_encoded_bytes(
+        bytes: Vec<u8>,
+        suggested_file_name: impl Into<String>,
+        document_path: PathBuf,
+    ) -> Self {
+        Self {
+            source: AttachmentImportSource::EncodedBytes {
+                suggested_file_name: suggested_file_name.into(),
+                bytes,
+            },
             document_path,
             alt_text: None,
         }
@@ -45,8 +93,11 @@ impl AttachmentImportRequest {
 
     /// Requested source path.
     #[must_use]
-    pub fn source_path(&self) -> &Path {
-        &self.source_path
+    pub fn source_path(&self) -> Option<&Path> {
+        match &self.source {
+            AttachmentImportSource::File(path) => Some(path),
+            AttachmentImportSource::EncodedBytes { .. } => None,
+        }
     }
 
     /// Saved Markdown document path used for destination and link resolution.
@@ -59,7 +110,8 @@ impl AttachmentImportRequest {
 /// Validated lexical plan with no filesystem side effects.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AttachmentImportPlan {
-    source_path: PathBuf,
+    source: AttachmentImportSource,
+    source_name_path: PathBuf,
     document_path: PathBuf,
     document_directory: PathBuf,
     destination_directory: PathBuf,
@@ -73,19 +125,45 @@ impl AttachmentImportPlan {
         request: AttachmentImportRequest,
         policy: AttachmentPolicy,
     ) -> Result<Self, AttachmentError> {
-        if !request.source_path.is_absolute() {
-            return Err(AttachmentError::PathMustBeAbsolute {
-                field: "source",
-                path: request.source_path,
-            });
-        }
         if !request.document_path.is_absolute() {
             return Err(AttachmentError::PathMustBeAbsolute {
                 field: "document",
                 path: request.document_path,
             });
         }
-        let source_path = lexical_normalize_absolute(&request.source_path)?;
+        let (source, source_name_path) = match request.source {
+            AttachmentImportSource::File(path) => {
+                if !path.is_absolute() {
+                    return Err(AttachmentError::PathMustBeAbsolute {
+                        field: "source",
+                        path,
+                    });
+                }
+                let path = lexical_normalize_absolute(&path)?;
+                (AttachmentImportSource::File(path.clone()), path)
+            }
+            AttachmentImportSource::EncodedBytes {
+                suggested_file_name,
+                bytes,
+            } => {
+                let path = PathBuf::from(&suggested_file_name);
+                if path.components().count() != 1
+                    || !matches!(path.components().next(), Some(Component::Normal(_)))
+                {
+                    return Err(AttachmentError::InvalidDocumentPath {
+                        part: "single-component encoded-byte file name",
+                        path,
+                    });
+                }
+                (
+                    AttachmentImportSource::EncodedBytes {
+                        suggested_file_name,
+                        bytes,
+                    },
+                    path,
+                )
+            }
+        };
         let document_path = lexical_normalize_absolute(&request.document_path)?;
         let document_directory = document_path
             .parent()
@@ -102,12 +180,13 @@ impl AttachmentImportPlan {
                 template: policy.directory_template.clone(),
             });
         }
-        let names = AttachmentNameParts::from_source(&source_path)?;
+        let names = AttachmentNameParts::from_source(&source_name_path)?;
         let alt_text = request
             .alt_text
             .unwrap_or_else(|| names.original_stem().to_owned());
         Ok(Self {
-            source_path,
+            source,
+            source_name_path,
             document_path,
             document_directory,
             destination_directory,
@@ -118,8 +197,11 @@ impl AttachmentImportPlan {
 
     /// Normalized source path.
     #[must_use]
-    pub fn source_path(&self) -> &Path {
-        &self.source_path
+    pub fn source_path(&self) -> Option<&Path> {
+        match &self.source {
+            AttachmentImportSource::File(path) => Some(path),
+            AttachmentImportSource::EncodedBytes { .. } => None,
+        }
     }
 
     /// Normalized target directory.
@@ -172,9 +254,17 @@ impl AttachmentImportJob {
     /// no-overwrite hard link. Move intentionally retains its source until the
     /// caller confirms the Markdown transaction.
     pub fn run_blocking(self) -> Result<AttachmentImportOutcome, AttachmentError> {
-        let mut source =
-            ValidatedSource::open(&self.plan.source_path, self.plan.policy.max_asset_bytes)?;
-        let names = AttachmentNameParts::from_source(&self.plan.source_path)?;
+        let AttachmentImportPlan {
+            source,
+            source_name_path,
+            document_path,
+            document_directory,
+            destination_directory,
+            alt_text,
+            policy,
+        } = self.plan;
+        let mut source = ValidatedSource::open(source, &source_name_path, policy.max_asset_bytes)?;
+        let names = AttachmentNameParts::from_source(&source_name_path)?;
         let timestamp_millis = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|_| AttachmentError::InvalidState {
@@ -183,16 +273,24 @@ impl AttachmentImportJob {
             })?
             .as_millis();
 
-        if self.plan.policy.mode == AttachmentMode::Reference {
-            source.verify_bounded(&self.plan.source_path, self.plan.policy.max_asset_bytes)?;
-            let target_path = self.plan.source_path.clone();
-            let destination = link_destination(&self.plan, &target_path)?;
-            let markdown = markdown_image(&self.plan.alt_text, &destination);
+        if policy.mode == AttachmentMode::Reference {
+            let source_path = source
+                .file_path
+                .clone()
+                .ok_or(AttachmentError::InvalidState {
+                    operation: "Reference encoded clipboard bytes",
+                    state: "encoded bytes have no persistent source path",
+                })?;
+            source.verify_bounded(&source_name_path, policy.max_asset_bytes)?;
+            let target_path = source_path.clone();
+            let destination =
+                link_destination(policy.link_style, &document_directory, &target_path)?;
+            let markdown = markdown_image(&alt_text, &destination);
             return Ok(AttachmentImportOutcome {
                 mode: AttachmentMode::Reference,
                 state: AttachmentImportState::Referenced,
-                source_path: self.plan.source_path,
-                document_path: self.plan.document_path,
+                source_path: Some(source_path),
+                document_path,
                 target_path,
                 markdown_destination: destination,
                 markdown,
@@ -202,17 +300,15 @@ impl AttachmentImportJob {
             });
         }
 
-        let destination_directory = prepare_destination_directory(
-            &self.plan.document_directory,
-            &self.plan.destination_directory,
-        )?;
+        let destination_directory =
+            prepare_destination_directory(&document_directory, &destination_directory)?;
         let (staging_path, mut staging) = create_staging_file(&destination_directory)?;
         let staged = match copy_bounded(
-            source.file,
+            source.reader,
             &mut staging,
-            &self.plan.source_path,
+            &source_name_path,
             &staging_path,
-            self.plan.policy.max_asset_bytes,
+            policy.max_asset_bytes,
         ) {
             Ok(value) => value,
             Err(error) => {
@@ -232,7 +328,7 @@ impl AttachmentImportJob {
             &staging_path,
             &destination_directory,
             &names,
-            self.plan.policy.name_strategy,
+            policy.name_strategy,
             timestamp_millis,
             &content_hash,
         ) {
@@ -256,16 +352,19 @@ impl AttachmentImportJob {
             };
         }
         sync_directory(&destination_directory)?;
-        let destination = link_destination(&self.plan, &target_path)?;
-        let markdown = markdown_image(&self.plan.alt_text, &destination);
+        let destination = link_destination(policy.link_style, &document_directory, &target_path)?;
+        let markdown = markdown_image(&alt_text, &destination);
         let created = CreatedAttachmentIdentity::from_metadata(target_path.clone(), &metadata);
-        let move_source =
-            (self.plan.policy.mode == AttachmentMode::Move).then_some(source.identity);
+        let move_source = if policy.mode == AttachmentMode::Move {
+            source.identity
+        } else {
+            None
+        };
         Ok(AttachmentImportOutcome {
-            mode: self.plan.policy.mode,
+            mode: policy.mode,
             state: AttachmentImportState::Published,
-            source_path: self.plan.source_path,
-            document_path: self.plan.document_path,
+            source_path: source.file_path,
+            document_path,
             target_path,
             markdown_destination: destination,
             markdown,
@@ -281,7 +380,7 @@ impl AttachmentImportJob {
 pub struct AttachmentImportOutcome {
     mode: AttachmentMode,
     state: AttachmentImportState,
-    source_path: PathBuf,
+    source_path: Option<PathBuf>,
     document_path: PathBuf,
     target_path: PathBuf,
     markdown_destination: String,
@@ -402,15 +501,22 @@ impl AttachmentImportOutcome {
             self.state = AttachmentImportState::Committed;
             return Ok(AttachmentMoveOutcome::NotMove);
         };
-        let metadata = fs::symlink_metadata(&self.source_path)
-            .map_err(|error| io_error("validate Move source", self.source_path.clone(), &error))?;
+        let source_path = self
+            .source_path
+            .as_ref()
+            .ok_or(AttachmentError::InvalidState {
+                operation: "finalize Move source",
+                state: "generated attachment has no source path",
+            })?;
+        let metadata = fs::symlink_metadata(source_path)
+            .map_err(|error| io_error("validate Move source", source_path.clone(), &error))?;
         if metadata.file_type().is_symlink() || !source.matches(&metadata) {
             return Err(AttachmentError::SourceChanged {
-                path: self.source_path.clone(),
+                path: source_path.clone(),
             });
         }
-        fs::remove_file(&self.source_path)
-            .map_err(|error| io_error("remove Move source", self.source_path.clone(), &error))?;
+        fs::remove_file(source_path)
+            .map_err(|error| io_error("remove Move source", source_path.clone(), &error))?;
         self.state = AttachmentImportState::Committed;
         Ok(AttachmentMoveOutcome::SourceRemoved)
     }
@@ -483,25 +589,66 @@ impl SourceIdentity {
     }
 }
 
+enum SourceReader {
+    File(File),
+    Bytes(Cursor<Vec<u8>>),
+}
+
+impl io::Read for SourceReader {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::File(file) => file.read(buffer),
+            Self::Bytes(cursor) => cursor.read(buffer),
+        }
+    }
+}
+
 struct ValidatedSource {
-    file: File,
-    identity: SourceIdentity,
+    reader: SourceReader,
+    identity: Option<SourceIdentity>,
+    file_path: Option<PathBuf>,
 }
 
 impl ValidatedSource {
-    fn open(path: &Path, max_bytes: u64) -> Result<Self, AttachmentError> {
-        let lexical_metadata = fs::symlink_metadata(path)
-            .map_err(|error| io_error("read source metadata", path.to_path_buf(), &error))?;
+    fn open(
+        source: AttachmentImportSource,
+        display_path: &Path,
+        max_bytes: u64,
+    ) -> Result<Self, AttachmentError> {
+        match source {
+            AttachmentImportSource::File(path) => Self::open_file(path, max_bytes),
+            AttachmentImportSource::EncodedBytes { bytes, .. } => {
+                if bytes.len() as u64 > max_bytes {
+                    return Err(AttachmentError::TooLarge {
+                        actual_bytes: bytes.len() as u64,
+                        max_bytes,
+                    });
+                }
+                if display_path.as_os_str().is_empty() {
+                    return Err(AttachmentError::NonUtf8FileName {
+                        path: display_path.to_path_buf(),
+                    });
+                }
+                Ok(Self {
+                    reader: SourceReader::Bytes(Cursor::new(bytes)),
+                    identity: None,
+                    file_path: None,
+                })
+            }
+        }
+    }
+
+    fn open_file(path: PathBuf, max_bytes: u64) -> Result<Self, AttachmentError> {
+        let lexical_metadata = fs::symlink_metadata(&path)
+            .map_err(|error| io_error("read source metadata", path.clone(), &error))?;
         if lexical_metadata.file_type().is_symlink() {
             return Err(AttachmentError::SymbolicLink {
                 role: "source",
-                path: path.to_path_buf(),
+                path,
             });
         }
         if !lexical_metadata.is_file() {
-            return Err(AttachmentError::NotRegularFile {
-                path: path.to_path_buf(),
-            });
+            return Err(AttachmentError::NotRegularFile { path });
         }
         if lexical_metadata.len() > max_bytes {
             return Err(AttachmentError::TooLarge {
@@ -509,18 +656,20 @@ impl ValidatedSource {
                 max_bytes,
             });
         }
-        let file = File::open(path)
-            .map_err(|error| io_error("open source", path.to_path_buf(), &error))?;
+        let file =
+            File::open(&path).map_err(|error| io_error("open source", path.clone(), &error))?;
         let opened_metadata = file
             .metadata()
-            .map_err(|error| io_error("read opened source metadata", path.to_path_buf(), &error))?;
+            .map_err(|error| io_error("read opened source metadata", path.clone(), &error))?;
         let identity = SourceIdentity::from_metadata(&lexical_metadata);
         if !identity.matches(&opened_metadata) {
-            return Err(AttachmentError::SourceChanged {
-                path: path.to_path_buf(),
-            });
+            return Err(AttachmentError::SourceChanged { path });
         }
-        Ok(Self { file, identity })
+        Ok(Self {
+            reader: SourceReader::File(file),
+            identity: Some(identity),
+            file_path: Some(path),
+        })
     }
 
     fn verify_bounded(&mut self, path: &Path, max_bytes: u64) -> Result<(), AttachmentError> {
@@ -528,7 +677,7 @@ impl ValidatedSource {
         let mut buffer = [0_u8; 64 * 1024];
         loop {
             let read = self
-                .file
+                .reader
                 .read(&mut buffer)
                 .map_err(|error| io_error("read Reference source", path.to_path_buf(), &error))?;
             if read == 0 {
@@ -555,7 +704,7 @@ struct StagedCopy {
 }
 
 fn copy_bounded(
-    mut source: File,
+    mut source: SourceReader,
     destination: &mut File,
     source_path: &Path,
     destination_path: &Path,
@@ -720,18 +869,19 @@ fn publish_without_overwrite(
 }
 
 fn link_destination(
-    plan: &AttachmentImportPlan,
+    link_style: LinkStyle,
+    document_directory: &Path,
     target_path: &Path,
 ) -> Result<String, AttachmentError> {
     let canonical_target = fs::canonicalize(target_path)
         .map_err(|error| io_error("canonicalize attachment target", target_path, &error))?;
-    match plan.policy.link_style {
+    match link_style {
         LinkStyle::Relative => {
             let canonical_document_directory =
-                fs::canonicalize(&plan.document_directory).map_err(|error| {
+                fs::canonicalize(document_directory).map_err(|error| {
                     io_error(
                         "canonicalize document directory for attachment link",
-                        plan.document_directory.clone(),
+                        document_directory.to_path_buf(),
                         &error,
                     )
                 })?;

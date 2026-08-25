@@ -7382,6 +7382,7 @@ dependencies = [
  "gpui-component",
  "serde",
  "serde_json",
+ "umark-assets",
  "umark-document",
  "umark-macos",
  "umark-preview",

@@ -8,7 +8,7 @@
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, AppContext as _, ClickEvent, Context, Entity, Focusable as _,
+    AnyElement, AppContext as _, ClickEvent, Context, Entity, EventEmitter, Focusable as _,
     InteractiveElement as _, IntoElement, ParentElement as _, Render,
     StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px,
 };
@@ -43,6 +43,15 @@ pub struct DocumentSourceSurface {
     find_input: Entity<InputState>,
     _subscriptions: Vec<Subscription>,
 }
+
+/// Shell-facing requests that require application-level input policy.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DocumentSourceSurfaceEvent {
+    /// Menu Paste must inspect public GPUI image/file clipboard entries first.
+    PasteRequested,
+}
+
+impl EventEmitter<DocumentSourceSurfaceEvent> for DocumentSourceSurface {}
 
 impl DocumentSourceSurface {
     /// Binds a find UI to an already-created editor without creating text.
@@ -181,19 +190,28 @@ impl Render for DocumentSourceSurface {
                             .on_click(cx.listener(Self::focus_editor_click)),
                     ),
             )
-            .child(render_source_editor_menu_adapter(
-                self.editor.clone(),
+            .child(
                 div()
-                    .id("source-editor-container")
-                    .key_context(umark_source_editor::KEY_CONTEXT)
+                    .size_full()
                     .min_h_0()
-                    .flex_1()
-                    .overflow_hidden()
-                    .track_focus(&self.editor.read(cx).focus_handle(cx))
-                    .child(self.editor.clone())
-                    .into_any_element(),
-                cx,
-            ))
+                    .on_action(cx.listener(|_, _: &MenuPaste, _, cx| {
+                        cx.emit(DocumentSourceSurfaceEvent::PasteRequested);
+                    }))
+                    .child(render_source_editor_menu_adapter(
+                        self.editor.clone(),
+                        div()
+                            .id("source-editor-container")
+                            .key_context(umark_source_editor::KEY_CONTEXT)
+                            .min_h_0()
+                            .flex_1()
+                            .overflow_hidden()
+                            .track_focus(&self.editor.read(cx).focus_handle(cx))
+                            .child(self.editor.clone())
+                            .into_any_element(),
+                        false,
+                        cx,
+                    )),
+            )
     }
 }
 
@@ -204,6 +222,7 @@ impl Render for DocumentSourceSurface {
 pub(crate) fn render_source_editor_menu_adapter<T: 'static>(
     editor: Entity<umark_source_editor::SourceEditor>,
     child: AnyElement,
+    handle_paste: bool,
     cx: &mut Context<T>,
 ) -> AnyElement {
     let (focus, read_only) = editor.read_with(cx, |editor, cx| {
@@ -264,11 +283,13 @@ pub(crate) fn render_source_editor_menu_adapter<T: 'static>(
                         cut_focus.dispatch_action(&SourceEditorCut, window, cx);
                     }
                 }))
-                .on_action(cx.listener(move |_, _: &MenuPaste, window, cx| {
-                    if paste_focus.is_focused(window) {
-                        paste_focus.dispatch_action(&SourceEditorPaste, window, cx);
-                    }
-                }))
+        })
+        .when(!read_only && handle_paste, |adapter| {
+            adapter.on_action(cx.listener(move |_, _: &MenuPaste, window, cx| {
+                if paste_focus.is_focused(window) {
+                    paste_focus.dispatch_action(&SourceEditorPaste, window, cx);
+                }
+            }))
         })
         .child(child)
         .into_any_element()

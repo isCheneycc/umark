@@ -15,6 +15,7 @@ pub mod document_session;
 pub mod document_surface;
 pub mod empty_state;
 pub mod file_sidebar;
+pub mod image_import;
 pub mod ime_spike_page;
 pub mod mode_switcher;
 pub mod outline_sidebar;

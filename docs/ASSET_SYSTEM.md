@@ -91,6 +91,12 @@ Alt text defaults to the original Unicode file stem and escapes only Markdown
 label punctuation. `percent_decode_path` is the matching local-resource
 boundary helper; it performs no URL or network operation.
 
+Step 12B also permits an `EncodedBytes` request source for public clipboard
+image payloads. Its debug representation records only byte length. Encoded
+requests use the same bounded staged/published lane as files; Reference is
+rejected because clipboard bytes have no external file identity, and Move has
+Copy semantics because there is no source file to remove.
+
 ## Transaction failure and Undo
 
 The file is published before the document transaction because Preview/Rich may
