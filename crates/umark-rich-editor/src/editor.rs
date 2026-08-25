@@ -4,18 +4,19 @@
 //! one caller-supplied [`gpui::Entity<umark_document::DocumentBuffer>`] is the
 //! text and history authority.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::sync::Arc;
 
 use gpui::{
-    App, Bounds, Context, CursorStyle, Element, ElementId, ElementInputHandler, Entity,
-    FocusHandle, Focusable, GlobalElementId, InspectorElementId, IntoElement, LayoutId,
-    MouseButton, PaintQuad, Pixels, Render, ScrollWheelEvent, Style, Subscription, TextRun, Window,
-    div, fill, point, prelude::*, px, relative,
+    App, Bounds, ContentMask, Context, CursorStyle, Element, ElementId, ElementInputHandler,
+    Entity, FocusHandle, Focusable, GlobalElementId, InspectorElementId, IntoElement, LayoutId,
+    MouseButton, PaintQuad, Pixels, Render, RenderImage, ScrollWheelEvent, Style, Subscription,
+    TextAlign, TextRun, Window, div, fill, point, prelude::*, px, relative, size,
 };
 use umark_document::{
-    AnchorBias, DocumentBuffer, EditKind, HistoryDirection, Selection, SourceSpan, TextAnchor,
-    Utf8Offset,
+    AnchorBias, DocumentBuffer, DocumentRevision, EditKind, HistoryDirection, Selection,
+    SourceSpan, TextAnchor, Utf8Offset,
 };
 use umark_markdown::ParsedDocument;
 use umark_theme::{ThemeId, UmarkTheme};
@@ -36,6 +37,8 @@ pub enum RichEditorError {
     Input(RichInputError),
     /// Grapheme navigation rejected stale or inexact source geometry.
     Cursor(crate::cursor::CursorError),
+    /// Mounted visual geometry could not map a pointer-like navigation target.
+    HitTest(crate::hit_test::HitTestError),
     /// Clipboard projection, staging, or platform writing failed.
     Clipboard(crate::clipboard::RichClipboardError),
     /// A requested selection edge was not an exact document boundary.
@@ -56,6 +59,8 @@ pub enum RichEditorError {
     CompositionActive,
     /// Pure lossless formatting planning rejected the current source context.
     FormattingRejected(crate::formatting::FormattingIssue),
+    /// Pure block planning could not prove an exact source-preserving edit.
+    BlockPlanRejected(crate::input_rules::BlockPlanIssue),
 }
 
 impl core::fmt::Display for RichEditorError {
@@ -65,6 +70,7 @@ impl core::fmt::Display for RichEditorError {
             Self::Projection(error) => error.fmt(formatter),
             Self::Input(error) => error.fmt(formatter),
             Self::Cursor(error) => error.fmt(formatter),
+            Self::HitTest(error) => error.fmt(formatter),
             Self::Clipboard(error) => error.fmt(formatter),
             Self::Document(error) => error.fmt(formatter),
             Self::ReadOnly { operation } => {
@@ -81,6 +87,11 @@ impl core::fmt::Display for RichEditorError {
                 "cannot accept a committed rich projection during input-method composition",
             ),
             Self::FormattingRejected(issue) => write!(
+                formatter,
+                "{} rejected: {} ({:?})",
+                issue.operation, issue.reason, issue.source_span
+            ),
+            Self::BlockPlanRejected(issue) => write!(
                 formatter,
                 "{} rejected: {} ({:?})",
                 issue.operation, issue.reason, issue.source_span
@@ -109,6 +120,12 @@ impl From<crate::cursor::CursorError> for RichEditorError {
     }
 }
 
+impl From<crate::hit_test::HitTestError> for RichEditorError {
+    fn from(error: crate::hit_test::HitTestError) -> Self {
+        Self::HitTest(error)
+    }
+}
+
 impl From<crate::clipboard::RichClipboardError> for RichEditorError {
     fn from(error: crate::clipboard::RichClipboardError) -> Self {
         Self::Clipboard(error)
@@ -129,7 +146,29 @@ pub struct RichEditor {
     pending_composition_template: Option<crate::formatting::PendingCompositionTemplate>,
     state: crate::editor_state::RichEditorState,
     drag_anchor: Option<TextAnchor>,
+    block_input_origin: Option<BlockInputOrigin>,
+    pending_block_input: Option<PendingBlockInput>,
+    preferred_vertical_x: Option<Pixels>,
+    image_resources: crate::image_resource::RichImageResourceStore,
+    image_requests_deferred: bool,
     _subscriptions: [Subscription; 2],
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct BlockInputOrigin {
+    line_start: Utf8Offset,
+    revision: DocumentRevision,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct PendingBlockInput {
+    line_start: Utf8Offset,
+    revision: DocumentRevision,
+    prefix_span: SourceSpan,
+    prefix_source: String,
+    event: crate::input_rules::BlockInputEvent,
+    context: crate::input_rules::BlockInputContext,
+    candidate: crate::input_rules::BlockInputRuleCandidate,
 }
 
 impl gpui::EventEmitter<RichEditorEvent> for RichEditor {}
@@ -169,6 +208,11 @@ impl RichEditor {
             pending_composition_template: None,
             state: crate::editor_state::RichEditorState::new(focus_handle, theme, selection),
             drag_anchor: None,
+            block_input_origin: None,
+            pending_block_input: None,
+            preferred_vertical_x: None,
+            image_resources: crate::image_resource::RichImageResourceStore::default(),
+            image_requests_deferred: false,
             _subscriptions: [focus_subscription, blur_subscription],
         }
     }
@@ -193,6 +237,7 @@ impl RichEditor {
         editor.state.layout_revision = projection.revision();
         editor.parsed = Some(parsed);
         editor.projection = Some(projection);
+        editor.image_requests_deferred = true;
         Ok(editor)
     }
 
@@ -268,6 +313,21 @@ impl RichEditor {
         let revision = projection.revision();
         self.parsed = Some(parsed);
         self.projection = Some(projection);
+        let block_input_selection_still_valid = self.state.selection.is_collapsed()
+            && selection.is_collapsed()
+            && self.state.selection.head.offset == selection.head.offset
+            && self.block_input_origin.is_some_and(|origin| {
+                Self::block_input_origin_matches_selection(
+                    self.document.read(cx),
+                    origin.line_start,
+                    origin.revision,
+                    selection,
+                )
+            });
+        if self.state.selection != selection && !block_input_selection_still_valid {
+            self.block_input_origin = None;
+            self.pending_block_input = None;
+        }
         self.state.selection = selection;
         if let Some(pending) = self.state.pending_inline_format {
             self.set_pending_inline_format(pending.retained_for_selection(selection), cx);
@@ -281,9 +341,148 @@ impl RichEditor {
         }
         self.state.layout_revision = revision;
         self.state.clear_error();
+        if let Some(projection) = self.projection.as_ref()
+            && let Err(error) = self.image_resources.prune_for_projection(projection)
+        {
+            self.state.record_error("rich image resource prune", error);
+        }
+        self.image_requests_deferred = true;
         cx.emit(RichEditorEvent::ProjectionChanged { revision });
         cx.notify();
         Ok(true)
+    }
+
+    fn projected_local_image_requests(&self) -> Vec<crate::presentation::ImagePresentationRequest> {
+        let Some(projection) = self.projection.as_ref() else {
+            return Vec::new();
+        };
+        let mut prioritized_blocks = Vec::new();
+        let mut seen = BTreeSet::new();
+        for block_index in self.state.layouts.iter().map(|layout| layout.block_index) {
+            if seen.insert(block_index) {
+                prioritized_blocks.push(block_index);
+            }
+        }
+        let viewport_height = self
+            .state
+            .viewport_bounds
+            .map_or(0.0, |bounds| f32::from(bounds.size.height));
+        for block_index in self
+            .state
+            .block_viewport
+            .plan(f32::from(self.state.scroll_y), viewport_height, None)
+            .indices()
+        {
+            if seen.insert(block_index) {
+                prioritized_blocks.push(block_index);
+            }
+        }
+        for block_index in 0..projection.blocks().len() {
+            if seen.insert(block_index) {
+                prioritized_blocks.push(block_index);
+            }
+        }
+        prioritized_blocks
+            .into_iter()
+            .filter_map(|block_index| projection.semantic_regions(block_index))
+            .flat_map(|regions| regions.iter())
+            .filter_map(|region| {
+                let crate::semantic_projection::RichSemanticRegionKind::Image(image) = &region.kind
+                else {
+                    return None;
+                };
+                if image.destination.is_truncated()
+                    || !matches!(
+                        image.resource,
+                        crate::semantic_projection::ImageResourceKind::LocalRelative
+                            | crate::semantic_projection::ImageResourceKind::LocalAbsolute
+                    )
+                {
+                    return None;
+                }
+                Some(crate::presentation::ImagePresentationRequest {
+                    revision: projection.revision(),
+                    node_id: region.node_id,
+                    source_span: region.source_span,
+                    descriptor: image.clone(),
+                })
+            })
+            .take(crate::image_resource::MAX_TRACKED_IMAGE_REQUESTS)
+            .collect()
+    }
+
+    fn emit_local_image_requests(&mut self, cx: &mut Context<Self>) {
+        let requests = self.projected_local_image_requests();
+        for request in requests {
+            match self.image_resources.prepare(request) {
+                Ok(crate::image_resource::ImageRequestPreparation::Dispatch(ticket)) => {
+                    cx.emit(RichEditorEvent::ImageResourceRequested { ticket });
+                }
+                Ok(crate::image_resource::ImageRequestPreparation::Coalesced { .. }) => {}
+                Err(crate::image_resource::ImageResourceError::ConcurrentRequestLimit {
+                    ..
+                }) => {
+                    break;
+                }
+                Err(error) => {
+                    self.state
+                        .record_error("rich image resource request", error);
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Accepts one validated decoded image from the application resource lane.
+    ///
+    /// The exact request generation must still be loading. This method never
+    /// resolves a path or reads bytes itself.
+    pub fn accept_image_loaded(
+        &mut self,
+        ticket: &crate::image_resource::ImageResourceTicket,
+        image: Arc<gpui::RenderImage>,
+        cx: &mut Context<Self>,
+    ) -> Result<
+        crate::image_resource::ImageCompletionDisposition,
+        crate::image_resource::ImageResourceError,
+    > {
+        let result = self.image_resources.accept_loaded(ticket, image);
+        self.image_requests_deferred = true;
+        cx.notify();
+        result
+    }
+
+    /// Accepts one bounded failure from the application image-resource lane.
+    pub fn accept_image_failed(
+        &mut self,
+        ticket: &crate::image_resource::ImageResourceTicket,
+        message: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<
+        crate::image_resource::ImageCompletionDisposition,
+        crate::image_resource::ImageResourceError,
+    > {
+        let result = self.image_resources.accept_failed(ticket, message);
+        self.image_requests_deferred = true;
+        cx.notify();
+        result
+    }
+
+    /// Clears path-sensitive image state without rebuilding this editor.
+    pub fn invalidate_image_resources(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> crate::image_resource::ImagePruneReport {
+        let report = self.image_resources.clear();
+        self.image_requests_deferred = true;
+        cx.notify();
+        report
+    }
+
+    /// Returns bounded decoded-image resource usage for diagnostics.
+    #[must_use]
+    pub const fn image_resource_usage(&self) -> crate::image_resource::ImageResourceUsage {
+        self.image_resources.usage()
     }
 
     /// Complete resolved theme identifier.
@@ -834,7 +1033,10 @@ impl RichEditor {
         if self.state.selection == selection {
             return Ok(false);
         }
+        self.block_input_origin = None;
+        self.pending_block_input = None;
         self.state.selection = selection;
+        self.preferred_vertical_x = None;
         if let Some(pending) = self.state.pending_inline_format {
             self.set_pending_inline_format(pending.retained_for_selection(selection), cx);
         }
@@ -866,7 +1068,7 @@ impl RichEditor {
         cx: &mut Context<Self>,
     ) {
         if let Err(error) = self.try_replace_committed(requested_visual_utf16, replacement, cx) {
-            self.record_error("committed input", error, cx);
+            self.record_editor_error("committed input", error, cx);
         }
     }
 
@@ -924,6 +1126,39 @@ impl RichEditor {
                 return Ok(());
             }
         }
+        let planned_selection = crate::input::resolve_visual_selection(
+            self.document.read(cx),
+            &projection,
+            requested_visual_utf16.clone(),
+            selection,
+        )?;
+        let block_input_origin =
+            self.block_input_origin_for_edit(&projection, planned_selection, cx);
+        if let Some((outcome, caret)) = self.try_commit_tracked_block_prefix(
+            &projection,
+            block_input_origin,
+            planned_selection,
+            replacement,
+            cx,
+        )? {
+            if let Err(error) = self.finish_input(outcome, cx) {
+                match error {
+                    RichEditorError::Projection(error) => {
+                        self.state
+                            .record_error("tracked block prefix optimistic projection", error);
+                    }
+                    other => return Err(other),
+                }
+            }
+            self.refresh_block_input_after_commit(
+                block_input_origin,
+                planned_selection,
+                replacement,
+                caret,
+                cx,
+            )?;
+            return Ok(());
+        }
         let outcome = self.document.update(cx, |document, _| {
             crate::input::replace_committed(
                 document,
@@ -934,19 +1169,123 @@ impl RichEditor {
                 EditKind::Rich,
             )
         })?;
-        let caret_after_space = match &outcome {
+        let committed_caret = match &outcome {
             RichInputOutcome::Transaction { outcome, .. }
-                if replacement == " " && outcome.selection_after().is_collapsed() =>
+                if outcome.is_changed() && outcome.selection_after().is_collapsed() =>
             {
                 Some(outcome.selection_after().head)
             }
             _ => None,
         };
         self.finish_input(outcome, cx)?;
-        if let Some(caret) = caret_after_space {
-            self.apply_heading_trigger_after_commit(caret, cx)?;
+        if let Some(caret) = committed_caret {
+            self.refresh_block_input_after_commit(
+                block_input_origin,
+                planned_selection,
+                replacement,
+                caret,
+                cx,
+            )?;
+            if replacement == " " {
+                self.apply_heading_trigger_after_commit(caret, cx)?;
+            }
         }
         Ok(())
+    }
+
+    fn try_commit_tracked_block_prefix(
+        &mut self,
+        projection: &RichProjection,
+        origin: Option<BlockInputOrigin>,
+        selection: Selection,
+        replacement: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<Option<(RichInputOutcome, TextAnchor)>, RichEditorError> {
+        let Some(origin) = origin else {
+            return Ok(None);
+        };
+        if replacement.is_empty() || replacement.contains(['\r', '\n']) || !selection.is_collapsed()
+        {
+            return Ok(None);
+        }
+        let block_index = match projection.block_for_source(selection.head.offset) {
+            Some(block_index) => block_index,
+            None => return Ok(None),
+        };
+        let Some(block) = projection.block(block_index) else {
+            return Ok(None);
+        };
+        if matches!(
+            block.kind,
+            RichBlockKind::Paragraph | RichBlockKind::SyntheticEmpty
+        ) {
+            return Ok(None);
+        }
+        let (prefix, context) = {
+            let document = self.document.read(cx);
+            if !Self::block_input_origin_matches_selection(
+                document,
+                origin.line_start,
+                origin.revision,
+                selection,
+            ) {
+                return Ok(None);
+            }
+            let line = document.utf8_to_line(selection.head.offset)?;
+            let content = document.line_content_span(line)?;
+            if content.start() != origin.line_start || content.end() != selection.head.offset {
+                return Ok(None);
+            }
+            let proposed_len = content
+                .len_bytes()
+                .checked_add(replacement.len())
+                .ok_or(ProjectionError::CoordinateOverflow)?;
+            if proposed_len > crate::input_rules::MAX_BLOCK_RULE_PREFIX_BYTES {
+                return Ok(None);
+            }
+            let mut prefix = document.slice_to_string(content)?;
+            prefix.push_str(replacement);
+            let context = crate::input_rules::BlockInputContext {
+                thematic_break_safe: thematic_break_context_is_safe(document, line, &prefix),
+                ..crate::input_rules::BlockInputContext::paragraph()
+            };
+            (prefix, context)
+        };
+        let has_candidate = [
+            crate::input_rules::BlockInputEvent::CommittedSpace,
+            crate::input_rules::BlockInputEvent::Enter,
+        ]
+        .into_iter()
+        .any(|event| {
+            matches!(
+                crate::input_rules::block_input_rule_candidate(&prefix, event, context),
+                crate::input_rules::BlockInputRuleDecision::Candidate(_)
+            )
+        });
+        if !has_candidate && !block_input_prefix_may_continue(&prefix) {
+            return Ok(None);
+        }
+        let insertion = SourceSpan::empty_at(selection.head.offset);
+        let outcome = self.document.update(cx, |document, _| {
+            crate::input::replace_source_span(
+                document,
+                projection,
+                block_index,
+                selection,
+                insertion,
+                replacement,
+                EditKind::Rich,
+            )
+        })?;
+        let caret = match &outcome {
+            RichInputOutcome::Transaction { outcome, .. }
+                if outcome.is_changed() && outcome.selection_after().is_collapsed() =>
+            {
+                outcome.selection_after().head
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some((outcome, caret)))
     }
 
     fn apply_heading_trigger_after_commit(
@@ -970,6 +1309,361 @@ impl RichEditor {
         Ok(true)
     }
 
+    fn block_input_origin_for_edit(
+        &self,
+        projection: &RichProjection,
+        selection: Selection,
+        cx: &App,
+    ) -> Option<BlockInputOrigin> {
+        if let Some(origin) = self.block_input_origin {
+            let document = self.document.read(cx);
+            if Self::block_input_origin_matches_selection(
+                document,
+                origin.line_start,
+                origin.revision,
+                selection,
+            ) {
+                return Some(origin);
+            }
+        }
+        if !selection.is_collapsed() {
+            return None;
+        }
+        let block_index = projection.block_for_source(selection.head.offset)?;
+        let block = projection.block(block_index)?;
+        if !matches!(
+            block.kind,
+            RichBlockKind::Paragraph | RichBlockKind::SyntheticEmpty
+        ) {
+            return None;
+        }
+        let document = self.document.read(cx);
+        let line = document.utf8_to_line(selection.head.offset).ok()?;
+        let line_start = document.line_start_utf8(line).ok()?;
+        (selection.head.offset == line_start).then_some(BlockInputOrigin {
+            line_start,
+            revision: document.revision(),
+        })
+    }
+
+    pub(crate) fn block_input_origin_matches_selection(
+        document: &DocumentBuffer,
+        line_start: Utf8Offset,
+        revision: DocumentRevision,
+        selection: Selection,
+    ) -> bool {
+        selection.is_collapsed()
+            && revision == document.revision()
+            && document
+                .utf8_to_line(selection.head.offset)
+                .and_then(|line| document.line_start_utf8(line))
+                .is_ok_and(|current_line_start| current_line_start == line_start)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn thematic_block_input_tracking_for_test(&self) -> (bool, bool) {
+        (
+            self.block_input_origin.is_some(),
+            self.pending_block_input.as_ref().is_some_and(|pending| {
+                matches!(
+                    pending.candidate,
+                    crate::input_rules::BlockInputRuleCandidate::ThematicBreak { .. }
+                )
+            }),
+        )
+    }
+
+    fn refresh_block_input_after_commit(
+        &mut self,
+        origin: Option<BlockInputOrigin>,
+        selection_before: Selection,
+        replacement: &str,
+        caret: TextAnchor,
+        cx: &mut Context<Self>,
+    ) -> Result<(), RichEditorError> {
+        let Some(origin) = origin else {
+            self.block_input_origin = None;
+            self.pending_block_input = None;
+            return Ok(());
+        };
+        if replacement.contains('\r')
+            || replacement.contains('\n')
+            || caret.offset < origin.line_start
+        {
+            self.block_input_origin = None;
+            self.pending_block_input = None;
+            return Ok(());
+        }
+        let revision = self.document.read(cx).revision();
+        self.block_input_origin = Some(BlockInputOrigin {
+            line_start: origin.line_start,
+            revision,
+        });
+        let (prefix_span, prefix, context, found, retained_existing) = {
+            let document = self.document.read(cx);
+            let line = document.utf8_to_line(caret.offset)?;
+            let content_span = document.line_content_span(line)?;
+            if content_span.start() != origin.line_start || content_span.end() != caret.offset {
+                (
+                    SourceSpan::empty_at(origin.line_start),
+                    String::new(),
+                    crate::input_rules::BlockInputContext::paragraph(),
+                    None,
+                    false,
+                )
+            } else {
+                let prefix_span = SourceSpan::try_new(origin.line_start, caret.offset)?;
+                if prefix_span.len_bytes() > crate::input_rules::MAX_BLOCK_RULE_PREFIX_BYTES {
+                    (
+                        prefix_span,
+                        String::new(),
+                        crate::input_rules::BlockInputContext::paragraph(),
+                        None,
+                        false,
+                    )
+                } else {
+                    let prefix = document.slice_to_string(prefix_span)?;
+                    let context = crate::input_rules::BlockInputContext {
+                        thematic_break_safe: thematic_break_context_is_safe(
+                            document, line, &prefix,
+                        ),
+                        ..crate::input_rules::BlockInputContext::paragraph()
+                    };
+                    let found = [
+                        crate::input_rules::BlockInputEvent::CommittedSpace,
+                        crate::input_rules::BlockInputEvent::Enter,
+                    ]
+                    .into_iter()
+                    .find_map(|event| {
+                        match crate::input_rules::block_input_rule_candidate(
+                            &prefix, event, context,
+                        ) {
+                            crate::input_rules::BlockInputRuleDecision::Candidate(candidate) => {
+                                Some((event, candidate))
+                            }
+                            crate::input_rules::BlockInputRuleDecision::NoMatch
+                            | crate::input_rules::BlockInputRuleDecision::RequiresSplit(_) => None,
+                        }
+                    });
+                    let retained_existing =
+                        self.pending_block_input.as_ref().is_some_and(|pending| {
+                            pending.line_start == origin.line_start
+                                && selection_before.ordered_span().start()
+                                    >= pending.prefix_span.end()
+                                && document
+                                    .slice_to_string(pending.prefix_span)
+                                    .is_ok_and(|source| source == pending.prefix_source)
+                        });
+                    (prefix_span, prefix, context, found, retained_existing)
+                }
+            }
+        };
+        if let Some((event, candidate)) = found {
+            self.pending_block_input = Some(PendingBlockInput {
+                line_start: origin.line_start,
+                revision,
+                prefix_span,
+                prefix_source: prefix,
+                event,
+                context,
+                candidate,
+            });
+        } else if retained_existing {
+            if let Some(pending) = self.pending_block_input.as_mut() {
+                pending.revision = revision;
+            }
+        } else if !block_input_prefix_may_continue(&prefix) {
+            self.block_input_origin = None;
+            self.pending_block_input = None;
+        } else {
+            self.pending_block_input = None;
+        }
+        Ok(())
+    }
+
+    fn try_pending_block_input_enter(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Result<bool, RichEditorError> {
+        let Some(pending) = self.pending_block_input.clone() else {
+            return Ok(false);
+        };
+        // Enter consumes the candidate regardless of success. A rejected or
+        // stale candidate must never survive to a later line/selection.
+        self.block_input_origin = None;
+        self.pending_block_input = None;
+        let selection = self.state.selection;
+        let revision = self.document.read(cx).revision();
+        if pending.revision != revision
+            || !selection.is_collapsed()
+            || selection.head.offset < pending.prefix_span.end()
+        {
+            return Ok(false);
+        }
+        {
+            let document = self.document.read(cx);
+            let line = document.utf8_to_line(selection.head.offset)?;
+            let line_start = document.line_start_utf8(line)?;
+            let line_content = document.line_content_span(line)?;
+            if line_start != pending.line_start
+                || line_content.start() != pending.line_start
+                || line_content.end() != selection.head.offset
+            {
+                return Err(RichEditorError::BlockPlanRejected(
+                    crate::input_rules::BlockPlanIssue {
+                        operation: "block input rule",
+                        reason: "Enter requires the exact end of the candidate physical line",
+                        source_span: Some(line_content),
+                    },
+                ));
+            }
+        }
+        let operation_span = SourceSpan::try_new(pending.line_start, selection.head.offset)?;
+        let content_span = SourceSpan::try_new(pending.prefix_span.end(), selection.head.offset)?;
+        let content_source =
+            if content_span.len_bytes() <= crate::list::MAX_LIST_ITEM_EVIDENCE_BYTES {
+                self.document.read(cx).slice_to_string(content_span)?
+            } else {
+                return Err(RichEditorError::BlockPlanRejected(
+                    crate::input_rules::BlockPlanIssue {
+                        operation: "block input rule",
+                        reason: "candidate content exceeds bounded block evidence",
+                        source_span: Some(content_span),
+                    },
+                ));
+            };
+        let line_ending = self.document.read(cx).preferred_line_ending();
+        let decision = match &pending.candidate {
+            crate::input_rules::BlockInputRuleCandidate::CodeFence { .. } => {
+                if !content_span.is_empty() {
+                    crate::input_rules::BlockEditDecision::RequiresSplit(
+                        crate::input_rules::BlockPlanIssue {
+                            operation: "code fence input rule",
+                            reason: "code-fence candidate acquired unexpected trailing content",
+                            source_span: Some(operation_span),
+                        },
+                    )
+                } else {
+                    crate::input_rules::plan_code_fence_enter(
+                        pending.prefix_span,
+                        &pending.prefix_source,
+                        line_ending,
+                        pending.context,
+                    )
+                }
+            }
+            crate::input_rules::BlockInputRuleCandidate::ThematicBreak { .. } => {
+                if !content_span.is_empty() {
+                    crate::input_rules::BlockEditDecision::RequiresSplit(
+                        crate::input_rules::BlockPlanIssue {
+                            operation: "thematic break input rule",
+                            reason: "thematic-break candidate acquired unexpected trailing content",
+                            source_span: Some(operation_span),
+                        },
+                    )
+                } else {
+                    crate::input_rules::plan_thematic_break_enter(
+                        pending.prefix_span,
+                        &pending.prefix_source,
+                        line_ending,
+                        pending.context,
+                    )
+                }
+            }
+            crate::input_rules::BlockInputRuleCandidate::Bullet { marker } => {
+                let marker_source = marker.to_string();
+                crate::list::plan_list_enter(crate::list::ListEnterRequest {
+                    prefix_span: pending.prefix_span,
+                    prefix_source: &pending.prefix_source,
+                    indent_source: "",
+                    marker_source: &marker_source,
+                    content_span,
+                    content_source: &content_source,
+                    caret: selection.head.offset,
+                    line_ending,
+                    task: false,
+                    depth: 0,
+                    outdent_span: None,
+                    outdent_source: None,
+                })
+            }
+            crate::input_rules::BlockInputRuleCandidate::Ordered { number, delimiter } => {
+                let marker_source = format!("{number}{delimiter}");
+                crate::list::plan_list_enter(crate::list::ListEnterRequest {
+                    prefix_span: pending.prefix_span,
+                    prefix_source: &pending.prefix_source,
+                    indent_source: "",
+                    marker_source: &marker_source,
+                    content_span,
+                    content_source: &content_source,
+                    caret: selection.head.offset,
+                    line_ending,
+                    task: false,
+                    depth: 0,
+                    outdent_span: None,
+                    outdent_source: None,
+                })
+            }
+            crate::input_rules::BlockInputRuleCandidate::Task { .. } => {
+                crate::list::plan_list_enter(crate::list::ListEnterRequest {
+                    prefix_span: pending.prefix_span,
+                    prefix_source: &pending.prefix_source,
+                    indent_source: "",
+                    marker_source: "-",
+                    content_span,
+                    content_source: &content_source,
+                    caret: selection.head.offset,
+                    line_ending,
+                    task: true,
+                    depth: 0,
+                    outdent_span: None,
+                    outdent_source: None,
+                })
+            }
+            crate::input_rules::BlockInputRuleCandidate::BlockQuote => {
+                crate::blockquote::plan_blockquote_enter(
+                    crate::blockquote::BlockquoteEnterRequest {
+                        prefix_span: pending.prefix_span,
+                        prefix_source: &pending.prefix_source,
+                        active_layer_span: pending.prefix_span,
+                        active_layer_source: &pending.prefix_source,
+                        content_span,
+                        content_source: &content_source,
+                        caret: selection.head.offset,
+                        line_ending,
+                    },
+                )
+            }
+        };
+        let plan = match decision {
+            crate::input_rules::BlockEditDecision::Apply(plan) => plan,
+            crate::input_rules::BlockEditDecision::NoOp => return Ok(true),
+            crate::input_rules::BlockEditDecision::RequiresSplit(issue) => {
+                if let Some(source_span) = issue.source_span {
+                    cx.emit(RichEditorEvent::RequestEditInSplit { source_span });
+                }
+                return Err(RichEditorError::BlockPlanRejected(issue));
+            }
+        };
+        let outcome = self.document.update(cx, |document, _| {
+            crate::input::apply_block_input_plan(
+                document,
+                crate::input::BlockInputApplication {
+                    selection_before: selection,
+                    operation_span,
+                    prefix_span: pending.prefix_span,
+                    prefix_source: &pending.prefix_source,
+                    event: pending.event,
+                    context: pending.context,
+                    expected_candidate: &pending.candidate,
+                    plan: &plan,
+                },
+            )
+        })?;
+        self.finish_input(outcome, cx)?;
+        Ok(true)
+    }
+
     /// Applies one exact marked-text callback.
     pub fn replace_marked(
         &mut self,
@@ -984,7 +1678,7 @@ impl RichEditor {
             relative_selection_utf16,
             cx,
         ) {
-            self.record_error("marked input", error, cx);
+            self.record_editor_error("marked input", error, cx);
         }
     }
 
@@ -1088,6 +1782,18 @@ impl RichEditor {
             }
             crate::ime::MarkedTextAction::Cancel | crate::ime::MarkedTextAction::Ignore => None,
         };
+        let block_input_origin = match action {
+            crate::ime::MarkedTextAction::Begin | crate::ime::MarkedTextAction::Update => {
+                let planned_selection = crate::input::resolve_visual_selection(
+                    self.document.read(cx),
+                    &projection,
+                    requested_visual_utf16.clone(),
+                    selection,
+                )?;
+                self.block_input_origin_for_edit(&projection, planned_selection, cx)
+            }
+            crate::ime::MarkedTextAction::Cancel | crate::ime::MarkedTextAction::Ignore => None,
+        };
         let outcome = self.document.update(cx, |document, _| {
             crate::input::replace_marked(
                 document,
@@ -1101,12 +1807,29 @@ impl RichEditor {
         if let Some(template) = prepared_template {
             self.pending_composition_template = Some(template);
         }
+        let changed_revision = match &outcome {
+            RichInputOutcome::Transaction { outcome, .. } if outcome.is_changed() => {
+                Some(outcome.revision_after())
+            }
+            _ => None,
+        };
         self.finish_input(outcome, cx)?;
         if matches!(
             action,
             crate::ime::MarkedTextAction::Cancel | crate::ime::MarkedTextAction::Ignore
         ) {
+            self.block_input_origin = None;
+            self.pending_block_input = None;
             self.set_pending_inline_format(None, cx);
+        } else if replacement.contains('\r') || replacement.contains('\n') {
+            self.block_input_origin = None;
+            self.pending_block_input = None;
+        } else if let (Some(origin), Some(revision)) = (block_input_origin, changed_revision) {
+            self.block_input_origin = Some(BlockInputOrigin {
+                line_start: origin.line_start,
+                revision,
+            });
+            self.pending_block_input = None;
         }
         Ok(())
     }
@@ -1119,7 +1842,7 @@ impl RichEditor {
         cx: &mut Context<Self>,
     ) {
         if let Err(error) = self.try_commit_composition(requested_visual_utf16, replacement, cx) {
-            self.record_error("composition commit", error, cx);
+            self.record_editor_error("composition commit", error, cx);
         }
     }
 
@@ -1255,6 +1978,9 @@ impl RichEditor {
             return Ok(());
         }
 
+        let block_input_origin = self
+            .block_input_origin
+            .filter(|origin| origin.revision == self.document.read(cx).revision());
         let outcome = self.document.update(cx, |document, _| {
             crate::input::commit_marked(
                 document,
@@ -1264,17 +1990,26 @@ impl RichEditor {
                 replacement,
             )
         })?;
-        let caret_after_space = match &outcome {
+        let committed_caret = match &outcome {
             RichInputOutcome::Transaction { outcome, .. }
-                if replacement.ends_with(' ') && outcome.selection_after().is_collapsed() =>
+                if outcome.is_changed() && outcome.selection_after().is_collapsed() =>
             {
                 Some(outcome.selection_after().head)
             }
             _ => None,
         };
         self.finish_input(outcome, cx)?;
-        if let Some(caret) = caret_after_space {
-            self.apply_heading_trigger_after_commit(caret, cx)?;
+        if let Some(caret) = committed_caret {
+            self.refresh_block_input_after_commit(
+                block_input_origin,
+                selection,
+                replacement,
+                caret,
+                cx,
+            )?;
+            if replacement.ends_with(' ') {
+                self.apply_heading_trigger_after_commit(caret, cx)?;
+            }
         }
         Ok(())
     }
@@ -1409,6 +2144,9 @@ impl RichEditor {
                 revision,
                 selection,
             } => {
+                self.block_input_origin = None;
+                self.pending_block_input = None;
+                self.preferred_vertical_x = None;
                 self.state.selection = selection;
                 self.state.pending_reparse = true;
                 self.state.layout_revision = revision;
@@ -1449,6 +2187,20 @@ impl RichEditor {
         cx.notify();
     }
 
+    fn record_editor_error(
+        &mut self,
+        operation: &'static str,
+        error: RichEditorError,
+        cx: &mut Context<Self>,
+    ) {
+        if let RichEditorError::Input(RichInputError::BlockPlanRejected(issue)) = &error
+            && let Some(source_span) = issue.source_span
+        {
+            cx.emit(RichEditorEvent::RequestEditInSplit { source_span });
+        }
+        self.record_error(operation, error, cx);
+    }
+
     /// Selects the complete canonical document.
     pub fn select_all(&mut self, cx: &mut Context<Self>) {
         let selection = crate::selection::select_all(self.document.read(cx).len_bytes());
@@ -1468,6 +2220,175 @@ impl RichEditor {
                 block.source_span
             });
         cx.emit(RichEditorEvent::RequestEditInSplit { source_span });
+    }
+
+    /// Indents one exact list item or inserts four spaces in fenced code.
+    pub fn indent(&mut self, cx: &mut Context<Self>) {
+        if let Err(error) = self.try_indent(cx) {
+            self.record_error("indent", error, cx);
+        }
+    }
+
+    fn try_indent(&mut self, cx: &mut Context<Self>) -> Result<(), RichEditorError> {
+        self.require_mutable("indent")?;
+        if self.document.read(cx).composition().is_some() {
+            return Err(RichEditorError::CompositionActive);
+        }
+        let selection = self.state.selection;
+        if !selection.is_collapsed() {
+            return Err(RichEditorError::UnsupportedStructure {
+                operation: "indent selection",
+                source_span: selection.ordered_span(),
+            });
+        }
+        let projection = self.require_projection()?.clone();
+        let block_index = projection
+            .block_for_source(selection.head.offset)
+            .ok_or(RichEditorError::ProjectionPending)?;
+        let block = projection
+            .block(block_index)
+            .ok_or(RichEditorError::ProjectionPending)?;
+        let parsed = self
+            .parsed
+            .as_ref()
+            .ok_or(RichEditorError::ProjectionPending)?
+            .clone();
+        let (owner, decision) = if crate::input::source_is_in_fenced_code(
+            &projection,
+            selection.head.offset,
+        ) {
+            let context = crate::block_context::fenced_code_context(
+                self.document.read(cx),
+                &parsed,
+                &projection,
+                selection.head,
+            )
+            .map_err(RichEditorError::BlockPlanRejected)?;
+            (
+                context.block_index,
+                context.edit_decision(crate::code_block::CodeBlockEdit::Tab {
+                    caret: selection.head.offset,
+                    spaces: 4,
+                }),
+            )
+        } else {
+            match block.kind {
+                RichBlockKind::List { .. } => {
+                    let context = crate::block_context::list_context(
+                        self.document.read(cx),
+                        &parsed,
+                        &projection,
+                        selection.head,
+                    )
+                    .map_err(RichEditorError::BlockPlanRejected)?;
+                    (context.block_index, context.indent_decision())
+                }
+                RichBlockKind::FencedCode => {
+                    return Err(RichEditorError::BlockPlanRejected(
+                        crate::input_rules::BlockPlanIssue {
+                            operation: "fenced code Tab",
+                            reason: "accepted projection has no exact fenced-code semantic owner",
+                            source_span: Some(block.source_span),
+                        },
+                    ));
+                }
+                RichBlockKind::ThematicBreak
+                | RichBlockKind::Table
+                | RichBlockKind::Raw(_)
+                | RichBlockKind::ReadOnlyStructured
+                | RichBlockKind::RawFallback => {
+                    return Err(RichEditorError::BlockPlanRejected(
+                        crate::input_rules::BlockPlanIssue {
+                            operation: "indent",
+                            reason: "block has no exact editable indentation evidence",
+                            source_span: Some(block.source_span),
+                        },
+                    ));
+                }
+                _ => return Ok(()),
+            }
+        };
+        let _ = self.apply_block_decision(&projection, owner, decision, cx)?;
+        Ok(())
+    }
+
+    /// Removes one parser-proven list indentation layer.
+    pub fn outdent(&mut self, cx: &mut Context<Self>) {
+        if let Err(error) = self.try_outdent(cx) {
+            self.record_error("outdent", error, cx);
+        }
+    }
+
+    fn try_outdent(&mut self, cx: &mut Context<Self>) -> Result<(), RichEditorError> {
+        self.require_mutable("outdent")?;
+        if self.document.read(cx).composition().is_some() {
+            return Err(RichEditorError::CompositionActive);
+        }
+        let selection = self.state.selection;
+        if !selection.is_collapsed() {
+            return Err(RichEditorError::UnsupportedStructure {
+                operation: "outdent selection",
+                source_span: selection.ordered_span(),
+            });
+        }
+        let projection = self.require_projection()?.clone();
+        let parsed = self
+            .parsed
+            .as_ref()
+            .ok_or(RichEditorError::ProjectionPending)?
+            .clone();
+        let context = crate::block_context::list_context(
+            self.document.read(cx),
+            &parsed,
+            &projection,
+            selection.head,
+        )
+        .map_err(RichEditorError::BlockPlanRejected)?;
+        let _ = self.apply_block_decision(
+            &projection,
+            context.block_index,
+            context.outdent_decision(),
+            cx,
+        )?;
+        Ok(())
+    }
+
+    /// Toggles the exact task checkbox owned by the current list item.
+    pub fn toggle_task(&mut self, cx: &mut Context<Self>) {
+        if let Err(error) = self.try_toggle_task(self.state.selection.head, cx) {
+            self.record_error("toggle task", error, cx);
+        }
+    }
+
+    fn try_toggle_task(
+        &mut self,
+        anchor: TextAnchor,
+        cx: &mut Context<Self>,
+    ) -> Result<(), RichEditorError> {
+        self.require_mutable("toggle task")?;
+        if self.document.read(cx).composition().is_some() {
+            return Err(RichEditorError::CompositionActive);
+        }
+        let projection = self.require_projection()?.clone();
+        let parsed = self
+            .parsed
+            .as_ref()
+            .ok_or(RichEditorError::ProjectionPending)?
+            .clone();
+        let context = crate::block_context::list_context(
+            self.document.read(cx),
+            &parsed,
+            &projection,
+            anchor,
+        )
+        .map_err(RichEditorError::BlockPlanRejected)?;
+        let _ = self.apply_block_decision(
+            &projection,
+            context.block_index,
+            context.task_toggle_decision(false),
+            cx,
+        )?;
+        Ok(())
     }
 
     /// Moves left/right by one extended grapheme within parser-proven content.
@@ -1512,6 +2433,72 @@ impl RichEditor {
         }
     }
 
+    /// Moves to the nearest grapheme on the previous or next mounted visual line.
+    pub fn move_vertical(&mut self, forward: bool, extend: bool, cx: &mut Context<Self>) {
+        if self.document.read(cx).composition().is_some() {
+            return;
+        }
+        let result: Result<Option<(TextAnchor, Pixels)>, RichEditorError> = (|| {
+            let projection = self.require_projection()?;
+            let current = self.state.selection;
+            let visual =
+                projection.source_anchor_to_visual_utf16(self.document.read(cx), current.head)?;
+            let lines: Vec<_> = self
+                .state
+                .layouts
+                .iter()
+                .flat_map(|layout| layout.lines.iter())
+                .collect();
+            let current_index = lines
+                .iter()
+                .position(|line| {
+                    line.contains_visual_utf16(visual) || visual == line.next_visual_utf16_start
+                })
+                .ok_or(RichEditorError::ProjectionPending)?;
+            let target_index = if forward {
+                current_index
+                    .checked_add(1)
+                    .filter(|index| *index < lines.len())
+            } else {
+                current_index.checked_sub(1)
+            };
+            let Some(target_index) = target_index else {
+                return Ok(None);
+            };
+            let preferred_x = self.preferred_vertical_x.or_else(|| {
+                crate::selection_geometry::caret_bounds(&self.state.layouts, visual)
+                    .map(|bounds| bounds.origin.x)
+            });
+            let preferred_x = preferred_x.ok_or(RichEditorError::ProjectionPending)?;
+            let target = lines[target_index];
+            let target_point = point(preferred_x, target.origin.y + target.height / 2.0);
+            let destination = crate::hit_test::source_anchor_for_point(
+                self.document.read(cx),
+                projection,
+                &self.state.layouts,
+                target_point,
+                AnchorBias::After,
+            )?;
+            Ok(Some((destination, preferred_x)))
+        })();
+        match result {
+            Ok(Some((destination, preferred_x))) => {
+                let current = self.state.selection;
+                let selection = if extend {
+                    Selection::new(current.anchor, destination)
+                } else {
+                    Selection::collapsed(destination)
+                };
+                match self.set_selection(selection, cx) {
+                    Ok(_) => self.preferred_vertical_x = Some(preferred_x),
+                    Err(error) => self.record_error("vertical cursor movement", error, cx),
+                }
+            }
+            Ok(None) => {}
+            Err(error) => self.record_error("vertical cursor movement", error, cx),
+        }
+    }
+
     fn horizontal_destination(
         &self,
         from: Utf8Offset,
@@ -1519,45 +2506,97 @@ impl RichEditor {
         cx: &App,
     ) -> Result<Utf8Offset, RichEditorError> {
         let projection = self.require_projection()?;
-        let block_index = projection
+        Self::horizontal_destination_in_projection(
+            self.document.read(cx),
+            projection,
+            from,
+            forward,
+        )
+    }
+
+    pub(crate) fn horizontal_destination_in_projection(
+        document: &DocumentBuffer,
+        projection: &RichProjection,
+        from: Utf8Offset,
+        forward: bool,
+    ) -> Result<Utf8Offset, RichEditorError> {
+        let current_block = projection
             .block_for_source(from)
             .ok_or(RichEditorError::ProjectionPending)?;
-        let block = projection
-            .block(block_index)
-            .ok_or(RichEditorError::ProjectionPending)?;
-        let span = effective_content_span(block);
-        let fragment = self.document.read(cx).slice_to_string(span)?;
-        let within = if forward {
-            crate::cursor::next_grapheme(&fragment, span, from)
+        let block_indices: Box<dyn Iterator<Item = usize>> = if forward {
+            Box::new(current_block..projection.blocks().len())
         } else {
-            crate::cursor::previous_grapheme(&fragment, span, from)
+            Box::new((0..=current_block).rev())
         };
-        match within {
-            Ok(Some(destination)) => Ok(destination),
-            Ok(None) if forward => Ok(projection
-                .block(block_index.saturating_add(1))
-                .and_then(|next| next.content_span)
-                .map_or(span.end(), |next| next.start())),
-            Ok(None) => Ok(block_index
-                .checked_sub(1)
-                .and_then(|previous| projection.block(previous))
-                .and_then(|previous| previous.content_span)
-                .map_or(span.start(), |previous| previous.end())),
-            Err(error) => Err(RichEditorError::Cursor(error)),
+        for block_index in block_indices {
+            let block = projection
+                .block(block_index)
+                .ok_or(RichEditorError::ProjectionPending)?;
+            if !block.permits_identity_editing() {
+                let edge = if forward {
+                    block.source_span.end()
+                } else {
+                    block.source_span.start()
+                };
+                if (forward && edge > from) || (!forward && edge < from) {
+                    return Ok(edge);
+                }
+                continue;
+            }
+            let segments: Box<dyn Iterator<Item = &crate::projection_map::VisualSegment>> =
+                if forward {
+                    Box::new(block.visual_map.segments().iter())
+                } else {
+                    Box::new(block.visual_map.segments().iter().rev())
+                };
+            for segment in segments {
+                let crate::projection_map::VisualSource::Span(span) = segment.source() else {
+                    continue;
+                };
+                if forward && span.end() <= from {
+                    continue;
+                }
+                if !forward && span.start() >= from {
+                    continue;
+                }
+                match segment.kind() {
+                    crate::projection_map::VisualSegmentKind::EditableIdentity => {
+                        if !span.contains_inclusive_end(from) {
+                            return Ok(if forward { span.start() } else { span.end() });
+                        }
+                        let fragment = document.slice_to_string(span)?;
+                        let destination = if forward {
+                            crate::cursor::next_grapheme(&fragment, span, from)?
+                        } else {
+                            crate::cursor::previous_grapheme(&fragment, span, from)?
+                        };
+                        if let Some(destination) = destination {
+                            return Ok(destination);
+                        }
+                    }
+                    crate::projection_map::VisualSegmentKind::AtomicSemantic => {
+                        return Ok(if forward { span.end() } else { span.start() });
+                    }
+                    crate::projection_map::VisualSegmentKind::HiddenMarker
+                    | crate::projection_map::VisualSegmentKind::SyntheticReadOnly
+                    | crate::projection_map::VisualSegmentKind::BlockSeparator => {}
+                }
+            }
         }
+        Ok(from)
     }
 
     /// Deletes the previous grapheme or parser-proven heading prefix.
     pub fn backspace(&mut self, cx: &mut Context<Self>) {
         if let Err(error) = self.try_delete(false, cx) {
-            self.record_error("backspace", error, cx);
+            self.record_editor_error("backspace", error, cx);
         }
     }
 
     /// Deletes the next grapheme.
     pub fn delete_forward(&mut self, cx: &mut Context<Self>) {
         if let Err(error) = self.try_delete(true, cx) {
-            self.record_error("delete forward", error, cx);
+            self.record_editor_error("delete forward", error, cx);
         }
     }
 
@@ -1575,6 +2614,46 @@ impl RichEditor {
         let block = projection
             .block(block_index)
             .ok_or(RichEditorError::ProjectionPending)?;
+        if matches!(
+            block.kind,
+            RichBlockKind::ThematicBreak
+                | RichBlockKind::Table
+                | RichBlockKind::Raw(_)
+                | RichBlockKind::ReadOnlyStructured
+                | RichBlockKind::RawFallback
+        ) {
+            cx.emit(RichEditorEvent::RequestEditInSplit {
+                source_span: block.source_span,
+            });
+            return Err(RichEditorError::UnsupportedStructure {
+                operation: if forward {
+                    "delete read-only block"
+                } else {
+                    "backspace read-only block"
+                },
+                source_span: block.source_span,
+            });
+        }
+        if !forward && selection.is_collapsed() && block.kind == RichBlockKind::BlockQuote {
+            let parsed = self
+                .parsed
+                .as_ref()
+                .ok_or(RichEditorError::ProjectionPending)?
+                .clone();
+            let context = crate::block_context::blockquote_context(
+                self.document.read(cx),
+                &parsed,
+                &projection,
+                selection.head,
+            )
+            .map_err(RichEditorError::BlockPlanRejected)?;
+            let decision = context.backspace_decision();
+            if !matches!(decision, crate::input_rules::BlockEditDecision::NoOp) {
+                let _ =
+                    self.apply_block_decision(&projection, context.block_index, decision, cx)?;
+                return Ok(());
+            }
+        }
         let (range, parser_proven_structural) = if !selection.is_collapsed() {
             let range = selection.ordered_span();
             if !crate::clipboard::deletion_is_structure_safe(
@@ -1635,6 +2714,14 @@ impl RichEditor {
             });
         }
         self.set_pending_inline_format(None, cx);
+        if !parser_proven_structural && !selection.is_collapsed() {
+            return self.apply_committed_selection_replacement(
+                &projection,
+                "",
+                EditKind::Delete,
+                cx,
+            );
+        }
         self.apply_parser_authorized_edit(&projection, block_index, range, "", EditKind::Rich, cx)
     }
 
@@ -1648,6 +2735,9 @@ impl RichEditor {
     fn try_insert_newline(&mut self, cx: &mut Context<Self>) -> Result<(), RichEditorError> {
         self.require_mutable("insert newline")?;
         self.set_pending_inline_format(None, cx);
+        if self.try_pending_block_input_enter(cx)? {
+            return Ok(());
+        }
         let projection = self.require_projection()?.clone();
         let selection = self.state.selection;
         let block_index = projection
@@ -1672,6 +2762,57 @@ impl RichEditor {
         }
         let caret = selection.head.offset;
         let line_ending = self.document.read(cx).preferred_line_ending();
+        let parsed = self.parsed.clone();
+        let semantic_code = projection
+            .semantic_regions(block_index)
+            .is_some_and(|regions| {
+                regions.iter().any(|region| {
+                    matches!(
+                        region.kind,
+                        crate::semantic_projection::RichSemanticRegionKind::FencedCode(_)
+                    ) && region.source_span.contains_inclusive_end(caret)
+                })
+            });
+        if matches!(block.kind, RichBlockKind::FencedCode) || semantic_code {
+            let parsed = parsed.ok_or(RichEditorError::ProjectionPending)?;
+            let context = crate::block_context::fenced_code_context(
+                self.document.read(cx),
+                &parsed,
+                &projection,
+                selection.head,
+            )
+            .map_err(RichEditorError::BlockPlanRejected)?;
+            let decision = context
+                .edit_decision(crate::code_block::CodeBlockEdit::Enter { caret, line_ending });
+            let _ = self.apply_block_decision(&projection, context.block_index, decision, cx)?;
+            return Ok(());
+        }
+        if matches!(block.kind, RichBlockKind::List { .. }) {
+            let parsed = parsed.ok_or(RichEditorError::ProjectionPending)?;
+            let context = crate::block_context::list_context(
+                self.document.read(cx),
+                &parsed,
+                &projection,
+                selection.head,
+            )
+            .map_err(RichEditorError::BlockPlanRejected)?;
+            let decision = context.enter_decision(line_ending);
+            let _ = self.apply_block_decision(&projection, context.block_index, decision, cx)?;
+            return Ok(());
+        }
+        if matches!(block.kind, RichBlockKind::BlockQuote) {
+            let parsed = parsed.ok_or(RichEditorError::ProjectionPending)?;
+            let context = crate::block_context::blockquote_context(
+                self.document.read(cx),
+                &parsed,
+                &projection,
+                selection.head,
+            )
+            .map_err(RichEditorError::BlockPlanRejected)?;
+            let decision = context.enter_decision(line_ending);
+            let _ = self.apply_block_decision(&projection, context.block_index, decision, cx)?;
+            return Ok(());
+        }
         let (range, insertion) = match block.kind {
             RichBlockKind::Heading(level) if block.permits_identity_editing() => {
                 let content = effective_content_span(block);
@@ -1749,6 +2890,63 @@ impl RichEditor {
         self.finish_input(outcome, cx)
     }
 
+    fn apply_committed_selection_replacement(
+        &mut self,
+        projection: &RichProjection,
+        replacement: &str,
+        kind: EditKind,
+        cx: &mut Context<Self>,
+    ) -> Result<(), RichEditorError> {
+        let selection = self.state.selection;
+        let outcome = self.document.update(cx, |document, _| {
+            crate::input::replace_committed(
+                document,
+                projection,
+                selection,
+                None,
+                replacement,
+                kind,
+            )
+        })?;
+        self.finish_input(outcome, cx)
+    }
+
+    fn apply_block_decision(
+        &mut self,
+        projection: &RichProjection,
+        block_index: usize,
+        decision: crate::input_rules::BlockEditDecision,
+        cx: &mut Context<Self>,
+    ) -> Result<bool, RichEditorError> {
+        match decision {
+            crate::input_rules::BlockEditDecision::Apply(plan) => {
+                self.set_pending_inline_format(None, cx);
+                let selection = self.state.selection;
+                let outcome = self.document.update(cx, |document, _| {
+                    crate::input::apply_block_plan(
+                        document,
+                        projection,
+                        block_index,
+                        selection,
+                        &plan,
+                    )
+                })?;
+                self.finish_input(outcome, cx)?;
+                Ok(true)
+            }
+            crate::input_rules::BlockEditDecision::NoOp => {
+                self.state.clear_error();
+                Ok(false)
+            }
+            crate::input_rules::BlockEditDecision::RequiresSplit(issue) => {
+                if let Some(source_span) = issue.source_span {
+                    cx.emit(RichEditorEvent::RequestEditInSplit { source_span });
+                }
+                Err(RichEditorError::BlockPlanRejected(issue))
+            }
+        }
+    }
+
     /// Copies visible semantic text without Markdown markers.
     pub fn copy(&mut self, cx: &mut Context<Self>) {
         let result = (|| {
@@ -1802,24 +3000,14 @@ impl RichEditor {
         };
         let clipboard = crate::clipboard::GpuiClipboard::new(cx);
         crate::clipboard::write_staged_cut(&clipboard, &staged)?;
-        let block_index = projection
-            .block_for_source(staged.source_span().start())
-            .ok_or(RichEditorError::ProjectionPending)?;
         self.set_pending_inline_format(None, cx);
-        self.apply_parser_authorized_edit(
-            &projection,
-            block_index,
-            staged.source_span(),
-            "",
-            EditKind::Rich,
-            cx,
-        )
+        self.apply_committed_selection_replacement(&projection, "", EditKind::Delete, cx)
     }
 
     /// Pastes platform plain text through one source transaction.
     pub fn paste(&mut self, cx: &mut Context<Self>) {
         if let Err(error) = self.try_paste(cx) {
-            self.record_error("paste", error, cx);
+            self.record_editor_error("paste", error, cx);
         }
     }
 
@@ -1943,6 +3131,78 @@ impl RichEditor {
         })
     }
 
+    fn atomic_semantic_region_for_point(
+        &self,
+        point: gpui::Point<Pixels>,
+    ) -> Option<crate::semantic_projection::RichSemanticRegion> {
+        let projection = self.projection.as_ref()?;
+        if let Some(target) = self
+            .state
+            .structured_hit_targets
+            .iter()
+            .rev()
+            .find(|target| {
+                matches!(
+                    target.kind,
+                    crate::editor_state::StructuredHitTargetKind::TaskCheckbox
+                        | crate::editor_state::StructuredHitTargetKind::Image
+                ) && target.bounds.contains(&point)
+            })
+        {
+            let block = projection.block(target.block_index)?;
+            if !block.source_span.contains(target.source_span.start())
+                || !block
+                    .source_span
+                    .contains_inclusive_end(target.source_span.end())
+            {
+                return None;
+            }
+            return projection
+                .semantic_regions(target.block_index)?
+                .iter()
+                .find(|region| {
+                    region.source_span == target.source_span
+                        && matches!(
+                            (&target.kind, &region.kind),
+                            (
+                                crate::editor_state::StructuredHitTargetKind::TaskCheckbox,
+                                crate::semantic_projection::RichSemanticRegionKind::TaskCheckbox(_)
+                            ) | (
+                                crate::editor_state::StructuredHitTargetKind::Image,
+                                crate::semantic_projection::RichSemanticRegionKind::Image(_)
+                            )
+                        )
+                })
+                .cloned();
+        }
+        let layout = self.state.layouts.iter().find(|layout| {
+            point.y >= layout.origin.y && point.y <= layout.origin.y + layout.height
+        })?;
+        let visual = crate::selection_geometry::visual_utf16_for_point(&self.state.layouts, point)?;
+        let prefix = projection.visual_index().block(layout.block_index)?;
+        let local = crate::visual_text_index::VisualUtf16Offset::new(
+            visual.get().checked_sub(prefix.utf16_start().get())?,
+        );
+        let block = projection.block(layout.block_index)?;
+        projection
+            .semantic_regions(layout.block_index)?
+            .iter()
+            .filter(|region| {
+                matches!(
+                    region.kind,
+                    crate::semantic_projection::RichSemanticRegionKind::TaskCheckbox(_)
+                        | crate::semantic_projection::RichSemanticRegionKind::Image(_)
+                ) && block.visual_map.segments().iter().any(|segment| {
+                    segment.source()
+                        == crate::projection_map::VisualSource::Span(region.source_span)
+                        && segment.visual_utf16_range().start() <= local
+                        && local <= segment.visual_utf16_range().end()
+                })
+            })
+            .max_by_key(|region| region.depth)
+            .cloned()
+    }
+
     fn on_mouse_down(
         &mut self,
         event: &gpui::MouseDownEvent,
@@ -1950,6 +3210,89 @@ impl RichEditor {
         cx: &mut Context<Self>,
     ) {
         self.focus(window, cx);
+        if let Some(layout) = self.state.layouts.iter().find(|layout| {
+            event.position.y >= layout.origin.y
+                && event.position.y <= layout.origin.y + layout.height
+        }) && crate::virtualization::fallback_for_source_len(layout.source_span.len_bytes())
+            .is_some()
+        {
+            let source_span = layout.source_span;
+            self.state.record_error(
+                "pointer selection",
+                "large block requires bounded Split-mode source editing",
+            );
+            cx.emit(RichEditorEvent::RequestEditInSplit { source_span });
+            cx.notify();
+            return;
+        }
+        if let Some(target) = structured_hit_target_for_point(
+            &self.state.structured_hit_targets,
+            crate::editor_state::StructuredHitTargetKind::Table,
+            event.position,
+        )
+        .copied()
+        {
+            self.drag_anchor = None;
+            if event.click_count >= 2 {
+                cx.emit(RichEditorEvent::RequestEditInSplit {
+                    source_span: target.source_span,
+                });
+            } else {
+                let selection = crate::selection::from_ordered_span(
+                    target.source_span,
+                    false,
+                    AnchorBias::Before,
+                    AnchorBias::After,
+                );
+                if let Err(error) = self.set_selection(selection, cx) {
+                    self.record_error("table selection", error, cx);
+                }
+            }
+            return;
+        }
+        if let Some(region) = self.atomic_semantic_region_for_point(event.position) {
+            match region.kind {
+                crate::semantic_projection::RichSemanticRegionKind::TaskCheckbox(_) => {
+                    self.drag_anchor = None;
+                    if self.state.read_only {
+                        let selection = crate::selection::from_ordered_span(
+                            region.source_span,
+                            false,
+                            AnchorBias::Before,
+                            AnchorBias::After,
+                        );
+                        if let Err(error) = self.set_selection(selection, cx) {
+                            self.record_error("task checkbox selection", error, cx);
+                        }
+                    } else if let Err(error) =
+                        self.try_toggle_task(TextAnchor::after(region.source_span.start()), cx)
+                    {
+                        self.record_error("task checkbox click", error, cx);
+                    }
+                    return;
+                }
+                crate::semantic_projection::RichSemanticRegionKind::Image(_) => {
+                    self.drag_anchor = None;
+                    if event.click_count >= 2 {
+                        cx.emit(RichEditorEvent::RequestEditInSplit {
+                            source_span: region.source_span,
+                        });
+                    } else {
+                        let selection = crate::selection::from_ordered_span(
+                            region.source_span,
+                            false,
+                            AnchorBias::Before,
+                            AnchorBias::After,
+                        );
+                        if let Err(error) = self.set_selection(selection, cx) {
+                            self.record_error("image selection", error, cx);
+                        }
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
         let Some(projection) = self.projection.as_ref() else {
             return;
         };
@@ -1970,26 +3313,30 @@ impl RichEditor {
                 cx.notify();
                 return;
             }
-            if let Some(block) = projection.block(layout.block_index)
-                && !block.permits_identity_editing()
-            {
-                let source_span = block.source_span;
-                if event.click_count >= 2 {
-                    cx.emit(RichEditorEvent::RequestEditInSplit { source_span });
-                } else {
-                    let selection = crate::selection::from_ordered_span(
-                        source_span,
-                        false,
-                        AnchorBias::Before,
-                        AnchorBias::After,
-                    );
-                    if let Err(error) = self.set_selection(selection, cx) {
-                        self.record_error("read-only block selection", error, cx);
-                    }
+            if let Some(block) = projection.block(layout.block_index) {
+                if matches!(block.kind, RichBlockKind::Table) {
+                    self.drag_anchor = None;
+                    return;
                 }
-                self.drag_anchor = None;
-                cx.notify();
-                return;
+                if !block.permits_identity_editing() {
+                    let source_span = block.source_span;
+                    if event.click_count >= 2 {
+                        cx.emit(RichEditorEvent::RequestEditInSplit { source_span });
+                    } else {
+                        let selection = crate::selection::from_ordered_span(
+                            source_span,
+                            false,
+                            AnchorBias::Before,
+                            AnchorBias::After,
+                        );
+                        if let Err(error) = self.set_selection(selection, cx) {
+                            self.record_error("read-only block selection", error, cx);
+                        }
+                    }
+                    self.drag_anchor = None;
+                    cx.notify();
+                    return;
+                }
             }
         }
         let result = crate::hit_test::source_anchor_for_point(
@@ -2023,6 +3370,16 @@ impl RichEditor {
         cx: &mut Context<Self>,
     ) {
         if !event.dragging() {
+            let hovered_table = structured_hit_target_for_point(
+                &self.state.structured_hit_targets,
+                crate::editor_state::StructuredHitTargetKind::Table,
+                event.position,
+            )
+            .map(|target| target.source_span);
+            if self.state.hovered_table != hovered_table {
+                self.state.hovered_table = hovered_table;
+                cx.notify();
+            }
             return;
         }
         let Some(anchor) = self.drag_anchor else {
@@ -2074,6 +3431,47 @@ impl RichEditor {
         cx: &mut Context<Self>,
     ) {
         let delta = event.delta.pixel_delta(window.line_height());
+        let horizontal_delta = if delta.x != Pixels::ZERO {
+            delta.x
+        } else if event.modifiers.shift {
+            delta.y
+        } else {
+            Pixels::ZERO
+        };
+        if horizontal_delta != Pixels::ZERO
+            && let Some(layout) = self.state.layouts.iter().find(|layout| {
+                event.position.y >= layout.origin.y
+                    && event.position.y <= layout.origin.y + layout.height
+            })
+            && let Some(block) = self
+                .projection
+                .as_ref()
+                .and_then(|projection| projection.block(layout.block_index))
+            && matches!(block.kind, RichBlockKind::FencedCode | RichBlockKind::Table)
+            && let Some(node_id) = block.node_id
+        {
+            let content_width = self.state.viewport_bounds.map_or(Pixels::ZERO, |bounds| {
+                (bounds.size.width - crate::selection_geometry::TEXT_INSET_X * 2.0).max(px(1.0))
+            });
+            let widest = if matches!(block.kind, RichBlockKind::Table) {
+                self.state.presentation_horizontal_extent_for(node_id)
+            } else {
+                layout
+                    .lines
+                    .iter()
+                    .map(|line| line.shaped.width())
+                    .fold(Pixels::ZERO, Pixels::max)
+            };
+            let maximum = (widest - content_width).max(Pixels::ZERO);
+            let current = self.state.horizontal_scroll_for(node_id);
+            let requested = (current - horizontal_delta).max(Pixels::ZERO).min(maximum);
+            if self.state.set_horizontal_scroll(node_id, requested) {
+                self.state.layouts.clear();
+                self.state.caret_bounds = None;
+                cx.notify();
+            }
+            return;
+        }
         let viewport_height = self
             .state
             .viewport_bounds
@@ -2120,7 +3518,7 @@ impl RichEditor {
             cx.notify();
             return None;
         }
-        let layout = match shape_block(self, block_index, element_bounds, window, cx) {
+        let mut layout = match shape_block(self, block_index, element_bounds, window, cx) {
             Ok(layout) => layout,
             Err(error) => {
                 self.state.record_error("candidate geometry", error);
@@ -2128,6 +3526,25 @@ impl RichEditor {
                 return None;
             }
         };
+        match structured_presentation_plan(self, &layout, element_bounds, window) {
+            Ok(Some(plan)) => {
+                if let Err(error) =
+                    crate::presentation_geometry::apply_structured_layout_insets(&plan, &mut layout)
+                {
+                    self.state
+                        .record_error("candidate presentation geometry", error);
+                    cx.notify();
+                    return None;
+                }
+            }
+            Ok(None) => {}
+            Err(error) => {
+                self.state
+                    .record_error("candidate structured presentation", error);
+                cx.notify();
+                return None;
+            }
+        }
         self.state
             .layouts
             .retain(|current| current.block_index != block_index);
@@ -2142,7 +3559,13 @@ impl RichEditor {
 }
 
 impl Render for RichEditor {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.image_requests_deferred {
+            self.image_requests_deferred = false;
+            cx.defer_in(window, |editor, _, cx| {
+                editor.emit_local_image_requests(cx);
+            });
+        }
         let focus_handle = self.state.focus_handle.clone();
         let read_only = self.state.read_only;
         div()
@@ -2179,6 +3602,21 @@ impl Render for RichEditor {
                             editor.insert_newline(cx);
                         },
                     ))
+                    .on_action(
+                        cx.listener(|editor, _: &crate::actions::RichIndent, _, cx| {
+                            editor.indent(cx);
+                        }),
+                    )
+                    .on_action(
+                        cx.listener(|editor, _: &crate::actions::RichOutdent, _, cx| {
+                            editor.outdent(cx);
+                        }),
+                    )
+                    .on_action(
+                        cx.listener(|editor, _: &crate::actions::RichToggleTask, _, cx| {
+                            editor.toggle_task(cx);
+                        }),
+                    )
                     .on_action(cx.listener(|editor, _: &crate::actions::RichCut, _, cx| {
                         editor.cut(cx);
                     }))
@@ -2249,6 +3687,26 @@ impl Render for RichEditor {
                 }),
             )
             .on_action(
+                cx.listener(|editor, _: &crate::actions::RichMoveUp, _, cx| {
+                    editor.move_vertical(false, false, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|editor, _: &crate::actions::RichMoveUpExtend, _, cx| {
+                    editor.move_vertical(false, true, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|editor, _: &crate::actions::RichMoveDown, _, cx| {
+                    editor.move_vertical(true, false, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|editor, _: &crate::actions::RichMoveDownExtend, _, cx| {
+                    editor.move_vertical(true, true, cx);
+                }),
+            )
+            .on_action(
                 cx.listener(|editor, _: &crate::actions::RichSelectAll, _, cx| {
                     editor.select_all(cx);
                 }),
@@ -2271,11 +3729,48 @@ struct RichEditorElement {
     editor: Entity<RichEditor>,
 }
 
+#[derive(Clone)]
+struct RichStructuredTextPaint {
+    shaped: gpui::ShapedLine,
+    origin: gpui::Point<Pixels>,
+    line_height: Pixels,
+    align: TextAlign,
+    align_width: Option<Pixels>,
+    clip_bounds: Bounds<Pixels>,
+}
+
+#[derive(Clone)]
+struct RichStructuredImagePaint {
+    clip_bounds: Bounds<Pixels>,
+    image_bounds: Bounds<Pixels>,
+    image: Arc<RenderImage>,
+    corner_radius: Pixels,
+}
+
+#[derive(Default)]
+struct RichStructuredPaint {
+    backgrounds: Vec<PaintQuad>,
+    foregrounds: Vec<PaintQuad>,
+    overlays: Vec<PaintQuad>,
+    texts: Vec<RichStructuredTextPaint>,
+    images: Vec<RichStructuredImagePaint>,
+    structured_selection_overlays: Vec<PaintQuad>,
+    top_overlays: Vec<PaintQuad>,
+    top_texts: Vec<RichStructuredTextPaint>,
+    suppressed_text_blocks: BTreeSet<usize>,
+    hidden_visual_ranges: BTreeMap<usize, Vec<Range<usize>>>,
+    hit_targets: Vec<crate::editor_state::StructuredHitTarget>,
+    horizontal_extents: BTreeMap<umark_render_model::RenderNodeId, Pixels>,
+    applied_horizontal_scroll: BTreeMap<umark_render_model::RenderNodeId, Pixels>,
+}
+
 struct RichPrepaintState {
     background: Option<PaintQuad>,
     selections: Vec<PaintQuad>,
     caret: Option<PaintQuad>,
     layouts: Vec<crate::editor_state::LaidOutRichBlock>,
+    structured: RichStructuredPaint,
+    content_mask: ContentMask<Pixels>,
 }
 
 impl IntoElement for RichEditorElement {
@@ -2340,10 +3835,23 @@ impl Element for RichEditorElement {
             )
         };
         let mut layouts = Vec::new();
+        let mut structured = RichStructuredPaint::default();
         let mut failure = None;
         for block_index in plan.indices() {
             match shape_block(self.editor.read(cx), block_index, bounds, window, cx) {
-                Ok(layout) => layouts.push(layout),
+                Ok(mut layout) => {
+                    if let Err(error) = append_structured_presentation(
+                        self.editor.read(cx),
+                        &mut layout,
+                        bounds,
+                        window,
+                        &mut structured,
+                    ) {
+                        failure = Some(error);
+                        break;
+                    }
+                    layouts.push(layout);
+                }
                 Err(error) => {
                     failure = Some(error.to_string());
                     break;
@@ -2378,6 +3886,20 @@ impl Element for RichEditorElement {
             }
             editor.state.viewport_bounds = Some(bounds);
             editor.state.layouts = layouts.clone();
+            editor.state.structured_hit_targets = structured.hit_targets.clone();
+            editor.state.presentation_horizontal_extent = structured.horizontal_extents.clone();
+            let mut structured_scroll_changed = false;
+            for (node_id, offset) in &structured.applied_horizontal_scroll {
+                structured_scroll_changed |= editor.state.set_horizontal_scroll(*node_id, *offset);
+            }
+            if editor.state.hovered_table.is_some_and(|hovered| {
+                !editor.state.structured_hit_targets.iter().any(|target| {
+                    target.kind == crate::editor_state::StructuredHitTargetKind::Table
+                        && target.source_span == hovered
+                })
+            }) {
+                editor.state.hovered_table = None;
+            }
             editor.state.caret_bounds = None;
             let measurements: Vec<_> = layouts
                 .iter()
@@ -2411,7 +3933,8 @@ impl Element for RichEditorElement {
                     editor.state.record_error("rich layout", error);
                 }
             }
-            if width_changed || measurement_changed || failure_changed {
+            if width_changed || measurement_changed || failure_changed || structured_scroll_changed
+            {
                 editor_cx.notify();
             }
         });
@@ -2491,6 +4014,8 @@ impl Element for RichEditorElement {
             selections,
             caret,
             layouts,
+            structured,
+            content_mask: ContentMask { bounds },
         }
     }
 
@@ -2513,36 +4038,949 @@ impl Element for RichEditorElement {
         if let Some(background) = prepaint.background.take() {
             window.paint_quad(background);
         }
-        for selection in prepaint.selections.drain(..) {
-            window.paint_quad(selection);
-        }
-        for layout in &prepaint.layouts {
-            for line in &layout.lines {
-                if let Err(error) = line.shaped.paint(
-                    point(
-                        line.origin.x + crate::selection_geometry::TEXT_INSET_X,
-                        line.origin.y,
-                    ),
-                    line.height,
-                    gpui::TextAlign::Left,
-                    None,
-                    window,
-                    cx,
-                ) {
-                    eprintln!(
-                        "rich editor paint failed for block {}: {error:#}",
-                        layout.block_index
-                    );
+        window.with_content_mask(Some(prepaint.content_mask), |window| {
+            for background in prepaint.structured.backgrounds.drain(..) {
+                window.paint_quad(background);
+            }
+            for selection in prepaint.selections.drain(..) {
+                window.paint_quad(selection);
+            }
+            for layout in &prepaint.layouts {
+                if prepaint
+                    .structured
+                    .suppressed_text_blocks
+                    .contains(&layout.block_index)
+                {
+                    continue;
+                }
+                for line in &layout.lines {
+                    let hidden = prepaint
+                        .structured
+                        .hidden_visual_ranges
+                        .get(&layout.block_index)
+                        .map_or(&[][..], Vec::as_slice);
+                    if let Err(error) = paint_projected_line(line, hidden, window, cx) {
+                        eprintln!(
+                            "rich editor paint failed for block {}: {error}",
+                            layout.block_index
+                        );
+                    }
                 }
             }
+            for foreground in prepaint.structured.foregrounds.drain(..) {
+                window.paint_quad(foreground);
+            }
+            for image in prepaint.structured.images.drain(..) {
+                if image.image.frame_count() == 0 {
+                    eprintln!("rich editor image paint skipped an empty decoded image");
+                    continue;
+                }
+                if let Err(error) = window.paint_image(
+                    image.clip_bounds,
+                    image.image_bounds,
+                    image.corner_radius.into(),
+                    image.image,
+                    0,
+                    false,
+                ) {
+                    eprintln!("rich editor image paint failed: {error:#}");
+                }
+            }
+            for overlay in prepaint.structured.overlays.drain(..) {
+                window.paint_quad(overlay);
+            }
+            for text in prepaint.structured.texts.drain(..) {
+                let result = window.with_content_mask(
+                    Some(ContentMask {
+                        bounds: text.clip_bounds,
+                    }),
+                    |window| {
+                        text.shaped.paint(
+                            text.origin,
+                            text.line_height,
+                            text.align,
+                            text.align_width,
+                            window,
+                            cx,
+                        )
+                    },
+                );
+                if let Err(error) = result {
+                    eprintln!("rich structured text paint failed: {error:#}");
+                }
+            }
+            for selection in prepaint.structured.structured_selection_overlays.drain(..) {
+                window.paint_quad(selection);
+            }
+            for overlay in prepaint.structured.top_overlays.drain(..) {
+                window.paint_quad(overlay);
+            }
+            for text in prepaint.structured.top_texts.drain(..) {
+                let result = window.with_content_mask(
+                    Some(ContentMask {
+                        bounds: text.clip_bounds,
+                    }),
+                    |window| {
+                        text.shaped.paint(
+                            text.origin,
+                            text.line_height,
+                            text.align,
+                            text.align_width,
+                            window,
+                            cx,
+                        )
+                    },
+                );
+                if let Err(error) = result {
+                    eprintln!("rich structured overlay text paint failed: {error:#}");
+                }
+            }
+            if let Some(caret) = prepaint.caret.take() {
+                self.editor.update(cx, |editor, _| {
+                    editor.state.caret_bounds = Some(caret.bounds);
+                });
+                window.paint_quad(caret);
+            }
+        });
+    }
+}
+
+fn paint_projected_line(
+    line: &crate::editor_state::LaidOutRichLine,
+    hidden: &[Range<usize>],
+    window: &mut Window,
+    cx: &mut App,
+) -> Result<(), String> {
+    let line_start = line.visual_utf8_start.get();
+    let line_end = line_start
+        .checked_add(line.boundaries.len_utf8())
+        .ok_or_else(|| String::from("projected line visual range overflow"))?;
+    let mut exclusions = hidden
+        .iter()
+        .filter_map(|range| {
+            let start = range.start.max(line_start);
+            let end = range.end.min(line_end);
+            (start < end).then_some((start - line_start)..(end - line_start))
+        })
+        .collect::<Vec<_>>();
+    exclusions.sort_by_key(|range| (range.start, range.end));
+    let mut cursor = 0usize;
+    for exclusion in exclusions {
+        let start = exclusion.start.max(cursor).min(line.boundaries.len_utf8());
+        if cursor < start {
+            paint_shaped_fragment(line, cursor..start, window, cx)?;
         }
-        if let Some(caret) = prepaint.caret.take() {
-            self.editor.update(cx, |editor, _| {
-                editor.state.caret_bounds = Some(caret.bounds);
-            });
-            window.paint_quad(caret);
+        cursor = cursor.max(exclusion.end.min(line.boundaries.len_utf8()));
+    }
+    if cursor < line.boundaries.len_utf8() {
+        paint_shaped_fragment(line, cursor..line.boundaries.len_utf8(), window, cx)?;
+    }
+    Ok(())
+}
+
+fn paint_shaped_fragment(
+    line: &crate::editor_state::LaidOutRichLine,
+    range: Range<usize>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Result<(), String> {
+    if range.is_empty() {
+        return Ok(());
+    }
+    let (_, suffix) = line.shaped.split_at(range.start);
+    let (fragment, _) = suffix.split_at(range.end - range.start);
+    fragment
+        .paint(
+            point(
+                line.origin.x
+                    + crate::selection_geometry::TEXT_INSET_X
+                    + line.shaped.x_for_index(range.start),
+                line.origin.y,
+            ),
+            line.height,
+            TextAlign::Left,
+            None,
+            window,
+            cx,
+        )
+        .map_err(|error| format!("{error:#}"))
+}
+
+fn append_structured_presentation(
+    editor: &RichEditor,
+    layout: &mut crate::editor_state::LaidOutRichBlock,
+    viewport: Bounds<Pixels>,
+    window: &Window,
+    paint: &mut RichStructuredPaint,
+) -> Result<(), String> {
+    if crate::virtualization::fallback_for_source_len(layout.source_span.len_bytes()).is_some() {
+        return Ok(());
+    }
+    let Some(plan) = structured_presentation_plan(editor, layout, viewport, window)? else {
+        return Ok(());
+    };
+    let projection = editor
+        .projection
+        .as_ref()
+        .ok_or_else(|| String::from("structured presentation requires an accepted projection"))?;
+    let block = projection
+        .block(layout.block_index)
+        .ok_or_else(|| String::from("structured presentation block disappeared"))?;
+    crate::presentation_geometry::apply_structured_layout_insets(&plan, layout)
+        .map_err(|error| error.to_string())?;
+    record_replaced_visual_ranges(&plan, block, layout, paint)?;
+    let horizontal_scroll = if matches!(block.kind, RichBlockKind::Table) {
+        let maximum = (px(plan.horizontal_extent) - viewport.size.width).max(Pixels::ZERO);
+        let requested = block.node_id.map_or(Pixels::ZERO, |node_id| {
+            editor.state.horizontal_scroll_for(node_id)
+        });
+        let applied = requested.min(maximum);
+        if let Some(node_id) = block.node_id {
+            paint
+                .horizontal_extents
+                .insert(node_id, px(plan.horizontal_extent));
+            paint.applied_horizontal_scroll.insert(node_id, applied);
+        }
+        applied
+    } else {
+        Pixels::ZERO
+    };
+    let resolved = crate::presentation_geometry::resolve_structured_presentation(
+        &plan,
+        layout,
+        viewport,
+        horizontal_scroll,
+    )
+    .map_err(|error| error.to_string())?;
+
+    let resolved_bottom = resolved
+        .primitives
+        .iter()
+        .map(resolved_primitive_bottom)
+        .fold(f32::from(layout.origin.y), f32::max);
+    let presentation_height = plan
+        .presentation_height
+        .max((resolved_bottom - f32::from(layout.origin.y)).max(0.0));
+    layout.height = layout.height.max(px(presentation_height));
+    append_resolved_structured_paint(editor, &resolved, window, paint)
+}
+
+fn structured_presentation_plan(
+    editor: &RichEditor,
+    layout: &crate::editor_state::LaidOutRichBlock,
+    viewport: Bounds<Pixels>,
+    window: &Window,
+) -> Result<Option<crate::presentation::RichStructuredPresentationPlan>, String> {
+    if crate::virtualization::fallback_for_source_len(layout.source_span.len_bytes()).is_some() {
+        return Ok(None);
+    }
+    let projection = editor
+        .projection
+        .as_ref()
+        .ok_or_else(|| String::from("structured presentation requires an accepted projection"))?;
+    let metrics = crate::presentation::RichPresentationMetrics::try_new(
+        f32::from(viewport.size.width).max(1.0),
+        f32::from(layout.height),
+        layout
+            .lines
+            .first()
+            .map_or(1.0, |line| f32::from(line.height).max(1.0)),
+    )
+    .map_err(|error| error.to_string())?;
+    let palette = crate::theme::RichPalette::new(&editor.state.theme);
+    crate::presentation::plan_structured_presentation(
+        projection,
+        layout.block_index,
+        metrics,
+        |text, role| {
+            f32::from(
+                shape_structured_text(
+                    text,
+                    role,
+                    palette.resolve(presentation_role_token(role)),
+                    &editor.state.theme,
+                    window,
+                )
+                .0
+                .width(),
+            )
+        },
+        |request| editor.image_resources.presentation_state(request),
+    )
+    .map_err(|error| error.to_string())
+}
+
+fn append_resolved_structured_paint(
+    editor: &RichEditor,
+    resolved: &crate::presentation_geometry::ResolvedStructuredPresentation,
+    window: &Window,
+    paint: &mut RichStructuredPaint,
+) -> Result<(), String> {
+    let palette = crate::theme::RichPalette::new(&editor.state.theme);
+    for primitive in &resolved.primitives {
+        match primitive {
+            crate::presentation_geometry::ResolvedPresentationPrimitive::QuoteBar(bar) => {
+                if bar.paint.visible_bounds.is_some() {
+                    paint.foregrounds.push(fill(
+                        resolved_bounds(bar.paint.bounds),
+                        palette.resolve(bar.color),
+                    ));
+                }
+            }
+            crate::presentation_geometry::ResolvedPresentationPrimitive::CodeBlock(code) => {
+                if code.paint.visible_bounds.is_none() {
+                    continue;
+                }
+                paint.backgrounds.push(
+                    fill(
+                        resolved_bounds(code.paint.bounds),
+                        palette.resolve(code.background),
+                    )
+                    .corner_radii(px(code.corner_radius))
+                    .border_widths(px(code.border_width))
+                    .border_color(palette.resolve(code.border)),
+                );
+                if let Some(badge) = &code.language_badge
+                    && badge.paint.visible_bounds.is_some()
+                {
+                    let badge_bounds = resolved_bounds(badge.paint.bounds);
+                    paint.foregrounds.push(
+                        fill(badge_bounds, palette.resolve(badge.background)).corner_radii(px(4.0)),
+                    );
+                    let (shaped, _) = shape_structured_text(
+                        badge.label.as_str(),
+                        crate::presentation::PresentationTextRole::CodeLanguageBadge,
+                        palette.resolve(badge.text),
+                        &editor.state.theme,
+                        window,
+                    );
+                    paint.texts.push(RichStructuredTextPaint {
+                        shaped,
+                        origin: badge_bounds.origin,
+                        line_height: badge_bounds.size.height,
+                        align: TextAlign::Center,
+                        align_width: Some(badge_bounds.size.width),
+                        clip_bounds: badge_bounds,
+                    });
+                }
+            }
+            crate::presentation_geometry::ResolvedPresentationPrimitive::ThematicBreak(divider) => {
+                paint.suppressed_text_blocks.insert(resolved.block_index);
+                if divider.paint.visible_bounds.is_some() {
+                    paint.foregrounds.push(fill(
+                        resolved_bounds(divider.paint.bounds),
+                        palette.resolve(divider.color),
+                    ));
+                }
+            }
+            crate::presentation_geometry::ResolvedPresentationPrimitive::Table(table) => {
+                paint.suppressed_text_blocks.insert(resolved.block_index);
+                if let Some(visible) = table.paint.visible_bounds {
+                    let visible_bounds = resolved_bounds(visible);
+                    paint
+                        .hit_targets
+                        .push(crate::editor_state::StructuredHitTarget {
+                            block_index: resolved.block_index,
+                            source_span: table.source_span,
+                            kind: crate::editor_state::StructuredHitTargetKind::Table,
+                            bounds: visible_bounds,
+                        });
+                    append_structured_selection_overlay(
+                        editor,
+                        table.source_span,
+                        visible_bounds,
+                        window,
+                        paint,
+                    );
+                }
+                for cell in &table.cells {
+                    if cell.paint.visible_bounds.is_none() {
+                        continue;
+                    }
+                    if let Some(background) = cell.background {
+                        paint.backgrounds.push(fill(
+                            resolved_bounds(cell.paint.bounds),
+                            palette.resolve(background),
+                        ));
+                    }
+                    let role = crate::presentation::PresentationTextRole::TableCell {
+                        header: cell.header,
+                    };
+                    let (shaped, _) = shape_structured_text(
+                        cell.text.as_str(),
+                        role,
+                        palette.resolve(cell.text_color),
+                        &editor.state.theme,
+                        window,
+                    );
+                    paint.texts.push(RichStructuredTextPaint {
+                        shaped,
+                        origin: point(px(cell.text_origin_x), px(cell.text_origin_y)),
+                        line_height: px(cell.paint.bounds.height),
+                        align: table_text_align(cell.alignment),
+                        align_width: Some(px(cell.text_align_width)),
+                        clip_bounds: resolved_bounds(cell.paint.bounds),
+                    });
+                }
+                for grid in &table.grid_lines {
+                    if grid.paint.visible_bounds.is_some() {
+                        paint.foregrounds.push(fill(
+                            resolved_bounds(grid.paint.bounds),
+                            palette.resolve(grid.color),
+                        ));
+                    }
+                }
+                if editor.state.hovered_table == Some(table.source_span) {
+                    append_table_hover_hint(editor, table, window, paint);
+                }
+            }
+            crate::presentation_geometry::ResolvedPresentationPrimitive::RawCard(card) => {
+                paint.suppressed_text_blocks.insert(resolved.block_index);
+                if card.paint.visible_bounds.is_some() {
+                    let card_bounds = resolved_bounds(card.paint.bounds);
+                    paint.backgrounds.push(
+                        fill(card_bounds, palette.resolve(card.background))
+                            .corner_radii(px(6.0))
+                            .border_widths(px(1.0))
+                            .border_color(palette.resolve(card.border)),
+                    );
+                    let role = crate::presentation::PresentationTextRole::RawBlock;
+                    let (header, line_height) = shape_structured_text(
+                        &raw_card_header(&card.descriptor),
+                        role,
+                        palette.resolve(card.text),
+                        &editor.state.theme,
+                        window,
+                    );
+                    paint.texts.push(RichStructuredTextPaint {
+                        shaped: header,
+                        origin: point(card_bounds.origin.x + px(8.0), card_bounds.origin.y),
+                        line_height,
+                        align: TextAlign::Left,
+                        align_width: Some((card_bounds.size.width - px(16.0)).max(px(1.0))),
+                        clip_bounds: card_bounds,
+                    });
+                    if let Some(excerpt) = raw_card_excerpt(&card.descriptor) {
+                        let (excerpt, _) = shape_structured_text(
+                            excerpt,
+                            role,
+                            palette.raw_text,
+                            &editor.state.theme,
+                            window,
+                        );
+                        paint.texts.push(RichStructuredTextPaint {
+                            shaped: excerpt,
+                            origin: point(
+                                card_bounds.origin.x + px(8.0),
+                                card_bounds.origin.y + line_height,
+                            ),
+                            line_height,
+                            align: TextAlign::Left,
+                            align_width: Some((card_bounds.size.width - px(16.0)).max(px(1.0))),
+                            clip_bounds: card_bounds,
+                        });
+                    }
+                }
+            }
+            crate::presentation_geometry::ResolvedPresentationPrimitive::Image(image) => {
+                let Some(visible) = image.paint.visible_bounds else {
+                    continue;
+                };
+                let image_bounds = resolved_bounds(image.paint.bounds);
+                paint
+                    .foregrounds
+                    .push(fill(image_bounds, palette.resolve(image.color)).corner_radii(px(6.0)));
+                paint
+                    .hit_targets
+                    .push(crate::editor_state::StructuredHitTarget {
+                        block_index: resolved.block_index,
+                        source_span: image.request.source_span,
+                        kind: crate::editor_state::StructuredHitTargetKind::Image,
+                        bounds: resolved_bounds(visible),
+                    });
+                match &image.state {
+                    crate::presentation::ImagePresentationState::Loaded(metadata) => {
+                        let handle = editor
+                            .image_resources
+                            .loaded_handle(&image.request, metadata.generation)
+                            .map_err(|error| error.to_string())?;
+                        paint.images.push(RichStructuredImagePaint {
+                            clip_bounds: image_bounds,
+                            image_bounds: fitted_image_bounds(
+                                image_bounds,
+                                metadata.pixel_width,
+                                metadata.pixel_height,
+                            ),
+                            image: handle,
+                            corner_radius: px(6.0),
+                        });
+                        append_image_alt_caption(editor, image, image_bounds, window, paint);
+                    }
+                    state => {
+                        let label = image_state_label(&image.request, state);
+                        let role = crate::presentation::PresentationTextRole::ImagePlaceholder;
+                        let (shaped, _) = shape_structured_text(
+                            &label,
+                            role,
+                            palette.muted,
+                            &editor.state.theme,
+                            window,
+                        );
+                        paint.texts.push(RichStructuredTextPaint {
+                            shaped,
+                            origin: image_bounds.origin,
+                            line_height: image_bounds.size.height,
+                            align: TextAlign::Center,
+                            align_width: Some(image_bounds.size.width),
+                            clip_bounds: image_bounds,
+                        });
+                    }
+                }
+                append_structured_selection_overlay(
+                    editor,
+                    image.request.source_span,
+                    image_bounds,
+                    window,
+                    paint,
+                );
+            }
+            crate::presentation_geometry::ResolvedPresentationPrimitive::TaskControl(control) => {
+                let Some(visible) = control.paint.visible_bounds else {
+                    continue;
+                };
+                let control_bounds = resolved_bounds(control.paint.bounds);
+                let color = palette.resolve(control.color);
+                let checked = matches!(control.state, umark_render_model::TaskState::Checked);
+                paint.foregrounds.push(
+                    fill(
+                        control_bounds,
+                        if checked { color } else { palette.background },
+                    )
+                    .corner_radii(px(3.0))
+                    .border_widths(px(1.0))
+                    .border_color(color),
+                );
+                if checked {
+                    let role = crate::presentation::PresentationTextRole::ImagePlaceholder;
+                    let (shaped, _) = shape_structured_text(
+                        "✓",
+                        role,
+                        palette.background,
+                        &editor.state.theme,
+                        window,
+                    );
+                    paint.texts.push(RichStructuredTextPaint {
+                        shaped,
+                        origin: control_bounds.origin,
+                        line_height: control_bounds.size.height,
+                        align: TextAlign::Center,
+                        align_width: Some(control_bounds.size.width),
+                        clip_bounds: control_bounds,
+                    });
+                }
+                paint
+                    .hit_targets
+                    .push(crate::editor_state::StructuredHitTarget {
+                        block_index: resolved.block_index,
+                        source_span: control.source_span,
+                        kind: crate::editor_state::StructuredHitTargetKind::TaskCheckbox,
+                        bounds: resolved_bounds(visible),
+                    });
+            }
         }
     }
+    Ok(())
+}
+
+fn append_table_hover_hint(
+    editor: &RichEditor,
+    table: &crate::presentation_geometry::ResolvedTable,
+    window: &Window,
+    paint: &mut RichStructuredPaint,
+) {
+    let Some(visible) = table.paint.visible_bounds else {
+        return;
+    };
+    let visible = resolved_bounds(visible);
+    let palette = crate::theme::RichPalette::new(&editor.state.theme);
+    let role = crate::presentation::PresentationTextRole::TableCell { header: true };
+    let (shaped, line_height) = shape_structured_text(
+        "Edit table in Split",
+        role,
+        palette.accent,
+        &editor.state.theme,
+        window,
+    );
+    let width = (shaped.width() + px(16.0)).min((visible.size.width - px(8.0)).max(px(1.0)));
+    let height = (line_height + px(4.0)).min(visible.size.height.max(px(1.0)));
+    let bounds = Bounds::new(
+        point(
+            (visible.origin.x + visible.size.width - width - px(4.0)).max(visible.origin.x),
+            visible.origin.y + px(4.0),
+        ),
+        size(width, height),
+    );
+    paint.top_overlays.push(
+        fill(bounds, palette.table_header_background)
+            .corner_radii(px(4.0))
+            .border_widths(px(1.0))
+            .border_color(palette.table_border),
+    );
+    paint.top_texts.push(RichStructuredTextPaint {
+        shaped,
+        origin: bounds.origin,
+        line_height: bounds.size.height,
+        align: TextAlign::Center,
+        align_width: Some(bounds.size.width),
+        clip_bounds: bounds,
+    });
+}
+
+fn presentation_role_token(
+    role: crate::presentation::PresentationTextRole,
+) -> crate::presentation::RichPaletteToken {
+    match role {
+        crate::presentation::PresentationTextRole::CodeLanguageBadge => {
+            crate::presentation::RichPaletteToken::CodeText
+        }
+        crate::presentation::PresentationTextRole::TableCell { .. } => {
+            crate::presentation::RichPaletteToken::TableText
+        }
+        crate::presentation::PresentationTextRole::RawBlock => {
+            crate::presentation::RichPaletteToken::Muted
+        }
+        crate::presentation::PresentationTextRole::ImagePlaceholder => {
+            crate::presentation::RichPaletteToken::Muted
+        }
+    }
+}
+
+fn shape_structured_text(
+    text: &str,
+    role: crate::presentation::PresentationTextRole,
+    color: gpui::Hsla,
+    theme: &UmarkTheme,
+    window: &Window,
+) -> (gpui::ShapedLine, Pixels) {
+    let single_line = text.replace(['\r', '\n'], " ");
+    let metrics = match role {
+        crate::presentation::PresentationTextRole::CodeLanguageBadge
+        | crate::presentation::PresentationTextRole::RawBlock => {
+            &theme.typography.markdown.code_block
+        }
+        crate::presentation::PresentationTextRole::TableCell { .. } => {
+            &theme.typography.markdown.table
+        }
+        crate::presentation::PresentationTextRole::ImagePlaceholder => {
+            &theme.typography.markdown.paragraph
+        }
+    };
+    let mut font = window.text_style().font().clone();
+    font.family = crate::theme::font_family(&metrics.font);
+    font.weight = match role {
+        crate::presentation::PresentationTextRole::TableCell { header: true } => {
+            gpui::FontWeight::SEMIBOLD
+        }
+        _ => crate::theme::font_weight(metrics.weight),
+    };
+    let font_size = window.rem_size() * (metrics.size_points / 16.0);
+    let line_height = px(metrics.line_height.max(metrics.size_points));
+    let runs = [TextRun {
+        len: single_line.len(),
+        font,
+        color,
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    }];
+    (
+        window
+            .text_system()
+            .shape_line(single_line.into(), font_size, &runs, None),
+        line_height,
+    )
+}
+
+fn table_text_align(alignment: umark_render_model::TableAlignment) -> TextAlign {
+    match alignment {
+        umark_render_model::TableAlignment::None | umark_render_model::TableAlignment::Left => {
+            TextAlign::Left
+        }
+        umark_render_model::TableAlignment::Center => TextAlign::Center,
+        umark_render_model::TableAlignment::Right => TextAlign::Right,
+    }
+}
+
+fn raw_card_header(descriptor: &crate::semantic_projection::RawSemanticDescriptor) -> String {
+    format!("{} — Edit in Split", descriptor.label.as_str())
+}
+
+fn raw_card_excerpt(
+    descriptor: &crate::semantic_projection::RawSemanticDescriptor,
+) -> Option<&str> {
+    if descriptor.kind == umark_render_model::RawBlockKind::FrontMatter
+        || descriptor.display_hint == umark_render_model::RawDisplayHint::HiddenMetadata
+        || descriptor.excerpt.as_str().is_empty()
+    {
+        None
+    } else {
+        Some(descriptor.excerpt.as_str())
+    }
+}
+
+fn image_state_label(
+    request: &crate::presentation::ImagePresentationRequest,
+    state: &crate::presentation::ImagePresentationState,
+) -> String {
+    let alt = request.descriptor.alt.as_str();
+    let raw = match state {
+        crate::presentation::ImagePresentationState::NotRequested if alt.is_empty() => {
+            String::from("Image unavailable")
+        }
+        crate::presentation::ImagePresentationState::NotRequested => {
+            format!("Image unavailable — {alt}")
+        }
+        crate::presentation::ImagePresentationState::Loading { .. } if alt.is_empty() => {
+            String::from("Loading image…")
+        }
+        crate::presentation::ImagePresentationState::Loading { .. } => {
+            format!("Loading image… {alt}")
+        }
+        crate::presentation::ImagePresentationState::Loaded(_) => alt.to_owned(),
+        crate::presentation::ImagePresentationState::Failed { message, .. } if alt.is_empty() => {
+            format!("Image failed — {}", message.as_str())
+        }
+        crate::presentation::ImagePresentationState::Failed { message, .. } => {
+            format!("Image failed — {alt}: {}", message.as_str())
+        }
+    };
+    crate::semantic_projection::BoundedText::new(
+        &raw,
+        crate::semantic_projection::MAX_SEMANTIC_LABEL_BYTES,
+    )
+    .as_str()
+    .to_owned()
+}
+
+fn append_image_alt_caption(
+    editor: &RichEditor,
+    image: &crate::presentation_geometry::ResolvedImage,
+    bounds: Bounds<Pixels>,
+    window: &Window,
+    paint: &mut RichStructuredPaint,
+) {
+    let alt = image.request.descriptor.alt.as_str();
+    if alt.is_empty() {
+        return;
+    }
+    let palette = crate::theme::RichPalette::new(&editor.state.theme);
+    let role = crate::presentation::PresentationTextRole::ImagePlaceholder;
+    let bounded = crate::semantic_projection::BoundedText::new(
+        alt,
+        crate::semantic_projection::MAX_SEMANTIC_LABEL_BYTES,
+    );
+    let (shaped, line_height) = shape_structured_text(
+        bounded.as_str(),
+        role,
+        palette.body,
+        &editor.state.theme,
+        window,
+    );
+    let caption_height = (line_height + px(4.0)).min(bounds.size.height);
+    let caption_bounds = Bounds::new(
+        point(
+            bounds.origin.x,
+            bounds.origin.y + bounds.size.height - caption_height,
+        ),
+        size(bounds.size.width, caption_height),
+    );
+    paint
+        .overlays
+        .push(fill(caption_bounds, palette.background));
+    paint.texts.push(RichStructuredTextPaint {
+        shaped,
+        origin: caption_bounds.origin,
+        line_height: caption_bounds.size.height,
+        align: TextAlign::Center,
+        align_width: Some(caption_bounds.size.width),
+        clip_bounds: caption_bounds,
+    });
+}
+
+pub(crate) fn structured_selection_bounds(
+    selection: Selection,
+    structured_span: SourceSpan,
+    bounds: Bounds<Pixels>,
+) -> Option<Bounds<Pixels>> {
+    (!selection.is_collapsed() && selection.ordered_span() == structured_span).then_some(bounds)
+}
+
+pub(crate) fn structured_hit_target_for_point(
+    targets: &[crate::editor_state::StructuredHitTarget],
+    kind: crate::editor_state::StructuredHitTargetKind,
+    point: gpui::Point<Pixels>,
+) -> Option<&crate::editor_state::StructuredHitTarget> {
+    targets
+        .iter()
+        .rev()
+        .find(|target| target.kind == kind && target.bounds.contains(&point))
+}
+
+fn append_structured_selection_overlay(
+    editor: &RichEditor,
+    source_span: SourceSpan,
+    bounds: Bounds<Pixels>,
+    window: &Window,
+    paint: &mut RichStructuredPaint,
+) {
+    let Some(bounds) = structured_selection_bounds(editor.state.selection, source_span, bounds)
+    else {
+        return;
+    };
+    let palette = crate::theme::RichPalette::new(&editor.state.theme);
+    let selection_color = if editor.state.focus_handle.is_focused(window) {
+        palette.selection_active
+    } else {
+        palette.selection_inactive
+    };
+    paint.structured_selection_overlays.push(
+        fill(bounds, selection_color.opacity(0.22))
+            .corner_radii(px(6.0))
+            .border_widths(px(2.0))
+            .border_color(selection_color),
+    );
+}
+
+fn resolved_bounds(rect: crate::presentation_geometry::ResolvedPresentationRect) -> Bounds<Pixels> {
+    Bounds::new(
+        point(px(rect.x), px(rect.y)),
+        size(px(rect.width), px(rect.height)),
+    )
+}
+
+fn record_replaced_visual_ranges(
+    plan: &crate::presentation::RichStructuredPresentationPlan,
+    block: &crate::projection::RichBlockProjection,
+    layout: &crate::editor_state::LaidOutRichBlock,
+    paint: &mut RichStructuredPaint,
+) -> Result<(), String> {
+    let ranges = paint
+        .hidden_visual_ranges
+        .entry(layout.block_index)
+        .or_default();
+    for local in replaced_visual_ranges_for_plan(plan, block) {
+        push_hidden_visual_range(ranges, layout.visual_utf8_start.get(), local)?;
+    }
+    ranges.sort_by_key(|range| (range.start, range.end));
+    Ok(())
+}
+
+pub(crate) fn replaced_visual_ranges_for_plan(
+    plan: &crate::presentation::RichStructuredPresentationPlan,
+    block: &crate::projection::RichBlockProjection,
+) -> Vec<crate::visual_text_index::VisualRange<crate::visual_text_index::VisualUtf8Offset>> {
+    let mut ranges = Vec::new();
+    for primitive in &plan.primitives {
+        match primitive {
+            crate::presentation::RichPresentationPrimitive::QuoteBar(value) => {
+                ranges.extend(block.visual_map.segments().iter().filter_map(|segment| {
+                    (segment.kind() == crate::projection_map::VisualSegmentKind::AtomicSemantic
+                        && segment.visual_utf8_range().start() >= value.visual_range.start()
+                        && segment.visual_utf8_range().end() <= value.visual_range.end()
+                        && matches!(
+                            segment.source(),
+                            crate::projection_map::VisualSource::Span(span)
+                                if value.source_span.contains(span.start())
+                                    && value.source_span.contains_inclusive_end(span.end())
+                        ))
+                    .then_some(segment.visual_utf8_range())
+                }));
+            }
+            crate::presentation::RichPresentationPrimitive::Image(value) => {
+                ranges.push(value.visual_range);
+            }
+            crate::presentation::RichPresentationPrimitive::TaskControl(value) => {
+                ranges.push(value.visual_range);
+            }
+            crate::presentation::RichPresentationPrimitive::CodeBlock(_)
+            | crate::presentation::RichPresentationPrimitive::ThematicBreak(_)
+            | crate::presentation::RichPresentationPrimitive::Table(_)
+            | crate::presentation::RichPresentationPrimitive::RawCard(_) => {}
+        }
+    }
+    ranges.sort_by_key(|range| (range.start(), range.end()));
+    ranges.dedup();
+    ranges
+}
+
+fn push_hidden_visual_range(
+    ranges: &mut Vec<Range<usize>>,
+    block_start: usize,
+    local: crate::visual_text_index::VisualRange<crate::visual_text_index::VisualUtf8Offset>,
+) -> Result<(), String> {
+    let start = block_start
+        .checked_add(local.start().get())
+        .ok_or_else(|| String::from("structured hidden-range start overflow"))?;
+    let end = block_start
+        .checked_add(local.end().get())
+        .ok_or_else(|| String::from("structured hidden-range end overflow"))?;
+    ranges.push(start..end);
+    Ok(())
+}
+
+fn resolved_primitive_bottom(
+    primitive: &crate::presentation_geometry::ResolvedPresentationPrimitive,
+) -> f32 {
+    let bounds = match primitive {
+        crate::presentation_geometry::ResolvedPresentationPrimitive::QuoteBar(value) => {
+            value.paint.bounds
+        }
+        crate::presentation_geometry::ResolvedPresentationPrimitive::CodeBlock(value) => {
+            let chrome_bottom = value.paint.bounds.y + value.paint.bounds.height;
+            return value
+                .language_badge
+                .as_ref()
+                .map_or(chrome_bottom, |badge| {
+                    chrome_bottom.max(badge.paint.bounds.y + badge.paint.bounds.height)
+                });
+        }
+        crate::presentation_geometry::ResolvedPresentationPrimitive::ThematicBreak(value) => {
+            value.paint.bounds
+        }
+        crate::presentation_geometry::ResolvedPresentationPrimitive::Table(value) => {
+            value.paint.bounds
+        }
+        crate::presentation_geometry::ResolvedPresentationPrimitive::RawCard(value) => {
+            value.paint.bounds
+        }
+        crate::presentation_geometry::ResolvedPresentationPrimitive::Image(value) => {
+            value.paint.bounds
+        }
+        crate::presentation_geometry::ResolvedPresentationPrimitive::TaskControl(value) => {
+            value.paint.bounds
+        }
+    };
+    bounds.y + bounds.height
+}
+
+fn fitted_image_bounds(
+    bounds: Bounds<Pixels>,
+    pixel_width: u32,
+    pixel_height: u32,
+) -> Bounds<Pixels> {
+    let intrinsic_width = pixel_width as f32;
+    let intrinsic_height = pixel_height as f32;
+    let scale = (f32::from(bounds.size.width) / intrinsic_width)
+        .min(f32::from(bounds.size.height) / intrinsic_height);
+    let fitted_width = px(intrinsic_width * scale);
+    let fitted_height = px(intrinsic_height * scale);
+    Bounds::new(
+        point(
+            bounds.origin.x + (bounds.size.width - fitted_width) / 2.0,
+            bounds.origin.y + (bounds.size.height - fitted_height) / 2.0,
+        ),
+        size(fitted_width, fitted_height),
+    )
 }
 
 fn shape_block(
@@ -2579,12 +5017,24 @@ fn shape_block(
     font.family = crate::theme::font_family(&metrics.font);
     font.weight = crate::theme::font_weight(metrics.weight);
     let palette = crate::theme::RichPalette::new(&editor.state.theme);
-    let color = if matches!(block.kind, RichBlockKind::Heading(_)) {
-        palette.heading
-    } else if block.permits_identity_editing() {
-        palette.body
-    } else {
-        palette.muted
+    let color = match block.kind {
+        RichBlockKind::Heading(_) => palette.heading,
+        RichBlockKind::BlockQuote => palette.quote_text,
+        RichBlockKind::FencedCode => palette.code_block_text,
+        RichBlockKind::Table => palette.table_text,
+        RichBlockKind::Raw(_) => palette.raw_text,
+        RichBlockKind::Paragraph | RichBlockKind::List { .. } | RichBlockKind::SyntheticEmpty
+            if block.permits_identity_editing() =>
+        {
+            palette.body
+        }
+        RichBlockKind::Paragraph
+        | RichBlockKind::List { .. }
+        | RichBlockKind::ThematicBreak
+        | RichBlockKind::ReadOnlyStructured
+        | RichBlockKind::RawFallback
+        | RichBlockKind::SyntheticEmpty
+        | RichBlockKind::PendingReparse => palette.muted,
     };
     let font_size = window.rem_size() * (metrics.size_points / 16.0);
     let line_height = px(metrics.line_height.max(metrics.size_points));
@@ -2593,8 +5043,11 @@ fn shape_block(
         .block_viewport
         .block_top(block_index)
         .map_or(0.0, core::convert::identity);
+    let horizontal_scroll = block.node_id.map_or(Pixels::ZERO, |node_id| {
+        editor.state.horizontal_scroll_for(node_id)
+    });
     let block_origin = point(
-        bounds.origin.x,
+        bounds.origin.x - horizontal_scroll,
         bounds.origin.y + px(top) - editor.state.scroll_y,
     );
     let wrap_width =
@@ -2603,15 +5056,22 @@ fn shape_block(
     let mut lines = Vec::with_capacity(slices.len());
     for slice in slices {
         let line_text = &text[slice.content_start_utf8..slice.content_end_utf8];
-        let wrap_boundaries = {
+        let soft_slices = if matches!(block.kind, RichBlockKind::FencedCode | RichBlockKind::Table)
+        {
+            vec![SoftWrappedSlice {
+                start_utf8: 0,
+                end_utf8: line_text.len(),
+                next_indent: 0,
+            }]
+        } else {
             let fragments = [gpui::LineFragment::text(line_text)];
             let mut wrapper = window.text_system().line_wrapper(font.clone(), font_size);
-            wrapper
+            let wrap_boundaries = wrapper
                 .wrap_line(&fragments, wrap_width)
                 .map(|boundary| (boundary.ix, boundary.next_indent))
-                .collect::<Vec<_>>()
+                .collect::<Vec<_>>();
+            soft_wrap_slices_from_boundaries(line_text, &wrap_boundaries)
         };
-        let soft_slices = soft_wrap_slices_from_boundaries(line_text, &wrap_boundaries);
         let soft_slice_count = soft_slices.len();
         for (soft_index, soft) in soft_slices.into_iter().enumerate() {
             let local_start = slice
@@ -2795,8 +5255,61 @@ fn metrics_for_block(theme: &UmarkTheme, kind: RichBlockKind) -> &umark_theme::T
         RichBlockKind::Heading(umark_render_model::HeadingLevel::H4) => &markdown.heading_4,
         RichBlockKind::Heading(umark_render_model::HeadingLevel::H5) => &markdown.heading_5,
         RichBlockKind::Heading(umark_render_model::HeadingLevel::H6) => &markdown.heading_6,
+        RichBlockKind::FencedCode => &markdown.code_block,
+        RichBlockKind::Table => &markdown.table,
+        RichBlockKind::BlockQuote => &markdown.quote,
         _ => &markdown.paragraph,
     }
+}
+
+fn thematic_break_context_is_safe(
+    document: &DocumentBuffer,
+    line: umark_document::LineIndex,
+    prefix: &str,
+) -> bool {
+    let Some(previous) = line.get().checked_sub(1) else {
+        return prefix != "---";
+    };
+    document
+        .line_content_span(umark_document::LineIndex::new(previous))
+        .is_ok_and(SourceSpan::is_empty)
+}
+
+fn block_input_prefix_may_continue(prefix: &str) -> bool {
+    if prefix.is_empty()
+        || matches!(
+            prefix,
+            "-" | "*"
+                | "+"
+                | ">"
+                | "_"
+                | "- ["
+                | "- [ "
+                | "- [ ]"
+                | "- [x"
+                | "- [x]"
+                | "- [X"
+                | "- [X]"
+                | "`"
+                | "``"
+                | "--"
+                | "**"
+                | "__"
+        )
+    {
+        return true;
+    }
+    if let Some(info) = prefix.strip_prefix("```") {
+        return info.len() <= crate::input_rules::MAX_BLOCK_RULE_PREFIX_BYTES
+            && !info
+                .bytes()
+                .any(|byte| matches!(byte, b'`' | b'\r' | b'\n'));
+    }
+    let ordered = prefix
+        .strip_suffix('.')
+        .or_else(|| prefix.strip_suffix(')'))
+        .unwrap_or(prefix);
+    !ordered.is_empty() && ordered.len() <= 9 && ordered.bytes().all(|byte| byte.is_ascii_digit())
 }
 
 fn effective_content_span(block: &crate::projection::RichBlockProjection) -> SourceSpan {
@@ -2880,6 +5393,33 @@ pub(crate) fn text_runs_for_line(
                         }
                         crate::projection::RichStyleKind::Link => color = palette.link,
                         crate::projection::RichStyleKind::Raw => color = palette.raw_text,
+                        crate::projection::RichStyleKind::ListMarker => {
+                            color = palette.muted;
+                        }
+                        crate::projection::RichStyleKind::TaskCheckbox => {
+                            color = palette.accent;
+                        }
+                        crate::projection::RichStyleKind::BlockQuote => {
+                            color = palette.quote_text;
+                        }
+                        crate::projection::RichStyleKind::CodeBlock => {
+                            let metrics = &theme.typography.markdown.code_block;
+                            font.family = crate::theme::font_family(&metrics.font);
+                            font.weight = crate::theme::font_weight(metrics.weight);
+                            color = palette.code_block_text;
+                        }
+                        crate::projection::RichStyleKind::Table => {
+                            color = palette.table_text;
+                        }
+                        crate::projection::RichStyleKind::RawBlock => {
+                            color = palette.raw_text;
+                        }
+                        crate::projection::RichStyleKind::Image => {
+                            color = palette.accent;
+                        }
+                        crate::projection::RichStyleKind::ThematicBreak => {
+                            color = palette.muted;
+                        }
                     }
                 }
                 TextRun {

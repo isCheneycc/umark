@@ -6,7 +6,7 @@ use umark_render_model::{
 };
 
 use super::{Converter, MarkdownError, NodeIdAllocator, parse_snapshot, sourcepos_to_span};
-use crate::block_tree::Editability;
+use crate::block_tree::{Editability, ParsedBlock, ParsedBlockKind};
 use crate::marker_map::MarkerKind;
 use crate::options::MarkdownOptions;
 use crate::parsed_document::{MarkdownDiagnosticCode, ParsedDocument};
@@ -91,6 +91,14 @@ fn collect_inline_children<'a>(inlines: &'a [RenderInline], output: &mut Vec<&'a
             | RenderInlineKind::Raw(_) => {}
         }
     }
+}
+
+fn parsed_subtree_any(block: &ParsedBlock, predicate: &impl Fn(&ParsedBlock) -> bool) -> bool {
+    predicate(block)
+        || block
+            .children
+            .iter()
+            .any(|child| parsed_subtree_any(child, predicate))
 }
 
 #[test]
@@ -329,6 +337,107 @@ fn gfm_lists_tasks_nested_lists_and_blockquotes_retain_markers() {
 }
 
 #[test]
+fn list_marker_spellings_are_exact_and_containers_inherit_child_safety() {
+    for (source, expected_marker) in [
+        ("- dash\n", "-"),
+        ("* star\n", "*"),
+        ("+ plus\n", "+"),
+        ("1. period\n", "1."),
+        ("23) paren\n", "23)"),
+    ] {
+        let (snapshot, parsed) = parse(source);
+        let list = &parsed.block_tree.blocks[0];
+        assert_eq!(list.kind, ParsedBlockKind::List);
+        assert_eq!(list.editability, Editability::LosslessEditable);
+        let item = &list.children[0];
+        assert_eq!(item.kind, ParsedBlockKind::ListItem);
+        assert_eq!(item.editability, Editability::LosslessEditable);
+        let markers = parsed
+            .marker_map
+            .markers_for_owner(item.id)
+            .filter(|marker| marker.kind == MarkerKind::ListMarker)
+            .collect::<Vec<_>>();
+        assert_eq!(markers.len(), 1);
+        assert_eq!(slice(&snapshot, markers[0].span), expected_marker);
+        assert_eq!(snapshot.materialize_text(), source);
+    }
+
+    let source = "- item\n\n  ```\n  unclosed\n";
+    let (snapshot, parsed) = parse(source);
+    let list = &parsed.block_tree.blocks[0];
+    assert_eq!(list.kind, ParsedBlockKind::List);
+    assert_eq!(list.editability, Editability::ReadOnlyStructured);
+    assert!(list.children.iter().any(|item| {
+        parsed_subtree_any(item, &|block| {
+            block.kind == ParsedBlockKind::CodeBlock
+                && block.editability == Editability::ReadOnlyStructured
+        })
+    }));
+    assert_eq!(snapshot.materialize_text(), source);
+}
+
+#[test]
+fn multiline_and_nested_block_quotes_require_every_exact_marker() {
+    let source = "> first\n> second\n";
+    let (snapshot, parsed) = parse(source);
+    let quote = &parsed.block_tree.blocks[0];
+    assert_eq!(quote.kind, ParsedBlockKind::BlockQuote);
+    assert_eq!(quote.editability, Editability::LosslessEditable);
+    let markers = parsed
+        .marker_map
+        .markers_for_owner(quote.id)
+        .filter(|marker| marker.kind == MarkerKind::BlockQuoteMarker)
+        .collect::<Vec<_>>();
+    assert_eq!(markers.len(), 2);
+    assert!(
+        markers
+            .iter()
+            .all(|marker| slice(&snapshot, marker.span) == ">")
+    );
+    assert_eq!(snapshot.materialize_text(), source);
+
+    let nested_source = "> > first\n> > second\n";
+    let (nested_snapshot, nested) = parse(nested_source);
+    let outer = &nested.block_tree.blocks[0];
+    let inner = &outer.children[0];
+    assert_eq!(outer.kind, ParsedBlockKind::BlockQuote);
+    assert_eq!(inner.kind, ParsedBlockKind::BlockQuote);
+    assert_eq!(outer.editability, Editability::LosslessEditable);
+    assert_eq!(inner.editability, Editability::LosslessEditable);
+    for quote in [outer, inner] {
+        let owned = nested
+            .marker_map
+            .markers_for_owner(quote.id)
+            .filter(|marker| marker.kind == MarkerKind::BlockQuoteMarker)
+            .collect::<Vec<_>>();
+        assert_eq!(owned.len(), 2);
+        assert!(
+            owned
+                .iter()
+                .all(|marker| slice(&nested_snapshot, marker.span) == ">")
+        );
+    }
+    assert_eq!(nested_snapshot.materialize_text(), nested_source);
+
+    let lazy_source = "> first\nlazy continuation\n";
+    let (lazy_snapshot, lazy) = parse(lazy_source);
+    assert_eq!(
+        lazy.block_tree.blocks[0].editability,
+        Editability::ReadOnlyStructured
+    );
+    assert_eq!(lazy_snapshot.materialize_text(), lazy_source);
+
+    let nested_lazy_source = "> > first\n> lazy nested continuation\n";
+    let (nested_lazy_snapshot, nested_lazy) = parse(nested_lazy_source);
+    let outer = &nested_lazy.block_tree.blocks[0];
+    let inner = &outer.children[0];
+    assert_eq!(inner.kind, ParsedBlockKind::BlockQuote);
+    assert_eq!(inner.editability, Editability::ReadOnlyStructured);
+    assert_eq!(outer.editability, Editability::ReadOnlyStructured);
+    assert_eq!(nested_lazy_snapshot.materialize_text(), nested_lazy_source);
+}
+
+#[test]
 fn fenced_indented_unclosed_and_unsupported_code_are_distinct() {
     let source = "``` rust extra\ncode\n```\n\n    indented\n\n```mermaid\ngraph TD\n```\n\n~~~swift\nunclosed\n";
     let (_, parsed) = parse(source);
@@ -351,7 +460,7 @@ fn fenced_indented_unclosed_and_unsupported_code_are_distinct() {
     assert!(parsed.render_document.blocks.iter().any(|block| {
         matches!(
             &block.kind,
-            RenderBlockKind::Raw(raw) if raw.kind == RawBlockKind::UnsupportedExtension
+            RenderBlockKind::Raw(raw) if raw.kind == RawBlockKind::Mermaid
         )
     }));
     let fence_markers = parsed
@@ -366,9 +475,88 @@ fn fenced_indented_unclosed_and_unsupported_code_are_distinct() {
     assert!(fixture.render_document.blocks.iter().any(|block| {
         matches!(
             &block.kind,
-            RenderBlockKind::Raw(raw) if raw.kind == RawBlockKind::UnsupportedExtension
+            RenderBlockKind::Raw(raw)
+                if matches!(raw.kind, RawBlockKind::Mermaid | RawBlockKind::PlantUml)
         )
     }));
+}
+
+#[test]
+fn only_closed_fences_with_exact_literal_bytes_are_losslessly_editable() {
+    for source in [
+        "```rust\nalpha\n```\n",
+        "~~~\n中文 😀\n~~~",
+        "```\n```\n",
+        "```\r\nCRLF content\r\n```\r\n",
+    ] {
+        let (snapshot, parsed) = parse(source);
+        let block = &parsed.block_tree.blocks[0];
+        assert_eq!(block.kind, ParsedBlockKind::CodeBlock);
+        assert_eq!(block.editability, Editability::LosslessEditable);
+        let content_span = match block.content_span {
+            Some(span) => span,
+            None => panic!("closed exact fence must expose an exact content span"),
+        };
+        let literal = match &parsed.render_document.blocks[0].kind {
+            RenderBlockKind::CodeBlock(code) => code.literal.as_str(),
+            other => panic!("expected code block, got {other:?}"),
+        };
+        assert_eq!(slice(&snapshot, content_span), literal);
+        assert_eq!(snapshot.materialize_text(), source);
+    }
+    let (_, indented_fence) = parse("  ```rust\n  indented content\n  ```\n");
+    assert!(
+        indented_fence.diagnostics.iter().any(|diagnostic| {
+            diagnostic.code == MarkdownDiagnosticCode::SourceBoundaryMismatch
+        })
+    );
+
+    for source in [
+        "```rust\nunclosed\n",
+        "    indented\n",
+        "  ```rust\n  indented content\n  ```\n",
+    ] {
+        let (snapshot, parsed) = parse(source);
+        let block = &parsed.block_tree.blocks[0];
+        assert_eq!(block.kind, ParsedBlockKind::CodeBlock);
+        assert_eq!(block.editability, Editability::ReadOnlyStructured);
+        assert_eq!(block.content_span, None);
+        assert_eq!(snapshot.materialize_text(), source);
+    }
+
+    for (source, expected_kind) in [
+        ("```mermaid\ngraph TD\n```\n", RawBlockKind::Mermaid),
+        ("```plantuml\nAlice -> Bob\n```\n", RawBlockKind::PlantUml),
+        ("```puml\nAlice -> Bob\n```\n", RawBlockKind::PlantUml),
+    ] {
+        let (snapshot, parsed) = parse(source);
+        let block = &parsed.block_tree.blocks[0];
+        assert_eq!(block.kind, ParsedBlockKind::Raw);
+        assert_eq!(block.editability, Editability::RawFallback);
+        assert!(matches!(
+            &parsed.render_document.blocks[0].kind,
+            RenderBlockKind::Raw(raw) if raw.kind == expected_kind
+        ));
+        assert_eq!(snapshot.materialize_text(), source);
+    }
+}
+
+#[test]
+fn thematic_break_markers_are_exact_but_blocks_are_always_read_only() {
+    for source in ["---\n", "* * *\n", "___\n"] {
+        let (snapshot, parsed) = parse(source);
+        let block = &parsed.block_tree.blocks[0];
+        assert_eq!(block.kind, ParsedBlockKind::ThematicBreak);
+        assert_eq!(block.editability, Editability::ReadOnlyStructured);
+        let markers = parsed
+            .marker_map
+            .markers_for_owner(block.id)
+            .filter(|marker| marker.kind == MarkerKind::ThematicBreak)
+            .collect::<Vec<_>>();
+        assert_eq!(markers.len(), 1);
+        assert_eq!(slice(&snapshot, markers[0].span), source.trim_end());
+        assert_eq!(snapshot.materialize_text(), source);
+    }
 }
 
 #[test]

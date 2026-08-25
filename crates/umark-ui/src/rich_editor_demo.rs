@@ -243,6 +243,22 @@ impl RichEditorDemo {
             } => {
                 self.open_link_edit(selection, existing, window, cx);
             }
+            RichEditorEvent::ImageResourceRequested { ticket } => {
+                let result = self.editor.update(cx, |editor, cx| {
+                    editor.accept_image_failed(
+                        &ticket,
+                        "Local images require a file-backed document session",
+                        cx,
+                    )
+                });
+                self.status = match result {
+                    Ok(_) => String::from(
+                        "Local image loading is unavailable in the in-memory development demo",
+                    ),
+                    Err(error) => format!("Rich image request failed closed: {error}"),
+                };
+                cx.notify();
+            }
             RichEditorEvent::RequestRevealSelection => {
                 let span = self.editor.read(cx).selection().ordered_span();
                 self.editor

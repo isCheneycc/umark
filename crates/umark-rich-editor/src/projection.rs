@@ -3,16 +3,20 @@
 use core::fmt;
 
 use umark_document::{
-    AnchorBias, CharOffset, DocumentBuffer, DocumentError, DocumentRevision, Selection, SourceSpan,
-    TextAnchor, Utf8Offset,
+    AnchorBias, AnchorTransform, CharOffset, DocumentBuffer, DocumentError, DocumentRevision,
+    Selection, SourceSpan, TextAnchor, Utf8Offset,
 };
 use umark_markdown::{Editability, ParsedBlockKind, ParsedDocument};
-use umark_render_model::{HeadingLevel, RenderBlockKind, RenderNodeId};
+use umark_render_model::{HeadingLevel, ListKind, RawBlockKind, RenderBlockKind, RenderNodeId};
 
 use crate::heading::project_heading;
 use crate::paragraph::project_paragraph;
 use crate::projection_map::{
     VisualMapError, VisualSegmentKind, VisualSource, VisualSourceMap, VisualSourceMapBuilder,
+    transformed_source_span,
+};
+use crate::semantic_projection::{
+    RichSemanticRegion, image_regions_for_block, project_structured_block,
 };
 use crate::visual_text_index::{
     VisualDocumentIndex, VisualIndexError, VisualRange, VisualUtf8Offset, VisualUtf16Offset,
@@ -25,6 +29,23 @@ pub enum RichBlockKind {
     Paragraph,
     /// An ATX or conservatively read-only heading.
     Heading(HeadingLevel),
+    /// A source-backed list container with semantic item regions.
+    List {
+        /// Bullet or ordered marker behavior.
+        kind: ListKind,
+        /// Tight versus loose paragraph spacing.
+        tight: bool,
+    },
+    /// One or more exact block-quote levels.
+    BlockQuote,
+    /// A closed, exact fenced-code block.
+    FencedCode,
+    /// A read-only semantic thematic divider.
+    ThematicBreak,
+    /// A bounded, atomic native table.
+    Table,
+    /// Inert raw, metadata, or unsupported source.
+    Raw(RawBlockKind),
     /// Structured Markdown that is visible but not safely editable yet.
     ReadOnlyStructured,
     /// Unsupported or raw source shown inertly.
@@ -54,6 +75,22 @@ pub enum RichStyleKind {
     Link,
     /// Inert raw-inline presentation.
     Raw,
+    /// Visible ordered or bullet marker.
+    ListMarker,
+    /// Atomic task checkbox.
+    TaskCheckbox,
+    /// Quote text and semantic quote bars.
+    BlockQuote,
+    /// Block-code monospace presentation.
+    CodeBlock,
+    /// Native table text.
+    Table,
+    /// Inert raw-block presentation.
+    RawBlock,
+    /// Atomic image placeholder.
+    Image,
+    /// Thematic-divider presentation.
+    ThematicBreak,
 }
 
 /// One semantic style over a block-local virtual UTF-8 range.
@@ -95,6 +132,9 @@ impl RichBlockProjection {
                 self.kind,
                 RichBlockKind::Paragraph
                     | RichBlockKind::Heading(_)
+                    | RichBlockKind::List { .. }
+                    | RichBlockKind::BlockQuote
+                    | RichBlockKind::FencedCode
                     | RichBlockKind::SyntheticEmpty
             )
     }
@@ -167,6 +207,7 @@ impl RichBlockProjection {
 pub struct RichProjection {
     revision: DocumentRevision,
     blocks: Vec<RichBlockProjection>,
+    semantic_regions: Vec<Vec<RichSemanticRegion>>,
     visual_index: VisualDocumentIndex,
 }
 
@@ -202,6 +243,7 @@ impl RichProjection {
         }
 
         let mut blocks = Vec::with_capacity(parsed_blocks.len().max(1));
+        let mut semantic_regions = Vec::with_capacity(parsed_blocks.len().max(1));
         let mut previous_end = None;
         for (parsed_block, render_block) in parsed_blocks.iter().zip(render_blocks) {
             if parsed_block.id != render_block.id {
@@ -228,14 +270,27 @@ impl RichProjection {
             }
             previous_end = Some(parsed_block.span.end());
 
-            let projection = match (&parsed_block.kind, &render_block.kind) {
+            let (projection, regions) = match (&parsed_block.kind, &render_block.kind) {
                 (ParsedBlockKind::Paragraph, RenderBlockKind::Paragraph(paragraph)) => {
-                    project_paragraph(
+                    let projection = project_paragraph(
                         document,
                         parsed_block,
                         &paragraph.inlines,
                         &parsed.marker_map,
+                    )?;
+                    let Some(regions) = image_regions_for_block(
+                        document,
+                        parsed_block,
+                        &paragraph.inlines,
+                        &projection.visual_map,
                     )?
+                    else {
+                        let fallback = fallback_block(document, parsed_block)?;
+                        blocks.push(fallback);
+                        semantic_regions.push(Vec::new());
+                        continue;
+                    };
+                    (projection, regions)
                 }
                 (
                     ParsedBlockKind::Heading {
@@ -243,18 +298,40 @@ impl RichProjection {
                     },
                     RenderBlockKind::Heading(heading),
                 ) if *parsed_level == heading.level => {
-                    project_heading(document, parsed_block, heading, &parsed.marker_map)?
+                    let projection =
+                        project_heading(document, parsed_block, heading, &parsed.marker_map)?;
+                    let Some(regions) = image_regions_for_block(
+                        document,
+                        parsed_block,
+                        &heading.inlines,
+                        &projection.visual_map,
+                    )?
+                    else {
+                        let fallback = fallback_block(document, parsed_block)?;
+                        blocks.push(fallback);
+                        semantic_regions.push(Vec::new());
+                        continue;
+                    };
+                    (projection, regions)
                 }
-                _ => fallback_block(document, parsed_block)?,
+                _ => {
+                    match project_structured_block(document, parsed_block, render_block, parsed)? {
+                        Some(projected) => (projected.block, projected.regions),
+                        None => (fallback_block(document, parsed_block)?, Vec::new()),
+                    }
+                }
             };
             blocks.push(projection);
+            semantic_regions.push(regions);
         }
 
         if blocks.is_empty() {
             blocks.push(synthetic_empty_block(Utf8Offset::new(document.len_bytes())));
+            semantic_regions.push(Vec::new());
         }
         if document_ends_with_line_break(document)? {
             blocks.push(synthetic_empty_block(Utf8Offset::new(document.len_bytes())));
+            semantic_regions.push(Vec::new());
         }
         let separated_block_count = blocks.len().saturating_sub(1);
         for block in blocks.iter_mut().take(separated_block_count) {
@@ -262,13 +339,111 @@ impl RichProjection {
                 .visual_map
                 .append_block_separator(TextAnchor::after(block.source_span.end()))?;
         }
-        Self::from_blocks(document.revision(), blocks)
+        Self::from_blocks_with_regions(document.revision(), blocks, semantic_regions)
     }
 
-    pub(crate) fn from_blocks(
+    /// Rebuilds optimistic block geometry while retaining semantic descriptors
+    /// only where their parser proof is still valid.
+    ///
+    /// Every retained source span is migrated through the exact transaction
+    /// anchor transform. Callers must invalidate every block whose source or
+    /// structural interpretation was touched; those blocks deliberately carry
+    /// no semantic regions until an accepted parse rebuilds them. A block-count
+    /// change or an incorrectly retained region fails closed.
+    pub(crate) fn rebuild_after_transaction(
+        &self,
         revision: DocumentRevision,
         blocks: Vec<RichBlockProjection>,
+        transform: &AnchorTransform,
+        invalidated_blocks: &[usize],
     ) -> Result<Self, ProjectionError> {
+        self.rebuild_with_semantic_regions(revision, blocks, Some(transform), invalidated_blocks)
+    }
+
+    /// Rebuilds projection-only geometry at the same document revision.
+    ///
+    /// This is used by exact visual rules such as the ATX heading trigger,
+    /// which change no source bytes but invalidate semantic proof for the
+    /// affected block.
+    pub(crate) fn rebuild_invalidating_blocks(
+        &self,
+        blocks: Vec<RichBlockProjection>,
+        invalidated_blocks: &[usize],
+    ) -> Result<Self, ProjectionError> {
+        self.rebuild_with_semantic_regions(self.revision, blocks, None, invalidated_blocks)
+    }
+
+    fn rebuild_with_semantic_regions(
+        &self,
+        revision: DocumentRevision,
+        blocks: Vec<RichBlockProjection>,
+        transform: Option<&AnchorTransform>,
+        invalidated_blocks: &[usize],
+    ) -> Result<Self, ProjectionError> {
+        if blocks.len() != self.blocks.len() {
+            return Err(ProjectionError::ZipperMismatch {
+                node_id: None,
+                reason: format!(
+                    "optimistic rebuild changed block count: {} versus {}",
+                    self.blocks.len(),
+                    blocks.len()
+                ),
+            });
+        }
+        let mut invalidated = vec![false; blocks.len()];
+        for &block_index in invalidated_blocks {
+            let Some(slot) = invalidated.get_mut(block_index) else {
+                return Err(ProjectionError::MissingBlockPrefix { block: block_index });
+            };
+            *slot = true;
+        }
+
+        let mut semantic_regions = Vec::with_capacity(self.semantic_regions.len());
+        for (block_index, regions) in self.semantic_regions.iter().enumerate() {
+            if invalidated[block_index] {
+                semantic_regions.push(Vec::new());
+                continue;
+            }
+            let block = &blocks[block_index];
+            let mut migrated = Vec::with_capacity(regions.len());
+            for region in regions {
+                let mut region = region.clone();
+                if let Some(transform) = transform {
+                    region.source_span = transformed_source_span(transform, region.source_span)?;
+                }
+                if region.source_span.start() < block.source_span.start()
+                    || region.source_span.end() > block.source_span.end()
+                    || region.visual_range.end() > block.visual_map.len_utf8()
+                {
+                    return Err(ProjectionError::ZipperMismatch {
+                        node_id: Some(region.node_id),
+                        reason: format!(
+                            "retained semantic region escaped optimistic block {block_index}"
+                        ),
+                    });
+                }
+                migrated.push(region);
+            }
+            semantic_regions.push(migrated);
+        }
+        Self::from_blocks_with_regions(revision, blocks, semantic_regions)
+    }
+
+    fn from_blocks_with_regions(
+        revision: DocumentRevision,
+        blocks: Vec<RichBlockProjection>,
+        semantic_regions: Vec<Vec<RichSemanticRegion>>,
+    ) -> Result<Self, ProjectionError> {
+        if blocks.len() != semantic_regions.len() {
+            return Err(ProjectionError::ZipperMismatch {
+                node_id: None,
+                reason: format!(
+                    "projected block/semantic-region counts differ: {} versus {}",
+                    blocks.len(),
+                    semantic_regions.len()
+                ),
+            });
+        }
         let visual_index = VisualDocumentIndex::try_from_block_lengths(
             blocks
                 .iter()
@@ -277,6 +452,7 @@ impl RichProjection {
         Ok(Self {
             revision,
             blocks,
+            semantic_regions,
             visual_index,
         })
     }
@@ -297,6 +473,62 @@ impl RichProjection {
     #[must_use]
     pub fn block(&self, index: usize) -> Option<&RichBlockProjection> {
         self.blocks.get(index)
+    }
+
+    /// Returns bounded typed semantic regions for one top-level block.
+    #[must_use]
+    pub fn semantic_regions(&self, block_index: usize) -> Option<&[RichSemanticRegion]> {
+        self.semantic_regions.get(block_index).map(Vec::as_slice)
+    }
+
+    /// Finds the deepest semantic region containing a canonical source byte.
+    #[must_use]
+    pub fn semantic_region_at_source(
+        &self,
+        block_index: usize,
+        offset: Utf8Offset,
+    ) -> Option<&RichSemanticRegion> {
+        self.semantic_regions(block_index)?
+            .iter()
+            .filter(|region| {
+                if region.source_span.is_empty() {
+                    region.source_span.start() == offset
+                } else {
+                    region.source_span.contains(offset)
+                }
+            })
+            .max_by_key(|region| {
+                (
+                    region.depth,
+                    core::cmp::Reverse(region.source_span.len_bytes()),
+                )
+            })
+    }
+
+    /// Finds the deepest semantic region containing a block-local visual byte.
+    #[must_use]
+    pub fn semantic_region_at_visual_utf8(
+        &self,
+        block_index: usize,
+        offset: VisualUtf8Offset,
+    ) -> Option<&RichSemanticRegion> {
+        self.semantic_regions(block_index)?
+            .iter()
+            .filter(|region| {
+                if region.visual_range.is_empty() {
+                    region.visual_range.start() == offset
+                } else {
+                    region.visual_range.start() <= offset && offset < region.visual_range.end()
+                }
+            })
+            .max_by_key(|region| {
+                (
+                    region.depth,
+                    core::cmp::Reverse(
+                        region.visual_range.end().get() - region.visual_range.start().get(),
+                    ),
+                )
+            })
     }
 
     /// Returns the typed virtual document prefix index.

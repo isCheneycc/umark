@@ -122,6 +122,51 @@ fn bold_plan_is_pure_and_patch_hides_new_markers() {
 }
 
 #[test]
+fn formatting_patch_preserves_unaffected_semantic_regions() {
+    let mut document = DocumentBuffer::from_text("hello\r\n\r\n- [x] task");
+    let parsed = parse(&document);
+    let projection = match RichProjection::build(&document, &parsed) {
+        Ok(projection) => projection,
+        Err(error) => panic!("semantic formatting projection failed: {error}"),
+    };
+    let list_regions = projection.semantic_regions(1).unwrap_or_default().to_vec();
+    assert!(!list_regions.is_empty());
+    let plan = applicable(FormattingPlanner::plan(
+        &document.snapshot(),
+        &parsed,
+        selection(0, 5),
+        FormattingCommand::ToggleBold,
+    ));
+    let patch = plan.optimistic_patch.clone();
+    let outcome = match document.apply_transaction(plan.transaction) {
+        Ok(outcome) => outcome,
+        Err(error) => panic!("semantic formatting transaction failed: {error}"),
+    };
+    let patched = match patch.apply(&projection, &document, &outcome) {
+        Ok(outcome) => outcome.into_projection(),
+        Err(error) => panic!("semantic formatting patch failed: {error}"),
+    };
+
+    assert!(patched.semantic_regions(0).unwrap_or_default().is_empty());
+    let migrated = patched.semantic_regions(1).unwrap_or_default();
+    assert_eq!(migrated.len(), list_regions.len());
+    for (before_region, after_region) in list_regions.iter().zip(migrated) {
+        assert_eq!(after_region.node_id, before_region.node_id);
+        assert_eq!(after_region.kind, before_region.kind);
+        assert_eq!(after_region.depth, before_region.depth);
+        assert_eq!(after_region.visual_range, before_region.visual_range);
+        assert_eq!(
+            after_region.source_span.start().get(),
+            before_region.source_span.start().get() + 4
+        );
+        assert_eq!(
+            after_region.source_span.end().get(),
+            before_region.source_span.end().get() + 4
+        );
+    }
+}
+
+#[test]
 fn exact_underscore_strong_removal_preserves_label_bytes() {
     let mut document = DocumentBuffer::from_text("__bold__");
     let parsed = parse(&document);

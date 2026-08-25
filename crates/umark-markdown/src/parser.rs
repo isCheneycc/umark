@@ -3,8 +3,9 @@
 use std::sync::Arc;
 
 use comrak::nodes::{
-    ListType as ComrakListType, Node, NodeCodeBlock, NodeHeading, NodeList, NodeTaskItem,
-    NodeValue, Sourcepos, TableAlignment as ComrakTableAlignment,
+    ListDelimType as ComrakListDelimType, ListType as ComrakListType, Node, NodeCodeBlock,
+    NodeHeading, NodeList, NodeTaskItem, NodeValue, Sourcepos,
+    TableAlignment as ComrakTableAlignment,
 };
 use comrak::{Arena, Options, parse_document};
 use thiserror::Error;
@@ -25,7 +26,7 @@ use crate::outline::{Outline, OutlineHeadingSeed};
 use crate::parsed_document::{
     MarkdownDiagnostic, MarkdownDiagnosticCode, MarkdownDiagnosticSeverity, ParsedDocument,
 };
-use crate::raw_block::classify_unsupported_fenced_language;
+use crate::raw_block::{UnsupportedFencedLanguage, classify_unsupported_fenced_language};
 use crate::source_map::{SourceMapBuildError, SourceMapBuilder};
 use crate::to_render_model::{AnchorError, Anchorizer};
 
@@ -281,8 +282,10 @@ impl<'snapshot, 'source> Converter<'snapshot, 'source> {
                     render_children.push(converted.render);
                     parsed_children.push(converted.parsed);
                 }
-                let markers_exact = self.extract_block_quote_marker(id, span)?;
-                let single_line = self.same_logical_line(span)?;
+                let markers_exact = self.extract_block_quote_markers(id, span)?;
+                let children_exact = parsed_children
+                    .iter()
+                    .all(parsed_block_subtree_is_losslessly_editable);
                 Ok(BlockConversion {
                     render: RenderBlock {
                         id,
@@ -295,7 +298,7 @@ impl<'snapshot, 'source> Converter<'snapshot, 'source> {
                         kind: ParsedBlockKind::BlockQuote,
                         span,
                         content_span: block_content_span(&parsed_children),
-                        editability: if mapping_exact && markers_exact && single_line {
+                        editability: if mapping_exact && markers_exact && children_exact {
                             Editability::LosslessEditable
                         } else {
                             Editability::ReadOnlyStructured
@@ -326,7 +329,7 @@ impl<'snapshot, 'source> Converter<'snapshot, 'source> {
                 "front matter retained as inert metadata source",
             ),
             NodeValue::ThematicBreak => {
-                let markers_exact = self.extract_thematic_break(id, span)?;
+                let _markers_exact = self.extract_thematic_break(id, span)?;
                 Ok(BlockConversion {
                     render: RenderBlock {
                         id,
@@ -337,11 +340,7 @@ impl<'snapshot, 'source> Converter<'snapshot, 'source> {
                         kind: ParsedBlockKind::ThematicBreak,
                         span,
                         content_span: None,
-                        editability: if mapping_exact && markers_exact {
-                            Editability::LosslessEditable
-                        } else {
-                            Editability::ReadOnlyStructured
-                        },
+                        editability: Editability::ReadOnlyStructured,
                         children: Vec::new(),
                         inlines: Vec::new(),
                     },
@@ -436,8 +435,8 @@ impl<'snapshot, 'source> Converter<'snapshot, 'source> {
             let item_id = self.ids.allocate()?;
             let item_span = self.span_for_value(&child_value, child_sourcepos)?;
             let item_mapping = self.add_mapping(item_id, item_span, Some(id), top_level)?;
-            let (task, task_metadata) = match child_value {
-                NodeValue::Item(_) => (None, None),
+            let (task, task_metadata, item_list) = match child_value {
+                NodeValue::Item(item_list) => (None, None, item_list),
                 NodeValue::TaskItem(task) => (
                     Some(if task.symbol.is_some() {
                         TaskState::Checked
@@ -445,6 +444,7 @@ impl<'snapshot, 'source> Converter<'snapshot, 'source> {
                         TaskState::Unchecked
                     }),
                     Some(task),
+                    list,
                 ),
                 other => {
                     return Err(MarkdownError::InternalInvariant {
@@ -459,12 +459,15 @@ impl<'snapshot, 'source> Converter<'snapshot, 'source> {
                 render_blocks.push(converted.render);
                 parsed_blocks.push(converted.parsed);
             }
-            let list_marker_exact = self.extract_list_marker(item_id, item_span, list)?;
+            let list_marker_exact = self.extract_list_marker(item_id, item_span, item_list)?;
             let task_marker_exact = if let Some(task_metadata) = task_metadata {
                 self.extract_task_checkbox(item_id, item_span, task_metadata)?
             } else {
                 true
             };
+            let children_exact = parsed_blocks
+                .iter()
+                .all(parsed_block_subtree_is_losslessly_editable);
             render_items.push(ListItem {
                 id: item_id,
                 task,
@@ -475,7 +478,11 @@ impl<'snapshot, 'source> Converter<'snapshot, 'source> {
                 kind: ParsedBlockKind::ListItem,
                 span: item_span,
                 content_span: block_content_span(&parsed_blocks),
-                editability: if item_mapping && list_marker_exact && task_marker_exact {
+                editability: if item_mapping
+                    && list_marker_exact
+                    && task_marker_exact
+                    && children_exact
+                {
                     Editability::LosslessEditable
                 } else {
                     Editability::ReadOnlyStructured
@@ -484,6 +491,9 @@ impl<'snapshot, 'source> Converter<'snapshot, 'source> {
                 inlines: Vec::new(),
             });
         }
+        let items_exact = parsed_items
+            .iter()
+            .all(parsed_block_subtree_is_losslessly_editable);
         Ok(BlockConversion {
             render: RenderBlock {
                 id,
@@ -498,7 +508,7 @@ impl<'snapshot, 'source> Converter<'snapshot, 'source> {
                 kind: ParsedBlockKind::List,
                 span,
                 content_span: block_content_span(&parsed_items),
-                editability: exact_or_read_only(mapping_exact),
+                editability: exact_or_read_only(mapping_exact && items_exact),
                 children: parsed_items,
                 inlines: Vec::new(),
             },
@@ -512,21 +522,29 @@ impl<'snapshot, 'source> Converter<'snapshot, 'source> {
         code: &NodeCodeBlock,
         mapping_exact: bool,
     ) -> Result<BlockConversion, MarkdownError> {
-        if code.fenced && classify_unsupported_fenced_language(&code.info).is_some() {
+        if code.fenced
+            && let Some(language) = classify_unsupported_fenced_language(&code.info)
+        {
+            let raw_kind = match language {
+                UnsupportedFencedLanguage::Mermaid => RawBlockKind::Mermaid,
+                UnsupportedFencedLanguage::PlantUml | UnsupportedFencedLanguage::Puml => {
+                    RawBlockKind::PlantUml
+                }
+            };
             return self.raw_block(
                 id,
                 span,
-                RawBlockKind::UnsupportedExtension,
+                raw_kind,
                 RawDisplayHint::ReadOnlySource,
                 ParsedBlockKind::Raw,
                 "unsupported diagram fence retained as inert raw source",
             );
         }
 
-        let markers_exact = if code.fenced {
+        let content_span = if code.fenced {
             self.extract_code_fence_markers(id, span, code)?
         } else {
-            false
+            None
         };
         Ok(BlockConversion {
             render: RenderBlock {
@@ -542,8 +560,12 @@ impl<'snapshot, 'source> Converter<'snapshot, 'source> {
                 id,
                 kind: ParsedBlockKind::CodeBlock,
                 span,
-                content_span: None,
-                editability: if code.fenced && mapping_exact && markers_exact {
+                content_span,
+                editability: if code.fenced
+                    && code.closed
+                    && mapping_exact
+                    && content_span.is_some()
+                {
                     Editability::LosslessEditable
                 } else {
                     Editability::ReadOnlyStructured
@@ -861,7 +883,10 @@ impl<'snapshot, 'source> Converter<'snapshot, 'source> {
     ) -> Result<BlockConversion, MarkdownError> {
         self.diagnostics.push(MarkdownDiagnostic::new(
             MarkdownDiagnosticSeverity::Info,
-            if raw_kind == RawBlockKind::UnsupportedExtension {
+            if matches!(
+                raw_kind,
+                RawBlockKind::UnsupportedExtension | RawBlockKind::Mermaid | RawBlockKind::PlantUml
+            ) {
                 MarkdownDiagnosticCode::UnsupportedSyntax
             } else {
                 MarkdownDiagnosticCode::RawFallback
@@ -1031,17 +1056,6 @@ impl<'snapshot, 'source> Converter<'snapshot, 'source> {
         ));
         false
     }
-
-    fn same_logical_line(&self, span: SourceSpan) -> Result<bool, MarkdownError> {
-        let start = self.snapshot.utf8_to_line(span.start())?;
-        let probe = if span.is_empty() {
-            span.end()
-        } else {
-            Utf8Offset::new(span.end().get() - 1)
-        };
-        let end = self.snapshot.utf8_to_line(probe)?;
-        Ok(start == end)
-    }
 }
 
 struct BlockConversion {
@@ -1089,6 +1103,14 @@ fn exact_or_read_only(exact: bool) -> Editability {
     } else {
         Editability::ReadOnlyStructured
     }
+}
+
+fn parsed_block_subtree_is_losslessly_editable(block: &ParsedBlock) -> bool {
+    block.editability == Editability::LosslessEditable
+        && block
+            .children
+            .iter()
+            .all(parsed_block_subtree_is_losslessly_editable)
 }
 
 fn inline_content_span(inlines: &[ParsedInline]) -> Option<SourceSpan> {
@@ -1433,17 +1455,18 @@ impl Converter<'_, '_> {
     ) -> Result<bool, MarkdownError> {
         let range = {
             let raw = self.slice(span)?.as_bytes();
-            let mut start = 0;
-            while start < raw.len() && matches!(raw[start], b' ' | b'\t') {
-                start += 1;
-            }
+            // Comrak's item source position begins at the first marker byte.
+            // Requiring that exact coordinate avoids guessing across container
+            // indentation or partially consumed tabs.
+            let start = 0;
             match list.list_type {
                 ComrakListType::Bullet => {
-                    if raw
-                        .get(start)
-                        .is_some_and(|byte| matches!(*byte, b'-' | b'+' | b'*'))
+                    let end = start + 1;
+                    if matches!(list.bullet_char, b'-' | b'+' | b'*')
+                        && raw.get(start).copied() == Some(list.bullet_char)
+                        && list_marker_has_valid_suffix(raw, end)
                     {
-                        Some((start, start + 1))
+                        Some((start, end))
                     } else {
                         None
                     }
@@ -1454,10 +1477,13 @@ impl Converter<'_, '_> {
                         end += 1;
                     }
                     let digits = end.saturating_sub(start);
+                    let expected_delimiter = match list.delimiter {
+                        ComrakListDelimType::Period => b'.',
+                        ComrakListDelimType::Paren => b')',
+                    };
                     if (1..=9).contains(&digits)
-                        && raw
-                            .get(end)
-                            .is_some_and(|byte| matches!(*byte, b'.' | b')'))
+                        && raw.get(end).copied() == Some(expected_delimiter)
+                        && list_marker_has_valid_suffix(raw, end + 1)
                     {
                         Some((start, end + 1))
                     } else {
@@ -1506,24 +1532,43 @@ impl Converter<'_, '_> {
         Ok(true)
     }
 
-    fn extract_block_quote_marker(
+    fn extract_block_quote_markers(
         &mut self,
         owner: RenderNodeId,
         span: SourceSpan,
     ) -> Result<bool, MarkdownError> {
-        let marker = {
-            let raw = self.slice(span)?.as_bytes();
-            let mut index = 0;
-            while index < raw.len() && matches!(raw[index], b' ' | b'\t') {
-                index += 1;
+        let start_line = self.snapshot.utf8_to_line(span.start())?;
+        let end_probe = Utf8Offset::new(span.end().get().saturating_sub(1));
+        let end_line = self.snapshot.utf8_to_line(end_probe)?;
+        let first_line_span = self.snapshot.line_content_span(start_line)?;
+        let first_line_markers =
+            block_quote_prefix_markers(self.slice(first_line_span)?.as_bytes());
+        let owner_depth = first_line_markers
+            .iter()
+            .position(|(start, _)| first_line_span.start().get() + *start == span.start().get());
+        let Some(owner_depth) = owner_depth else {
+            return Ok(self.marker_missing(owner, span, "block quote depth"));
+        };
+
+        let mut exact_markers = Vec::new();
+        for line in start_line.get()..=end_line.get() {
+            let line_span = self.snapshot.line_content_span(LineIndex::new(line))?;
+            let line_markers = block_quote_prefix_markers(self.slice(line_span)?.as_bytes());
+            let Some((relative_start, relative_end)) = line_markers.get(owner_depth).copied()
+            else {
+                return Ok(self.marker_missing(owner, span, "block quote continuation"));
+            };
+            let start = line_span.start().get() + relative_start;
+            let end = line_span.start().get() + relative_end;
+            if start < span.start().get() || end > span.end().get() {
+                return Ok(self.marker_missing(owner, span, "block quote extent"));
             }
-            (raw.get(index).copied() == Some(b'>')).then_some(index)
-        };
-        let Some(index) = marker else {
-            return Ok(self.marker_missing(owner, span, "block quote"));
-        };
-        let start = span.start().get() + index;
-        self.push_marker(owner, MarkerKind::BlockQuoteMarker, start, start + 1, span)?;
+            exact_markers.push((start, end));
+        }
+
+        for (start, end) in exact_markers {
+            self.push_marker(owner, MarkerKind::BlockQuoteMarker, start, end, span)?;
+        }
         Ok(true)
     }
 
@@ -1532,13 +1577,20 @@ impl Converter<'_, '_> {
         owner: RenderNodeId,
         span: SourceSpan,
         code: &NodeCodeBlock,
-    ) -> Result<bool, MarkdownError> {
+    ) -> Result<Option<SourceSpan>, MarkdownError> {
         let markers = {
             let raw = self.slice(span)?.as_bytes();
             let opening_line_end = raw
                 .iter()
                 .position(|byte| matches!(*byte, b'\n' | b'\r'))
                 .unwrap_or(raw.len());
+            let content_start = if opening_line_end == raw.len() {
+                None
+            } else if raw.get(opening_line_end..opening_line_end + 2) == Some(b"\r\n") {
+                Some(opening_line_end + 2)
+            } else {
+                Some(opening_line_end + 1)
+            };
             let mut opening_start = 0;
             while opening_start < opening_line_end && matches!(raw[opening_start], b' ' | b'\t') {
                 opening_start += 1;
@@ -1586,10 +1638,12 @@ impl Converter<'_, '_> {
                 info_start,
                 info_end,
                 closing,
+                content_start,
             )
         };
         if !markers.2 {
-            return Ok(self.marker_missing(owner, span, "opening code fence"));
+            self.marker_missing(owner, span, "opening code fence");
+            return Ok(None);
         }
         let base = span.start().get();
         self.push_marker(
@@ -1610,7 +1664,8 @@ impl Converter<'_, '_> {
         }
         if code.closed {
             let Some((start, end)) = markers.5 else {
-                return Ok(self.marker_missing(owner, span, "closing code fence"));
+                self.marker_missing(owner, span, "closing code fence");
+                return Ok(None);
             };
             self.push_marker(
                 owner,
@@ -1619,8 +1674,31 @@ impl Converter<'_, '_> {
                 base + end,
                 span,
             )?;
+            let Some(content_start) = markers.6 else {
+                self.marker_missing(owner, span, "fenced code content start");
+                return Ok(None);
+            };
+            if content_start > start {
+                self.marker_missing(owner, span, "fenced code content extent");
+                return Ok(None);
+            }
+            let content_span = SourceSpan::try_new(
+                Utf8Offset::new(base + content_start),
+                Utf8Offset::new(base + start),
+            )?;
+            if self.slice(content_span)? != code.literal {
+                self.diagnostics.push(MarkdownDiagnostic::new(
+                    MarkdownDiagnosticSeverity::Warning,
+                    MarkdownDiagnosticCode::SourceBoundaryMismatch,
+                    "fenced code literal differs from exact snapshot bytes; block remains read-only",
+                    Some(content_span),
+                    Some(owner),
+                ));
+                return Ok(None);
+            }
+            return Ok(Some(content_span));
         }
-        Ok(true)
+        Ok(None)
     }
 
     fn extract_thematic_break(
@@ -1721,6 +1799,43 @@ fn trim_ascii_space_tabs(bytes: &[u8], mut start: usize, mut end: usize) -> (usi
         end -= 1;
     }
     (start, end)
+}
+
+fn list_marker_has_valid_suffix(bytes: &[u8], marker_end: usize) -> bool {
+    bytes
+        .get(marker_end)
+        .is_none_or(|byte| matches!(*byte, b' ' | b'\t' | b'\n' | b'\r'))
+}
+
+fn block_quote_prefix_markers(bytes: &[u8]) -> Vec<(usize, usize)> {
+    let mut markers = Vec::new();
+    let mut index = 0;
+    let mut spaces = 0;
+    while bytes.get(index).copied() == Some(b' ') && spaces < 3 {
+        index += 1;
+        spaces += 1;
+    }
+    if bytes.get(index).copied() == Some(b' ') || bytes.get(index).copied() == Some(b'\t') {
+        return markers;
+    }
+
+    while bytes.get(index).copied() == Some(b'>') {
+        markers.push((index, index + 1));
+        index += 1;
+
+        let mut separator_spaces = 0;
+        while bytes.get(index).copied() == Some(b' ') && separator_spaces < 3 {
+            index += 1;
+            separator_spaces += 1;
+        }
+        if bytes.get(index).copied() == Some(b'\t') {
+            break;
+        }
+        if bytes.get(index).copied() == Some(b' ') {
+            break;
+        }
+    }
+    markers
 }
 
 fn trim_ascii_whitespace(bytes: &[u8], mut start: usize, mut end: usize) -> (usize, usize) {

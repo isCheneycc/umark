@@ -176,7 +176,6 @@ impl OptimisticProjectionOutcome {
 /// slice. Every structural, cross-block, atomic, or ambiguous edit becomes a
 /// visible `PendingReparse` block instead of being guessed.
 #[cfg(test)]
-#[cfg(test)]
 pub(crate) fn apply_optimistic_edit(
     current: &RichProjection,
     document: &DocumentBuffer,
@@ -248,6 +247,32 @@ pub(crate) fn apply_optimistic_edit_with_evidence(
         None => fallback,
     };
     let pending = editable.is_none() || ambiguous_boundary;
+    let mut invalidated_blocks = current
+        .blocks()
+        .iter()
+        .enumerate()
+        .filter_map(|(index, block)| {
+            let intersects = if edited_before.is_empty() {
+                index == affected
+                    || block
+                        .source_span
+                        .contains_inclusive_end(edited_before.start())
+            } else {
+                block.source_span.start() < edited_before.end()
+                    && edited_before.start() < block.source_span.end()
+                    || block
+                        .source_span
+                        .contains_inclusive_end(edited_before.start())
+                    || block
+                        .source_span
+                        .contains_inclusive_end(edited_before.end())
+            };
+            intersects.then_some(index)
+        })
+        .collect::<Vec<_>>();
+    if !invalidated_blocks.contains(&affected) {
+        invalidated_blocks.push(affected);
+    }
     let mut blocks = Vec::with_capacity(current.blocks().len());
 
     for (index, block) in current.blocks().iter().enumerate() {
@@ -262,7 +287,12 @@ pub(crate) fn apply_optimistic_edit_with_evidence(
         blocks.push(transformed);
     }
 
-    let projection = RichProjection::from_blocks(outcome.revision_after(), blocks)?;
+    let projection = current.rebuild_after_transaction(
+        outcome.revision_after(),
+        blocks,
+        outcome.anchor_transform(),
+        &invalidated_blocks,
+    )?;
     if pending {
         Ok(OptimisticProjectionOutcome::PendingReparse {
             projection,
@@ -363,7 +393,7 @@ pub fn apply_heading_trigger(
     };
     *slot = updated_block;
     Ok(Some(HeadingTriggerProjection {
-        projection: RichProjection::from_blocks(current.revision(), blocks)?,
+        projection: current.rebuild_invalidating_blocks(blocks, &[block_index])?,
         block_index,
         level,
     }))

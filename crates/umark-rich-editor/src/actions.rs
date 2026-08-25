@@ -21,12 +21,26 @@ actions!(
         RichMoveRight,
         /// Extend right by one grapheme.
         RichMoveRightExtend,
+        /// Move to the nearest visual caret position on the previous line.
+        RichMoveUp,
+        /// Extend the selection to the previous visual line.
+        RichMoveUpExtend,
+        /// Move to the nearest visual caret position on the next line.
+        RichMoveDown,
+        /// Extend the selection to the next visual line.
+        RichMoveDownExtend,
         /// Delete the previous grapheme or selection.
         RichBackspace,
         /// Delete the next grapheme or selection.
         RichDeleteForward,
         /// Insert a context-sensitive line ending.
         RichInsertNewline,
+        /// Indent the current exact list item or insert code indentation.
+        RichIndent,
+        /// Outdent the current exact list item.
+        RichOutdent,
+        /// Toggle the parser-proven task checkbox at the current item.
+        RichToggleTask,
         /// Select the complete source document.
         RichSelectAll,
         /// Copy the visually selected plain text.
@@ -64,9 +78,15 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("shift-left", RichMoveLeftExtend, Some(KEY_CONTEXT)),
         KeyBinding::new("right", RichMoveRight, Some(KEY_CONTEXT)),
         KeyBinding::new("shift-right", RichMoveRightExtend, Some(KEY_CONTEXT)),
+        KeyBinding::new("up", RichMoveUp, Some(KEY_CONTEXT)),
+        KeyBinding::new("shift-up", RichMoveUpExtend, Some(KEY_CONTEXT)),
+        KeyBinding::new("down", RichMoveDown, Some(KEY_CONTEXT)),
+        KeyBinding::new("shift-down", RichMoveDownExtend, Some(KEY_CONTEXT)),
         KeyBinding::new("backspace", RichBackspace, Some(KEY_CONTEXT)),
         KeyBinding::new("delete", RichDeleteForward, Some(KEY_CONTEXT)),
         KeyBinding::new("enter", RichInsertNewline, Some(KEY_CONTEXT)),
+        KeyBinding::new("tab", RichIndent, Some(KEY_CONTEXT)),
+        KeyBinding::new("shift-tab", RichOutdent, Some(KEY_CONTEXT)),
         KeyBinding::new("cmd-a", RichSelectAll, Some(KEY_CONTEXT)),
         KeyBinding::new("cmd-c", RichCopy, Some(KEY_CONTEXT)),
         KeyBinding::new("cmd-x", RichCut, Some(KEY_CONTEXT)),

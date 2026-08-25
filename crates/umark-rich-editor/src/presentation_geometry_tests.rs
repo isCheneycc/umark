@@ -1,0 +1,320 @@
+use gpui::{ShapedLine, point, px, size};
+use umark_document::DocumentBuffer;
+use umark_markdown::{MarkdownOptions, parse_snapshot};
+
+use crate::editor_state::{LaidOutRichBlock, LaidOutRichLine};
+use crate::presentation::{
+    ImagePresentationState, PresentationTextRole, RichPresentationMetrics,
+    RichPresentationPrimitive, plan_structured_presentation,
+};
+use crate::presentation_geometry::{
+    GeometryError, ResolvedGridAxis, ResolvedPresentationPrimitive, apply_structured_layout_insets,
+    resolve_structured_presentation,
+};
+use crate::projection::RichProjection;
+use crate::selection_geometry::{TextBoundaryIndex, logical_line_slices};
+use crate::visual_text_index::{VisualRange, VisualUtf8Offset, VisualUtf16Offset};
+
+fn fixture(source: &str) -> (crate::RichStructuredPresentationPlan, LaidOutRichBlock) {
+    let document = DocumentBuffer::from_text(source);
+    let parsed = match parse_snapshot(&document.snapshot(), &MarkdownOptions::default()) {
+        Ok(parsed) => parsed,
+        Err(error) => panic!("geometry fixture must parse: {error}"),
+    };
+    let projection = match RichProjection::build(&document, &parsed) {
+        Ok(projection) => projection,
+        Err(error) => panic!("geometry fixture must project: {error}"),
+    };
+    let Some(block) = projection.block(0) else {
+        panic!("geometry fixture needs a projected block");
+    };
+    let Some(prefix) = projection.visual_index().block(0) else {
+        panic!("geometry fixture needs a visual prefix");
+    };
+    let visual_range =
+        match VisualRange::try_new(VisualUtf8Offset::new(0), block.visual_map.len_utf8()) {
+            Ok(range) => range,
+            Err(error) => panic!("geometry fixture range must be ordered: {error}"),
+        };
+    let text = match block
+        .visual_map
+        .text_for_utf8_range(&document, visual_range)
+    {
+        Ok(text) => text,
+        Err(error) => panic!("geometry fixture text must resolve: {error}"),
+    };
+    let slices = logical_line_slices(&text);
+    let mut lines = Vec::with_capacity(slices.len());
+    for (index, slice) in slices.iter().enumerate() {
+        let line_text = &text[slice.content_start_utf8..slice.content_end_utf8];
+        lines.push(LaidOutRichLine {
+            visual_utf8_start: VisualUtf8Offset::new(
+                prefix.utf8_start().get() + slice.content_start_utf8,
+            ),
+            visual_utf16_start: VisualUtf16Offset::new(
+                prefix.utf16_start().get() + slice.content_start_utf16,
+            ),
+            next_visual_utf16_start: VisualUtf16Offset::new(
+                prefix.utf16_start().get() + slice.next_start_utf16,
+            ),
+            boundaries: TextBoundaryIndex::new(line_text),
+            origin: point(px(100.0), px(200.0 + index as f32 * 20.0)),
+            shaped: ShapedLine::default().with_len(line_text.len()),
+            height: px(20.0),
+        });
+    }
+    let block_height = lines.len().max(1) as f32 * 20.0;
+    let metrics = match RichPresentationMetrics::try_new(320.0, block_height, 20.0) {
+        Ok(metrics) => metrics,
+        Err(error) => panic!("geometry metrics must be valid: {error}"),
+    };
+    let plan = match plan_structured_presentation(
+        &projection,
+        0,
+        metrics,
+        |text, role| {
+            let unit = match role {
+                PresentationTextRole::CodeLanguageBadge => 7.0,
+                PresentationTextRole::TableCell { header: true } => 9.0,
+                PresentationTextRole::TableCell { header: false }
+                | PresentationTextRole::RawBlock
+                | PresentationTextRole::ImagePlaceholder => 8.0,
+            };
+            text.chars().count() as f32 * unit
+        },
+        |_| ImagePresentationState::NotRequested,
+    ) {
+        Ok(Some(plan)) => plan,
+        Ok(None) => panic!("structured fixture must have presentation chrome"),
+        Err(error) => panic!("structured fixture must plan: {error}"),
+    };
+    let mut layout = LaidOutRichBlock {
+        block_index: 0,
+        source_span: block.source_span,
+        visual_utf8_start: prefix.utf8_start(),
+        visual_utf16_start: prefix.utf16_start(),
+        visual_utf16_end: prefix.utf16_end(),
+        origin: point(px(100.0), px(200.0)),
+        height: px(block_height),
+        lines,
+    };
+    if let Err(error) = apply_structured_layout_insets(&plan, &mut layout) {
+        panic!("structured fixture insets must resolve: {error}");
+    }
+    (plan, layout)
+}
+
+fn viewport() -> gpui::Bounds<gpui::Pixels> {
+    gpui::Bounds::new(point(px(100.0), px(190.0)), size(px(320.0), px(240.0)))
+}
+
+#[test]
+fn code_chrome_uses_only_its_visual_range_and_resolves_badge() {
+    let (plan, mut layout) = fixture("```rust\nlet value = 1;\n```\n");
+    let extra_start = layout
+        .lines
+        .last()
+        .map(|line| line.visual_utf8_start.get() + line.boundaries.len_utf8())
+        .unwrap_or_else(|| panic!("code fixture must contain a shaped line"));
+    let extra_utf16 = layout.visual_utf16_end.get();
+    layout.lines.push(LaidOutRichLine {
+        visual_utf8_start: VisualUtf8Offset::new(extra_start),
+        visual_utf16_start: VisualUtf16Offset::new(extra_utf16),
+        next_visual_utf16_start: VisualUtf16Offset::new(extra_utf16 + 4),
+        boundaries: TextBoundaryIndex::new("tail"),
+        origin: point(px(100.0), px(200.0 + f32::from(layout.height))),
+        shaped: ShapedLine::default().with_len(4),
+        height: px(20.0),
+    });
+    layout.height += px(20.0);
+    let resolved = match resolve_structured_presentation(&plan, &layout, viewport(), px(0.0)) {
+        Ok(resolved) => resolved,
+        Err(error) => panic!("nested code geometry must resolve: {error}"),
+    };
+    let code = resolved
+        .primitives
+        .iter()
+        .find_map(|primitive| match primitive {
+            ResolvedPresentationPrimitive::CodeBlock(code) => Some(code),
+            _ => None,
+        });
+    let Some(code) = code else {
+        panic!("nested fenced code must retain code chrome");
+    };
+    assert_eq!(code.paint.bounds.y, f32::from(layout.origin.y));
+    assert!(code.paint.bounds.height < f32::from(layout.height));
+    let Some(badge) = code.language_badge.as_ref() else {
+        panic!("language-bearing code block must retain its badge");
+    };
+    assert!(badge.paint.bounds.y >= code.paint.bounds.y);
+    assert!(
+        badge.paint.bounds.y + badge.paint.bounds.height
+            <= code.paint.bounds.y + code.paint.bounds.height
+    );
+    let Some(first_line) = layout.lines.first() else {
+        panic!("code fixture must retain a shaped body line");
+    };
+    assert!(f32::from(first_line.origin.y) >= badge.paint.bounds.y + badge.paint.bounds.height);
+    assert_eq!(code.paint.viewport_clip, resolved.viewport_clip);
+}
+
+#[test]
+fn inline_image_geometry_does_not_cover_trailing_text() {
+    let (plan, layout) = fixture("before ![alt](images/pic.png) after\n");
+    let resolved = match resolve_structured_presentation(&plan, &layout, viewport(), px(0.0)) {
+        Ok(resolved) => resolved,
+        Err(error) => panic!("inline image geometry must resolve: {error}"),
+    };
+    let image = resolved
+        .primitives
+        .iter()
+        .find_map(|primitive| match primitive {
+            ResolvedPresentationPrimitive::Image(image) => Some(image),
+            _ => None,
+        });
+    let Some(image) = image else {
+        panic!("inline image fixture must retain its semantic image");
+    };
+    let line = &layout.lines[0];
+    let planned_image_end = plan
+        .primitives
+        .iter()
+        .find_map(|primitive| match primitive {
+            RichPresentationPrimitive::Image(image) => Some(image.visual_range.end().get()),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("inline image plan must retain its visual range"));
+    assert!(planned_image_end < line.boundaries.len_utf8());
+    assert!(image.paint.bounds.width < viewport().size.width.into());
+    assert!(
+        image.paint.bounds.x + image.paint.bounds.width
+            < f32::from(viewport().origin.x + viewport().size.width)
+    );
+    assert_eq!(image.paint.bounds.height, f32::from(line.height));
+}
+
+#[test]
+fn table_scrolls_beneath_stable_clip_and_resolves_grid_and_alignment() {
+    let (plan, layout) = fixture("| Name | Count |\n| :--- | ---: |\n| alpha | 42 |\n");
+    let resolved = match resolve_structured_presentation(&plan, &layout, viewport(), px(48.0)) {
+        Ok(resolved) => resolved,
+        Err(error) => panic!("table geometry must resolve: {error}"),
+    };
+    let table = resolved
+        .primitives
+        .iter()
+        .find_map(|primitive| match primitive {
+            ResolvedPresentationPrimitive::Table(table) => Some(table),
+            _ => None,
+        });
+    let Some(table) = table else {
+        panic!("native table must resolve");
+    };
+    assert_eq!(table.paint.bounds.x, 52.0);
+    assert_eq!(
+        table.paint.visible_bounds.map(|bounds| bounds.x),
+        Some(100.0)
+    );
+    assert_eq!(table.cells.len(), 4);
+    assert!(table.cells.iter().any(|cell| {
+        cell.alignment == umark_render_model::TableAlignment::Right && cell.text_align_width > 0.0
+    }));
+    assert!(
+        table
+            .grid_lines
+            .iter()
+            .any(|line| line.axis == ResolvedGridAxis::Vertical)
+    );
+    assert!(
+        table
+            .grid_lines
+            .iter()
+            .any(|line| line.axis == ResolvedGridAxis::Horizontal)
+    );
+}
+
+#[test]
+fn quote_rules_resolve_each_semantic_level_without_losing_clip() {
+    let (plan, layout) = fixture("> > first\n> > second\n");
+    let resolved = match resolve_structured_presentation(&plan, &layout, viewport(), px(0.0)) {
+        Ok(resolved) => resolved,
+        Err(error) => panic!("quote geometry must resolve: {error}"),
+    };
+    let bars = resolved
+        .primitives
+        .iter()
+        .filter_map(|primitive| match primitive {
+            ResolvedPresentationPrimitive::QuoteBar(bar) => Some(bar),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(bars.len(), 2);
+    assert!(bars.iter().all(|bar| bar.paint.visible_bounds.is_some()));
+    assert_ne!(bars[0].paint.bounds.x, bars[1].paint.bounds.x);
+}
+
+#[test]
+fn task_image_raw_and_thematic_primitives_are_bounded() {
+    for source in [
+        "- [x] done\n",
+        "![alt](images/pic.png)\n",
+        "<div>raw</div>\n",
+        "---\n",
+    ] {
+        let (plan, layout) = fixture(source);
+        let resolved = match resolve_structured_presentation(&plan, &layout, viewport(), px(0.0)) {
+            Ok(resolved) => resolved,
+            Err(error) => panic!("atomic/card geometry must resolve for {source:?}: {error}"),
+        };
+        assert!(!resolved.primitives.is_empty());
+        assert!(resolved.primitives.iter().all(|primitive| match primitive {
+            ResolvedPresentationPrimitive::TaskControl(value) => {
+                value.paint.bounds.width > 0.0 && value.paint.bounds.height > 0.0
+            }
+            ResolvedPresentationPrimitive::Image(value) => {
+                value.paint.bounds.width > 0.0 && value.paint.bounds.height > 0.0
+            }
+            ResolvedPresentationPrimitive::RawCard(value) => {
+                value.paint.bounds.width > 0.0 && value.paint.bounds.height > 0.0
+            }
+            ResolvedPresentationPrimitive::ThematicBreak(value) => {
+                value.paint.bounds.width > 0.0 && value.paint.bounds.height > 0.0
+            }
+            ResolvedPresentationPrimitive::QuoteBar(_)
+            | ResolvedPresentationPrimitive::CodeBlock(_)
+            | ResolvedPresentationPrimitive::Table(_) => true,
+        }));
+    }
+}
+
+#[test]
+fn invalid_scroll_plan_identity_and_visual_range_fail_closed() {
+    let (mut plan, layout) = fixture("```rust\ncode\n```\n");
+    assert!(matches!(
+        resolve_structured_presentation(&plan, &layout, viewport(), px(f32::NAN)),
+        Err(GeometryError::InvalidHorizontalScroll)
+    ));
+
+    plan.block_index = 1;
+    assert!(matches!(
+        resolve_structured_presentation(&plan, &layout, viewport(), px(0.0)),
+        Err(GeometryError::PlanLayoutMismatch)
+    ));
+    plan.block_index = 0;
+    let Some(RichPresentationPrimitive::CodeBlock(code)) = plan
+        .primitives
+        .iter_mut()
+        .find(|primitive| matches!(primitive, RichPresentationPrimitive::CodeBlock(_)))
+    else {
+        panic!("code fixture needs code primitive");
+    };
+    code.visual_range =
+        match VisualRange::try_new(VisualUtf8Offset::new(0), VisualUtf8Offset::new(usize::MAX)) {
+            Ok(range) => range,
+            Err(error) => panic!("large visual range remains ordered: {error}"),
+        };
+    assert!(matches!(
+        resolve_structured_presentation(&plan, &layout, viewport(), px(0.0)),
+        Err(GeometryError::CoordinateOverflow | GeometryError::VisualRangeOutsideLayout { .. })
+    ));
+}

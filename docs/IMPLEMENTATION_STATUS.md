@@ -2,32 +2,40 @@
 
 ## Current milestone
 
-M0 — Step 11B: Lossless Inline Markdown Formatting — **implementation,
-adversarial projection gate, and final automated gate pass;
-native/manual interaction evidence remains pending**
+M0 — Step 11C: Block Markdown Editing and Safe Fallbacks — **implemented; full
+locked automated gate and FFI F1 passed; native/manual interaction evidence and
+the independent completion commit remain pending**
 
 ## Outcome
 
-> **Step 11B adds pure, exact-source Bold, Italic, Strike, Inline Code, simple
-> Link, pending-format, IME-commit, and plain-text clipboard operations over the
-> sole injected `Entity<DocumentBuffer>`. Existing marker spelling is retained,
-> every applicable command is one formal history unit, and missing, ambiguous,
-> remote-sibling, or CommonMark-reassociating marker evidence fails closed to
-> Split before mutation. Optimistic projection geometry was adversarially
-> compared with fresh accepted parses across curated, nested, GFM, line-prefix,
-> Link, Code, Pending, IME, and Cut matrices without a remaining mismatch. The
-> whole-block proof is a depth-capped, allocation-free, linear Parsed/Render
-> lockstep traversal plus one marker scan; a 2,000-sibling diagnostic improved
-> from roughly 1,375 ms to 4.66 ms. No second Rope, full Markdown copy, Rich AST
-> serializer, synchronous parse, or duplicate history exists. The final gate
-> passes 133 Rich Editor tests, 191 UI tests, and 975 unit tests plus one doctest
-> across the Workspace, warning-denied Clippy/Rustdoc, locked dependency and
-> crate-graph checks, and FFI F1 (arm64, macOS minos 14.0). Native visual,
-> Chinese IME, candidate-window, and pointer interaction remain pending manual
-> verification. Step 11C block editing and Step 11D product-mode integration
-> remain absent.**
+> **Step 11C adds parser-proven List, Task, Blockquote, closed Fenced Code,
+> Thematic, Table, Raw, and Image projection plus pure `Apply` / `NoOp` /
+> `RequiresSplit` block planners over the sole injected
+> `Entity<DocumentBuffer>`. Exact markers, CR/LF/CRLF, Unicode, selection, and
+> task/fence bytes remain source-owned; every applicable operation is one
+> checked transaction and one Undo unit. Input rules run only on a bounded
+> complete Paragraph prefix after ordinary or final IME commit. Uncertain
+> marker, subtree, indentation, fence, cross-block, giant-block, or semantic
+> evidence fails closed before mutation. Typed semantic regions are bounded,
+> touched-block proof is cleared, and unaffected source spans migrate through
+> the exact transaction anchor transform. Interactive shaping and code-hazard
+> proof share one 256 KiB ceiling. No second Rope, full Markdown copy, Rich AST
+> serializer, synchronous parse, filesystem/network access, or duplicate
+> history exists. The locked gate passes 57 Markdown, 245 Rich Editor, 37
+> Preview, 191 UI, and 1,092 total Workspace tests, plus Workspace check,
+> Rustfmt, all-target warning-denied Clippy, warning-denied Rustdoc, dependency
+> guards, and FFI F1. Native visual, Chinese IME,
+> candidate-window, pointer, Table, Image, and Split-reveal QA remain pending
+> manual verification. Step 11D product-mode integration remains absent.**
 
 The prior milestone results remain accepted:
+
+- Step 11B provides exact-source Bold, Italic, Strike, Inline Code, simple
+  Link, pending formatting, IME-commit, and marker-free clipboard operations.
+  Its accepted final gate passed 133 Rich Editor tests, 191 UI tests, and 975
+  Workspace unit tests plus one doctest, warning-denied Clippy/Rustdoc, and FFI
+  F1. Its accepted handoff remains `docs/STEP_11B_HANDOFF.md`; native/manual
+  evidence remains pending as recorded there.
 
 - Step 11A provides the source-driven Rich projection, exact virtual
   UTF-8/UTF-16 mapping, Paragraph and ATX H1-H6 editing, native input/IME
@@ -197,6 +205,8 @@ verification** per the handoff.
 
 ## Baseline and locked environment
 
+- Step 11C baseline: `c7150ded526887fb54aebed6bb4e03767d18c09a`.
+- Baseline subject: `feat(rich-editor): add inline markdown formatting`.
 - Step 11B baseline: `c319cd72d5dbd1db90b69bab0e56d807c13e5a8c`.
 - Baseline subject: `feat(rich-editor): add paragraph and heading editing`.
 - Step 11A baseline: `dc3c6d15612da4b69b32be8aa0fb9a25b71505bf`.
@@ -265,6 +275,53 @@ verification** per the handoff.
 Release-sensitive builds continue to use the official rustup toolchain. The
 Homebrew Rust installation remains present but is not used to produce Umark
 release artifacts.
+
+## Step 11C block editing and fallback implementation
+
+The Markdown adapter now treats block editability as an exact subtree proof.
+List markers must match Comrak bullet/delimiter metadata, List and ListItem
+children must all be losslessly editable, Blockquote continuation markers must
+exist at the correct nesting depth on every physical line, and closed fenced
+code must expose a CR/LF/CRLF-aware content span byte-equal to its literal.
+Thematic breaks remain read-only even with exact marker geometry.
+
+The Rich Editor exposes pure bounded block planners returning
+`Apply(BlockEditPlan)`, `NoOp`, or `RequiresSplit(BlockPlanIssue)`. Applicable
+List/Task/Quote/Code and input-rule operations re-authorize exact source ranges
+and become one revision-checked `EditTransaction`; structural updates then use
+the existing background parse lane. Marker spelling, ordered delimiter,
+indentation, line ending, and untouched source remain unchanged. Transient IME
+text cannot trigger block rules, and fenced-code final commits are checked for
+closing-fence hazards before mutation.
+
+Projection retains bounded semantic List/Item/Task, Quote, Code/Info, Thematic,
+Table/Cell, Raw, and Image regions without leaking Rope or parser nodes. Touched
+blocks lose optimistic semantic proof until an accepted parse; unaffected
+regions migrate through the exact transaction anchor transform. Raw, Table,
+Thematic, diagram, ambiguous Code, and Image Markdown mutation route to exact
+Split spans. Copy may cross visual blocks, while structurally unsafe Cut/Delete
+fails closed.
+
+Exact Mermaid and PlantUML fence classifications remain distinct inert Raw
+kinds. Indented, unclosed, and ambiguous fenced code uses an explicit bounded
+Raw card rather than editable code presentation. The mounted GPUI adapter paints
+the actual code badge, table, raw card, task, thematic, and loading/failed/loaded
+image surfaces from semantic theme tokens and exact pointer geometry.
+
+Image request/generation identity is stored separately from the decoded-handle
+cache. Projection pruning rejects stale request completions while allowing an
+unchanged complete local resource key to reuse its decoded handle; root/path
+invalidation explicitly clears both layers. Rich Editor owns no path resolution,
+file I/O, decoding job, or network authority.
+
+Input prefixes are bounded to 4 KiB, List/Quote evidence to 64 KiB, and both
+code-hazard proof and mounted interactive Rich blocks to one shared 256 KiB
+limit. Labels, raw excerpts, semantic-region count, List depth, and Table shape
+also have explicit fail-closed caps. The crate-local gate currently passes 57
+Markdown and 245 Rich Editor tests. The complete locked gate passes 37 Preview,
+191 UI, and 1,092 total Workspace tests plus check, formatting, Clippy, Rustdoc,
+dependency guards, and FFI F1. Native/manual QA remains pending in
+`docs/STEP_11C_HANDOFF.md`.
 
 ## Step 10E Workspace file operations and relative links
 
@@ -1123,6 +1180,34 @@ the `umark-ffi -> umark-markdown -> umark-document` path and no ABI changed.
 The isolated Step 10E FFI rebuild returned exactly `F1`: staticlib and Swift
 Probe are arm64, the Probe platform is macOS, and minos is 14.0.
 
+Step 11C adds no dependency, internal crate edge, ABI change, or release-target
+change. Its fresh isolated FFI rebuild returned exactly `F1`: staticlib and
+Swift Probe remain arm64, the Probe platform is macOS, and minos is 14.0.
+
+## Step 11C quality gate
+
+| Validation | Result |
+|---|---|
+| Focused `umark-markdown` suite | **57 passed, 0 failed** |
+| Focused `umark-rich-editor` suite | **245 passed, 0 failed** |
+| Focused `umark-preview` suite | **37 passed, 0 failed** |
+| Focused `umark-ui` suite | **191 passed, 0 failed** |
+| Full Workspace tests | **1,092 passed, 0 failed** |
+| Workspace check / all-target Clippy `-D warnings` | **Passed** |
+| Rustfmt / `git diff --check` | **Passed** |
+| Exact marker, CRLF, Unicode, IME, fence-hazard suites | **Covered by focused tests** |
+| Semantic-region invalidation and anchor migration | **Covered by focused tests** |
+| 10 MiB / unified 256 KiB fallback behavior | **Covered by focused tests** |
+| Warning-denied Rustdoc | **Passed** |
+| GPUI revision / exact crate graph | **Passed** |
+| FFI staticlib / Swift Probe | **F1; both arm64; Probe macOS minos 14.0** |
+| File-backed Rich image end to end | **Step 11D integration / manual verification pending** |
+| Native/manual Rich interaction scenarios | **Needs user manual verification (pending)** |
+
+Resolve the independent completion SHA after commit with
+`git log -1 --format=%H -- docs/STEP_11C_HANDOFF.md` and verify subject
+`feat(rich-editor): add block markdown editing and fallbacks`.
+
 ## Step 10E quality gate
 
 | Validation | Result |
@@ -1258,6 +1343,11 @@ Step 10C commit is checked out.
 
 ## Documentation
 
+- Rich block-editing contract: `docs/RICH_EDITOR_BLOCK_EDITING.md`.
+- Rich fallback contract: `docs/RICH_EDITOR_FALLBACKS.md`.
+- Block-editing and fallback architecture decision:
+  `docs/adr/031-block-editing-and-fallback-policy.md`.
+- Step 11C handoff: `docs/STEP_11C_HANDOFF.md`.
 - Rich Editor architecture: `docs/RICH_EDITOR_ARCHITECTURE.md`.
 - Rich projection and position contract: `docs/RICH_PROJECTION.md`.
 - Source-driven Rich Editor architecture decision:
@@ -1349,12 +1439,14 @@ Step 10C commit is checked out.
 
 ## Remaining scope boundary
 
-Step 11B adds lossless inline formatting, simple Link editing, pending format,
-plain-text clipboard behavior, and conservative marker-topology proof over the
-Step 11A Rich Editor. It does not yet add lists, tasks, quotes, fenced-code
-editing, tables, raw/image fallbacks, formal product Edit mode, Preview/Split
-integration, or Rich Editor file lifecycle. Those remain sequenced work for
-Steps 11C and 11D.
+Step 11C locally implements conservative List, Task, Quote, closed Fenced Code,
+Thematic, Table, Raw, and Image projection/planning over the Step 11A/11B Rich
+Editor authority. It does not yet make Rich Editor the formal product Edit
+surface, connect product Rich/Preview/Source/Split modes, add Table cell
+editing, execute diagrams/HTML, or add image insertion/attachment operations.
+Step 11D is the next allowed scope after the independent Step 11C commit. Its
+formal product integration owns file-backed Rich image loading end to end; Step
+11C has already completed the request, decoded-cache, and actual paint boundary.
 
 Workspace Restore V1 intentionally rejects non-UTF-8 paths during JSON
 serialization rather than writing lossy identity. Literal Dock-menu and full
@@ -1364,7 +1456,8 @@ Step 10C native watcher/conflict flows retain their recorded manual status.
 Earlier editor, parser, document, and disk limitations remain as recorded in
 their handoffs.
 
-**Steps 10A through 10E and Step 11A have accepted independent commits. Step
-11B's complete implementation and automated acceptance evidence are recorded
-in `docs/STEP_11B_HANDOFF.md`; its accepted commit is resolved through the
-documented Git query. Step 11C is the next allowed scope.**
+**Steps 10A through 10E, Step 11A, and Step 11B have accepted independent
+commits. Step 11C is implemented and its full locked Workspace/FFI F1 gate is
+accepted in `docs/STEP_11C_HANDOFF.md`; native manual QA and the independent
+Step 11C commit remain pending. Step 11D must not begin until that commit is
+complete.**

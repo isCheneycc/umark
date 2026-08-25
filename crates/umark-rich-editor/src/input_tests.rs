@@ -1,8 +1,10 @@
 use std::cell::{Cell, RefCell};
+use std::sync::Arc;
 
+use gpui::{AppContext as _, TestAppContext};
 use umark_document::{
     AnchorBias, DocumentBuffer, DocumentMetadata, EditKind, HistoryDirection, LineEnding,
-    Selection, TextAnchor, TextEncoding, Utf8Bom, Utf8Offset,
+    Selection, SourceSpan, TextAnchor, TextEncoding, Utf8Bom, Utf8Offset,
 };
 use umark_markdown::{MarkdownOptions, ParsedDocument, parse_snapshot};
 
@@ -119,6 +121,334 @@ fn projected_text(projection: &RichProjection, document: &DocumentBuffer) -> Str
 }
 
 #[test]
+fn horizontal_navigation_stops_at_each_cross_segment_grapheme_edge() {
+    let document = DocumentBuffer::from_text("a\nb");
+    let projection = project(&document);
+
+    assert!(
+        crate::editor::RichEditor::horizontal_destination_in_projection(
+            &document,
+            &projection,
+            Utf8Offset::new(1),
+            true,
+        )
+        .is_ok_and(|offset| offset == Utf8Offset::new(2))
+    );
+    assert!(
+        crate::editor::RichEditor::horizontal_destination_in_projection(
+            &document,
+            &projection,
+            Utf8Offset::new(2),
+            false,
+        )
+        .is_ok_and(|offset| offset == Utf8Offset::new(1))
+    );
+}
+
+#[test]
+fn block_input_candidate_origin_rejects_selection_or_line_mismatch() {
+    let document = DocumentBuffer::from_text("- \nnext");
+    let revision = document.revision();
+    assert!(
+        crate::editor::RichEditor::block_input_origin_matches_selection(
+            &document,
+            Utf8Offset::new(0),
+            revision,
+            collapsed(2),
+        )
+    );
+    assert!(
+        !crate::editor::RichEditor::block_input_origin_matches_selection(
+            &document,
+            Utf8Offset::new(0),
+            revision,
+            Selection::new(
+                TextAnchor::before(Utf8Offset::new(0)),
+                TextAnchor::after(Utf8Offset::new(2)),
+            ),
+        )
+    );
+    assert!(
+        !crate::editor::RichEditor::block_input_origin_matches_selection(
+            &document,
+            Utf8Offset::new(0),
+            revision,
+            collapsed(3),
+        )
+    );
+}
+
+fn assert_safe_thematic_sequence(
+    initial: &'static str,
+    caret: usize,
+    marker: &'static str,
+    cx: &mut TestAppContext,
+) {
+    let (editor, cx) = cx.add_window_view(|window, cx| {
+        let document = cx.new(|_| DocumentBuffer::from_text(initial));
+        let parsed = Arc::new(parse(document.read(cx)));
+        match crate::editor::RichEditor::new(
+            document,
+            parsed,
+            umark_theme::umark_light(),
+            window,
+            cx,
+        ) {
+            Ok(editor) => editor,
+            Err(error) => panic!("test rich editor: {error}"),
+        }
+    });
+    if caret != 0 {
+        editor.update(cx, |editor, cx| {
+            assert!(editor.set_selection(collapsed(caret), cx).is_ok());
+        });
+    }
+
+    for (index, character) in marker.chars().enumerate() {
+        let mut encoded = [0; 4];
+        let replacement = character.encode_utf8(&mut encoded);
+        editor.update(cx, |editor, cx| {
+            let visual_end = editor
+                .projection()
+                .map_or(0, |projection| projection.visual_index().len_utf16().get());
+            editor.replace_committed(Some(visual_end..visual_end), replacement, cx);
+        });
+        let parsed = editor.read_with(cx, |editor, cx| Arc::new(parse(editor.document().read(cx))));
+        editor.update(cx, |editor, cx| {
+            assert!(editor.set_parsed_document(parsed, cx).is_ok());
+            let (has_origin, has_thematic_candidate) =
+                editor.thematic_block_input_tracking_for_test();
+            assert!(
+                has_origin,
+                "{marker} lost its origin after byte {index}; text={:?}; error={:?}",
+                editor.document().read(cx).materialize_text(),
+                editor.last_error(),
+            );
+            assert_eq!(
+                has_thematic_candidate,
+                index + 1 == marker.len(),
+                "{marker} candidate state after byte {index}"
+            );
+        });
+    }
+
+    editor.update(cx, |editor, cx| editor.insert_newline(cx));
+    editor.read_with(cx, |editor, cx| {
+        assert_eq!(
+            editor.document().read(cx).materialize_text(),
+            format!("{initial}{marker}\n")
+        );
+        assert_eq!(
+            editor.thematic_block_input_tracking_for_test(),
+            (false, false)
+        );
+    });
+}
+
+#[gpui::test]
+fn first_line_dash_thematic_fails_closed_as_front_matter_ambiguous(cx: &mut TestAppContext) {
+    let (editor, cx) = cx.add_window_view(|window, cx| {
+        let document = cx.new(|_| DocumentBuffer::new());
+        let parsed = Arc::new(parse(document.read(cx)));
+        match crate::editor::RichEditor::new(
+            document,
+            parsed,
+            umark_theme::umark_light(),
+            window,
+            cx,
+        ) {
+            Ok(editor) => editor,
+            Err(error) => panic!("test rich editor: {error}"),
+        }
+    });
+    for character in "---".chars() {
+        let mut encoded = [0; 4];
+        let replacement = character.encode_utf8(&mut encoded);
+        editor.update(cx, |editor, cx| {
+            let visual_end = editor
+                .projection()
+                .map_or(0, |projection| projection.visual_index().len_utf16().get());
+            editor.replace_committed(Some(visual_end..visual_end), replacement, cx);
+        });
+        let parsed = editor.read_with(cx, |editor, cx| Arc::new(parse(editor.document().read(cx))));
+        editor.update(cx, |editor, cx| {
+            assert!(editor.set_parsed_document(parsed, cx).is_ok());
+        });
+    }
+    editor.update(cx, |editor, cx| {
+        assert_eq!(
+            editor.thematic_block_input_tracking_for_test(),
+            (false, false)
+        );
+        editor.insert_newline(cx);
+    });
+    editor.read_with(cx, |editor, cx| {
+        assert_eq!(editor.document().read(cx).materialize_text(), "---");
+        let error = editor
+            .last_error()
+            .unwrap_or_else(|| panic!("ambiguous first-line dash must report a rejected Enter"));
+        assert!(
+            error.contains("insert newline") && error.contains("unavailable"),
+            "unexpected rejection: {error}"
+        );
+    });
+}
+
+#[gpui::test]
+fn first_line_star_thematic_survives_incremental_commits_and_enter(cx: &mut TestAppContext) {
+    assert_safe_thematic_sequence("", 0, "***", cx);
+}
+
+#[gpui::test]
+fn first_line_underscore_thematic_survives_incremental_commits_and_enter(cx: &mut TestAppContext) {
+    assert_safe_thematic_sequence("", 0, "___", cx);
+}
+
+#[gpui::test]
+fn dash_thematic_after_empty_context_survives_incremental_commits_and_enter(
+    cx: &mut TestAppContext,
+) {
+    assert_safe_thematic_sequence("alpha\n\n", 7, "---", cx);
+}
+
+#[test]
+fn quote_presentation_replaces_only_atomic_bars_and_keeps_body_text() {
+    let document = DocumentBuffer::from_text("> alpha\n> beta\n");
+    let projection = project(&document);
+    let block = projection.block(0).unwrap_or_else(|| panic!("quote block"));
+    let plan = crate::presentation::plan_structured_presentation(
+        &projection,
+        0,
+        crate::presentation::RichPresentationMetrics::try_new(320.0, 48.0, 20.0)
+            .unwrap_or_else(|error| panic!("metrics: {error}")),
+        |text, _| text.len() as f32 * 8.0,
+        |_| crate::presentation::ImagePresentationState::NotRequested,
+    )
+    .unwrap_or_else(|error| panic!("quote presentation: {error}"))
+    .unwrap_or_else(|| panic!("quote presentation plan"));
+    let hidden = crate::editor::replaced_visual_ranges_for_plan(&plan, block);
+    let text = projected_text(&projection, &document);
+
+    assert_eq!(hidden.len(), 2);
+    assert!(
+        hidden
+            .iter()
+            .all(|range| { text.get(range.start().get()..range.end().get()) == Some("│") })
+    );
+    assert!(text.contains("alpha"));
+    assert!(text.contains("beta"));
+    assert!(hidden.iter().all(|range| {
+        !text[range.start().get()..range.end().get()].contains("alpha")
+            && !text[range.start().get()..range.end().get()].contains("beta")
+    }));
+}
+
+#[test]
+fn exact_structured_selection_uses_the_painted_bounds() {
+    let image_span = SourceSpan::try_new(Utf8Offset::new(7), Utf8Offset::new(25))
+        .unwrap_or_else(|error| panic!("image span: {error}"));
+    let bounds = gpui::Bounds::new(
+        gpui::point(gpui::px(20.0), gpui::px(40.0)),
+        gpui::size(gpui::px(96.0), gpui::px(64.0)),
+    );
+    let selection = crate::selection::from_ordered_span(
+        image_span,
+        false,
+        AnchorBias::Before,
+        AnchorBias::After,
+    );
+
+    assert_eq!(
+        crate::editor::structured_selection_bounds(selection, image_span, bounds),
+        Some(bounds)
+    );
+    assert_eq!(
+        crate::editor::structured_selection_bounds(collapsed(7), image_span, bounds),
+        None
+    );
+}
+
+#[test]
+fn native_table_pointer_target_uses_exact_painted_bounds() {
+    let source_span = SourceSpan::try_new(Utf8Offset::new(10), Utf8Offset::new(40))
+        .unwrap_or_else(|error| panic!("table span: {error}"));
+    let bounds = gpui::Bounds::new(
+        gpui::point(gpui::px(24.0), gpui::px(60.0)),
+        gpui::size(gpui::px(240.0), gpui::px(120.0)),
+    );
+    let targets = [crate::editor_state::StructuredHitTarget {
+        block_index: 7,
+        source_span,
+        kind: crate::editor_state::StructuredHitTargetKind::Table,
+        bounds,
+    }];
+
+    assert_eq!(
+        crate::editor::structured_hit_target_for_point(
+            &targets,
+            crate::editor_state::StructuredHitTargetKind::Table,
+            gpui::point(gpui::px(100.0), gpui::px(100.0)),
+        ),
+        Some(&targets[0])
+    );
+    assert_eq!(
+        crate::editor::structured_hit_target_for_point(
+            &targets,
+            crate::editor_state::StructuredHitTargetKind::Table,
+            gpui::point(gpui::px(400.0), gpui::px(100.0)),
+        ),
+        None
+    );
+}
+
+#[gpui::test]
+fn code_language_badge_inset_is_used_for_ime_candidate_geometry(cx: &mut TestAppContext) {
+    let source = "```rust\nx\n```";
+    let (editor, cx) = cx.add_window_view(|window, cx| {
+        let document = cx.new(|_| DocumentBuffer::from_text(source));
+        let parsed = Arc::new(parse(document.read(cx)));
+        match crate::editor::RichEditor::new(
+            document,
+            parsed,
+            umark_theme::umark_light(),
+            window,
+            cx,
+        ) {
+            Ok(editor) => editor,
+            Err(error) => panic!("test rich editor: {error}"),
+        }
+    });
+    let source_caret = TextAnchor::after(Utf8Offset::new("```rust\nx".len()));
+    let visual = editor.read_with(cx, |editor, cx| {
+        editor
+            .projection()
+            .and_then(|projection| {
+                projection
+                    .source_anchor_to_visual_utf16(editor.document().read(cx), source_caret)
+                    .ok()
+            })
+            .unwrap_or_else(|| panic!("code caret must map to projected text"))
+    });
+    let candidate = editor.update_in(cx, |editor, window, cx| {
+        editor.candidate_bounds(
+            visual,
+            gpui::Bounds::new(
+                gpui::point(gpui::px(0.0), gpui::px(0.0)),
+                gpui::size(gpui::px(400.0), gpui::px(300.0)),
+            ),
+            window,
+            cx,
+        )
+    });
+    let candidate = candidate.unwrap_or_else(|| panic!("code candidate bounds"));
+
+    assert!(
+        candidate.origin.y >= gpui::px(24.0),
+        "language badge header must move candidate below chrome: {candidate:?}"
+    );
+}
+
+#[test]
 fn platform_bridge_uses_visual_utf16_not_source_bytes() {
     let mut document = DocumentBuffer::from_text("A😀中");
     let projection = project(&document);
@@ -200,6 +530,219 @@ fn ordinary_input_rejects_inline_delimiter_boundary_changes_before_mutation() {
         .is_ok()
     );
     assert_eq!(safe_unicode.materialize_text(), "_a🙂b_");
+}
+
+#[test]
+fn fenced_code_shared_input_bridge_rejects_a_new_closing_fence_before_mutation() {
+    let source = "````rust\nabc\n````\n";
+    let content = span(9, 12);
+
+    for kind in [EditKind::Rich, EditKind::Paste] {
+        let mut document = DocumentBuffer::from_text(source);
+        let projection = project(&document);
+        assert_eq!(projection.blocks()[0].kind, RichBlockKind::FencedCode);
+        assert!(crate::input::source_is_in_fenced_code(
+            &projection,
+            content.start()
+        ));
+        let revision = document.revision();
+        let selection = Selection::new(
+            TextAnchor::before(content.start()),
+            TextAnchor::after(content.end()),
+        );
+
+        let outcome = crate::input::replace_committed(
+            &mut document,
+            &projection,
+            selection,
+            None,
+            "````",
+            kind,
+        );
+
+        assert!(matches!(outcome, Err(RichInputError::BlockPlanRejected(_))));
+        assert_eq!(document.materialize_text(), source);
+        assert_eq!(document.revision(), revision);
+        assert_eq!(document.undo_history().undo_len(), 0);
+    }
+
+    let mut ime_document = DocumentBuffer::from_text(source);
+    let ime_projection = project(&ime_document);
+    let ime_revision = ime_document.revision();
+    assert!(matches!(
+        crate::input::replace_marked(
+            &mut ime_document,
+            &ime_projection,
+            Selection::new(
+                TextAnchor::before(content.start()),
+                TextAnchor::after(content.end()),
+            ),
+            None,
+            "````",
+            Some(4..4),
+        ),
+        Err(RichInputError::BlockPlanRejected(_))
+    ));
+    assert_eq!(ime_document.materialize_text(), source);
+    assert_eq!(ime_document.revision(), ime_revision);
+    assert_eq!(ime_document.undo_history().undo_len(), 0);
+
+    let punctuation_source = "````rust\nlet x = 1;\n````\n";
+    let mut punctuation_document = DocumentBuffer::from_text(punctuation_source);
+    let punctuation_projection = project(&punctuation_document);
+    let insertion = punctuation_source
+        .find("x =")
+        .map(|offset| Utf8Offset::new(offset.saturating_add(1)))
+        .unwrap_or_else(|| panic!("fixture insertion"));
+    assert!(
+        crate::input::replace_committed(
+            &mut punctuation_document,
+            &punctuation_projection,
+            Selection::collapsed_at(insertion, AnchorBias::After),
+            None,
+            "y",
+            EditKind::Rich,
+        )
+        .is_ok()
+    );
+    assert_eq!(
+        punctuation_document.materialize_text(),
+        "````rust\nlet xy = 1;\n````\n"
+    );
+}
+
+#[test]
+fn nested_list_fence_without_exact_semantic_evidence_fails_closed_in_every_input_lane() {
+    let source = "- ````rust\n  abc\n  ````\n";
+    let parsed_document = parse(&DocumentBuffer::from_text(source));
+    let parsed_code = parsed_document
+        .block_tree
+        .iter_depth_first()
+        .find(|block| block.kind == umark_markdown::ParsedBlockKind::CodeBlock)
+        .unwrap_or_else(|| panic!("fixture must parse a nested code block"));
+    assert_eq!(parsed_code.content_span, None);
+    assert_eq!(
+        parsed_code.editability,
+        umark_markdown::Editability::ReadOnlyStructured
+    );
+
+    for lane in ["ordinary", "paste", "ime", "delete"] {
+        let mut document = DocumentBuffer::from_text(source);
+        let projection = project(&document);
+        let revision = document.revision();
+        let start = source
+            .find("abc")
+            .unwrap_or_else(|| panic!("fixture content"));
+        let range = span(start, start + 3);
+        assert!(!projection.blocks()[0].permits_identity_editing());
+        assert!(!crate::input::source_is_in_fenced_code(
+            &projection,
+            range.start()
+        ));
+        let selection = Selection::new(
+            TextAnchor::before(range.start()),
+            TextAnchor::after(range.end()),
+        );
+        let result = match lane {
+            "ordinary" => crate::input::replace_committed(
+                &mut document,
+                &projection,
+                selection,
+                None,
+                "````",
+                EditKind::Rich,
+            ),
+            "paste" => crate::input::replace_committed(
+                &mut document,
+                &projection,
+                selection,
+                None,
+                "````",
+                EditKind::Paste,
+            ),
+            "ime" => crate::input::replace_marked(
+                &mut document,
+                &projection,
+                selection,
+                None,
+                "````",
+                Some(4..4),
+            ),
+            "delete" => crate::input::replace_committed(
+                &mut document,
+                &projection,
+                selection,
+                None,
+                "",
+                EditKind::Delete,
+            ),
+            _ => panic!("unknown lane fixture"),
+        };
+        assert!(result.is_err(), "{lane}");
+        assert_eq!(document.revision(), revision, "{lane}");
+        assert_eq!(document.materialize_text(), source, "{lane}");
+        assert_eq!(document.undo_history().undo_len(), 0, "{lane}");
+    }
+}
+
+#[test]
+fn quoted_fence_without_semantic_code_projection_remains_fail_closed() {
+    let source = "> ````rust\n> abc\n> ````\n";
+    let mut document = DocumentBuffer::from_text(source);
+    let projection = project(&document);
+    let revision = document.revision();
+    let start = source
+        .find("abc")
+        .unwrap_or_else(|| panic!("fixture content"));
+    let range = span(start, start + 3);
+    assert!(
+        !projection.blocks()[0].permits_identity_editing()
+            || !crate::input::source_is_in_fenced_code(&projection, range.start())
+    );
+    assert!(
+        crate::input::replace_committed(
+            &mut document,
+            &projection,
+            Selection::new(
+                TextAnchor::before(range.start()),
+                TextAnchor::after(range.end()),
+            ),
+            None,
+            "````",
+            EditKind::Rich,
+        )
+        .is_err()
+    );
+    assert_eq!(document.revision(), revision);
+    assert_eq!(document.materialize_text(), source);
+}
+
+#[test]
+fn quote_crlf_and_next_marker_junction_is_atomic_to_shared_input_bridge() {
+    let source = "> alpha\r\n> beta\r\n";
+    let junction = span(7, 11);
+
+    for kind in [EditKind::Rich, EditKind::Paste] {
+        let mut document = DocumentBuffer::from_text(source);
+        let projection = project(&document);
+        assert_eq!(projection.blocks()[0].kind, RichBlockKind::BlockQuote);
+        let revision = document.revision();
+        let selection = Selection::new(
+            TextAnchor::before(junction.start()),
+            TextAnchor::after(junction.end()),
+        );
+
+        let outcome =
+            crate::input::replace_committed(&mut document, &projection, selection, None, "", kind);
+
+        assert!(matches!(
+            outcome,
+            Err(RichInputError::SourceSpanNotEditable { span }) if span == junction
+        ));
+        assert_eq!(document.materialize_text(), source);
+        assert_eq!(document.revision(), revision);
+        assert_eq!(document.undo_history().undo_len(), 0);
+    }
 }
 
 #[test]
@@ -1221,6 +1764,110 @@ fn clipboard_copy_is_marker_free_and_failed_cut_write_never_mutates() {
     assert_eq!(writer.writes.get(), 1);
     assert_eq!(cut_document.revision(), revision);
     assert_eq!(cut_document.materialize_text(), "plain");
+}
+
+#[test]
+fn adjacent_plain_blocks_cut_as_one_exact_transaction_and_one_undo() {
+    for source in ["alpha\n\nbeta", "# Alpha\n\n## Beta"] {
+        let mut document = DocumentBuffer::from_text(source);
+        let projection = project(&document);
+        assert_eq!(projection.blocks().len(), 2, "{source:?}");
+        assert!(projection.blocks().iter().all(|block| matches!(
+            block.kind,
+            RichBlockKind::Paragraph | RichBlockKind::Heading(_)
+        )));
+        let first_content = projection.blocks()[0]
+            .content_span
+            .unwrap_or_else(|| panic!("first content span"));
+        let second_content = projection.blocks()[1]
+            .content_span
+            .unwrap_or_else(|| panic!("second content span"));
+        let start = Utf8Offset::new(first_content.end().get().saturating_sub(2));
+        let end = Utf8Offset::new(second_content.start().get().saturating_add(2));
+        let selection = Selection::new(TextAnchor::before(start), TextAnchor::after(end));
+        assert!(crate::clipboard::deletion_is_structure_safe(
+            &document,
+            &projection,
+            selection.ordered_span(),
+        ));
+        let staged = match crate::clipboard::stage_cut(&document, &projection, selection) {
+            Ok(Some(staged)) => staged,
+            other => panic!("adjacent plain cut must stage: {other:?}"),
+        };
+        let writer = RecordingClipboard {
+            writes: Cell::new(0),
+            text: RefCell::new(None),
+        };
+        assert!(crate::clipboard::write_staged_cut(&writer, &staged).is_ok());
+        assert_eq!(writer.writes.get(), 1);
+
+        let before_revision = document.revision();
+        let outcome = match crate::input::replace_committed(
+            &mut document,
+            &projection,
+            selection,
+            None,
+            "",
+            EditKind::Delete,
+        ) {
+            Ok(outcome) => outcome,
+            Err(error) => panic!("adjacent plain deletion must commit: {error}"),
+        };
+        let (_, transaction) = transaction_parts(outcome);
+        assert!(transaction.is_changed());
+        assert_eq!(transaction.revision_before(), before_revision);
+        assert_eq!(document.undo_history().undo_len(), 1);
+        assert_eq!(document.undo_history().redo_len(), 0);
+        assert!(!document.materialize_text().contains('\n'));
+
+        let undone = match document.undo() {
+            Ok(Some(outcome)) => outcome,
+            other => panic!("one Undo must restore adjacent cut: {other:?}"),
+        };
+        assert_eq!(undone.transaction_count(), 1);
+        assert_eq!(undone.changed_edit_count(), 1);
+        assert_eq!(document.materialize_text(), source);
+        assert_eq!(document.undo_history().undo_len(), 0);
+        assert_eq!(document.undo_history().redo_len(), 1);
+    }
+}
+
+#[test]
+fn cross_block_delete_rejects_non_plain_or_non_adjacent_structure() {
+    for source in [
+        "alpha\n\n- beta",
+        "alpha\n\n> beta",
+        "alpha\n\n| a |\n| - |\n| b |",
+        "alpha\n\n<div>beta</div>",
+        "alpha\n\n**beta**",
+        "alpha\n\nmid\n\nbeta",
+    ] {
+        let document = DocumentBuffer::from_text(source);
+        let projection = project(&document);
+        let first = projection
+            .blocks()
+            .first()
+            .and_then(|block| block.content_span)
+            .unwrap_or_else(|| panic!("fixture first content"));
+        let last = projection
+            .blocks()
+            .last()
+            .and_then(|block| block.content_span.or(Some(block.source_span)))
+            .unwrap_or_else(|| panic!("fixture last content"));
+        let range = SourceSpan::try_new(
+            Utf8Offset::new(first.end().get().saturating_sub(1)),
+            Utf8Offset::new(last.start().get().saturating_add(1)),
+        )
+        .unwrap_or_else(|error| panic!("fixture range: {error}"));
+        assert!(
+            !crate::clipboard::adjacent_plain_block_deletion_is_structure_safe(
+                &document,
+                &projection,
+                range,
+            ),
+            "{source:?}"
+        );
+    }
 }
 
 #[test]

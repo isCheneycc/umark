@@ -305,22 +305,18 @@ fn project_inline(
             )?;
         }
         (ParsedInlineKind::Image, RenderInlineKind::Image(image)) => {
-            project_container(
-                document,
-                parsed,
-                &image.alt,
-                marker_map,
-                &[
-                    MarkerKind::ImageBang,
-                    MarkerKind::LinkLabelOpen,
-                    MarkerKind::LinkLabelClose,
-                    MarkerKind::LinkDestinationOpen,
-                    MarkerKind::LinkDestinationClose,
-                ],
-                false,
-                RichStyleKind::Link,
-                builder,
+            let start = builder.current_utf8();
+            let placeholder = crate::semantic_projection::image_placeholder(&image.alt);
+            let _ = builder.push_owned(
+                VisualSource::Span(parsed.span),
+                VisualSegmentKind::AtomicSemantic,
+                &placeholder,
+            )?;
+            push_style(
                 style_runs,
+                start,
+                builder.current_utf8(),
+                RichStyleKind::Image,
             )?;
         }
         _ => {

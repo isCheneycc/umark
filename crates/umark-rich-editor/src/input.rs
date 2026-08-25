@@ -48,6 +48,10 @@ pub enum RichInputError {
     },
     /// A core formatting plan disagreed with its own transaction metadata.
     FormattingPlanMismatch,
+    /// A pure block plan contained no edits or escaped its owning block.
+    BlockPlanMismatch,
+    /// A parser-proven block planner declined an unsafe rich edit.
+    BlockPlanRejected(crate::input_rules::BlockPlanIssue),
 }
 
 impl core::fmt::Display for RichInputError {
@@ -72,6 +76,14 @@ impl core::fmt::Display for RichInputError {
             Self::FormattingPlanMismatch => {
                 formatter.write_str("formatting plan selection metadata mismatch")
             }
+            Self::BlockPlanMismatch => {
+                formatter.write_str("block edit plan does not match its owning projection block")
+            }
+            Self::BlockPlanRejected(issue) => write!(
+                formatter,
+                "{} requires Split editing: {}",
+                issue.operation, issue.reason
+            ),
         }
     }
 }
@@ -242,6 +254,7 @@ pub(crate) fn replace_source_span(
     kind: EditKind,
 ) -> Result<RichInputOutcome, RichInputError> {
     authorize_parser_block_span(document, projection, owning_block_index, range)?;
+    authorize_fenced_code_replacement(document, projection, range, replacement)?;
     document.utf8_to_char(range.start())?;
     document.utf8_to_char(range.end())?;
     let evidence = crate::reconciliation::OptimisticEditEvidence::structural(range);
@@ -257,6 +270,106 @@ pub(crate) fn replace_source_span(
         edited_before: range,
         evidence,
         outcome: Box::new(document.apply_transaction(transaction)?),
+        inline_patch: None,
+        pending_after: None,
+    })
+}
+
+/// Applies one pure block-edit plan as one revision-checked history unit.
+///
+/// Every edit is re-authorized against the same parser-proven top-level block
+/// before the document sees the transaction. The resulting projection always
+/// waits for the matching background parse; block structure is never guessed
+/// by an optimistic inline patch.
+pub(crate) fn apply_block_plan(
+    document: &mut DocumentBuffer,
+    projection: &RichProjection,
+    owning_block_index: usize,
+    selection_before: Selection,
+    plan: &crate::input_rules::BlockEditPlan,
+) -> Result<RichInputOutcome, RichInputError> {
+    let Some(block) = projection.block(owning_block_index) else {
+        return Err(RichInputError::BlockPlanMismatch);
+    };
+    if plan.edits().is_empty() {
+        return Err(RichInputError::BlockPlanMismatch);
+    }
+    for edit in plan.edits() {
+        authorize_parser_block_span(document, projection, owning_block_index, edit.range())?;
+        document.utf8_to_char(edit.range().start())?;
+        document.utf8_to_char(edit.range().end())?;
+    }
+    let transaction =
+        plan.try_transaction(selection_before, EditKind::Rich, document.revision())?;
+    let outcome = document.apply_transaction(transaction)?;
+    Ok(RichInputOutcome::Transaction {
+        edited_before: block.source_span,
+        evidence: crate::reconciliation::OptimisticEditEvidence::structural(block.source_span),
+        outcome: Box::new(outcome),
+        inline_patch: None,
+        pending_after: None,
+    })
+}
+
+/// Applies a revision-scoped paragraph input-rule plan after revalidating its
+/// exact prefix and bounded operation extent against the live document.
+///
+/// This path exists for syntax such as an unclosed code fence or thematic
+/// break that the Markdown parser may already classify as non-caret-bearing
+/// before the user presses Enter. The editor retains only typed geometry and
+/// the exact small prefix; no stale parser node identity is trusted.
+pub(crate) struct BlockInputApplication<'a> {
+    pub(crate) selection_before: Selection,
+    pub(crate) operation_span: SourceSpan,
+    pub(crate) prefix_span: SourceSpan,
+    pub(crate) prefix_source: &'a str,
+    pub(crate) event: crate::input_rules::BlockInputEvent,
+    pub(crate) context: crate::input_rules::BlockInputContext,
+    pub(crate) expected_candidate: &'a crate::input_rules::BlockInputRuleCandidate,
+    pub(crate) plan: &'a crate::input_rules::BlockEditPlan,
+}
+
+pub(crate) fn apply_block_input_plan(
+    document: &mut DocumentBuffer,
+    application: BlockInputApplication<'_>,
+) -> Result<RichInputOutcome, RichInputError> {
+    let BlockInputApplication {
+        selection_before,
+        operation_span,
+        prefix_span,
+        prefix_source,
+        event,
+        context,
+        expected_candidate,
+        plan,
+    } = application;
+    if plan.edits().is_empty()
+        || prefix_span.len_bytes() != prefix_source.len()
+        || operation_span.start() > prefix_span.start()
+        || prefix_span.end() > operation_span.end()
+        || document.slice_to_string(prefix_span)? != prefix_source
+        || crate::input_rules::block_input_rule_candidate(prefix_source, event, context)
+            != crate::input_rules::BlockInputRuleDecision::Candidate(expected_candidate.clone())
+    {
+        return Err(RichInputError::BlockPlanMismatch);
+    }
+    for edit in plan.edits() {
+        let range = edit.range();
+        if !operation_span.contains_inclusive_end(range.start())
+            || !operation_span.contains_inclusive_end(range.end())
+        {
+            return Err(RichInputError::BlockPlanMismatch);
+        }
+        document.utf8_to_char(range.start())?;
+        document.utf8_to_char(range.end())?;
+    }
+    let transaction =
+        plan.try_transaction(selection_before, EditKind::Rich, document.revision())?;
+    let outcome = document.apply_transaction(transaction)?;
+    Ok(RichInputOutcome::Transaction {
+        edited_before: operation_span,
+        evidence: crate::reconciliation::OptimisticEditEvidence::structural(operation_span),
+        outcome: Box::new(outcome),
         inline_patch: None,
         pending_after: None,
     })
@@ -522,6 +635,10 @@ fn authorize_identity_span(
             return Ok(());
         }
     }
+    if crate::clipboard::adjacent_plain_block_deletion_is_structure_safe(document, projection, span)
+    {
+        return Ok(());
+    }
     Err(RichInputError::SourceSpanNotEditable { span })
 }
 
@@ -531,6 +648,9 @@ fn authorize_structure_safe_replacement(
     span: SourceSpan,
     replacement: &str,
 ) -> Result<(), RichInputError> {
+    if authorize_fenced_code_replacement(document, projection, span, replacement)? {
+        return Ok(());
+    }
     if crate::clipboard::replacement_is_structure_safe(document, projection, span, replacement) {
         Ok(())
     } else {
@@ -544,6 +664,9 @@ fn authorize_locally_structure_safe_replacement(
     span: SourceSpan,
     replacement: &str,
 ) -> Result<(), RichInputError> {
+    if authorize_fenced_code_replacement(document, projection, span, replacement)? {
+        return Ok(());
+    }
     if crate::clipboard::replacement_is_locally_structure_safe(
         document,
         projection,
@@ -554,6 +677,212 @@ fn authorize_locally_structure_safe_replacement(
     } else {
         Err(RichInputError::ReplacementWouldInvalidateStructure { span })
     }
+}
+
+fn authorize_fenced_code_replacement(
+    document: &DocumentBuffer,
+    projection: &RichProjection,
+    span: SourceSpan,
+    replacement: &str,
+) -> Result<bool, RichInputError> {
+    let Some(block_index) = projection.block_for_source(span.start()) else {
+        return Ok(false);
+    };
+    let Some(block) = projection.block(block_index) else {
+        return Err(RichInputError::BlockPlanMismatch);
+    };
+    let fenced_regions = projection
+        .semantic_regions(block_index)
+        .unwrap_or_default()
+        .iter()
+        .filter(|region| {
+            matches!(
+                &region.kind,
+                crate::semantic_projection::RichSemanticRegionKind::FencedCode(_)
+            )
+        });
+    let region = fenced_regions
+        .clone()
+        .filter(|region| {
+            region.source_span.contains_inclusive_end(span.start())
+                && region.source_span.contains_inclusive_end(span.end())
+        })
+        .max_by_key(|region| {
+            (
+                region.depth,
+                core::cmp::Reverse(region.source_span.len_bytes()),
+            )
+        });
+    let intersects_fenced_code = fenced_regions.clone().any(|region| {
+        if span.is_empty() {
+            region.source_span.contains_inclusive_end(span.start())
+        } else {
+            span.start() < region.source_span.end() && region.source_span.start() < span.end()
+        }
+    });
+    let Some(region) = region else {
+        if block.kind == crate::projection::RichBlockKind::FencedCode || intersects_fenced_code {
+            return Err(RichInputError::BlockPlanMismatch);
+        }
+        return Ok(false);
+    };
+    if projection.revision() != document.revision()
+        || !region.source_span.contains_inclusive_end(span.start())
+        || !region.source_span.contains_inclusive_end(span.end())
+    {
+        return Err(RichInputError::BlockPlanMismatch);
+    }
+    let mut opening = None;
+    let mut closing = None;
+    let mut info = None;
+    let mut content = None;
+    let mut empty_content_anchor = None;
+    for segment in block.visual_map.segments() {
+        let source = segment.source();
+        let source_is_within_region = match source {
+            crate::projection_map::VisualSource::Span(source_span) => {
+                region
+                    .source_span
+                    .contains_inclusive_end(source_span.start())
+                    && region.source_span.contains_inclusive_end(source_span.end())
+            }
+            crate::projection_map::VisualSource::Anchor(anchor) => {
+                region.source_span.contains_inclusive_end(anchor.offset)
+            }
+        };
+        if !source_is_within_region {
+            continue;
+        }
+        match segment.marker_kind() {
+            Some(umark_markdown::MarkerKind::CodeFenceOpen) => {
+                let crate::projection_map::VisualSource::Span(marker_span) = source else {
+                    return Err(RichInputError::BlockPlanMismatch);
+                };
+                if opening.replace(marker_span).is_some() {
+                    return Err(RichInputError::BlockPlanMismatch);
+                }
+            }
+            Some(umark_markdown::MarkerKind::CodeFenceClose) => {
+                let crate::projection_map::VisualSource::Span(marker_span) = source else {
+                    return Err(RichInputError::BlockPlanMismatch);
+                };
+                if closing.replace(marker_span).is_some() {
+                    return Err(RichInputError::BlockPlanMismatch);
+                }
+            }
+            Some(umark_markdown::MarkerKind::CodeFenceInfo) if info.is_some() => {
+                return Err(RichInputError::BlockPlanMismatch);
+            }
+            Some(umark_markdown::MarkerKind::CodeFenceInfo) => {
+                let crate::projection_map::VisualSource::Span(marker_span) = source else {
+                    return Err(RichInputError::BlockPlanMismatch);
+                };
+                info = Some(marker_span);
+            }
+            _ if segment.kind() == crate::projection_map::VisualSegmentKind::EditableIdentity => {
+                match source {
+                    crate::projection_map::VisualSource::Span(content_span) => {
+                        if content.replace(content_span).is_some() {
+                            return Err(RichInputError::BlockPlanMismatch);
+                        }
+                    }
+                    crate::projection_map::VisualSource::Anchor(anchor) => {
+                        if empty_content_anchor.replace(anchor.offset).is_some() {
+                            return Err(RichInputError::BlockPlanMismatch);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let opening = opening.ok_or(RichInputError::BlockPlanMismatch)?;
+    let closing = closing.ok_or(RichInputError::BlockPlanMismatch)?;
+    let content_span = match (content, empty_content_anchor) {
+        (Some(content), None) => content,
+        (None, Some(anchor)) => SourceSpan::empty_at(anchor),
+        (Some(_), Some(_)) | (None, None) => return Err(RichInputError::BlockPlanMismatch),
+    };
+    if opening.end() > content_span.start()
+        || content_span.end() > closing.start()
+        || opening.start() < region.source_span.start()
+        || closing.end() > region.source_span.end()
+    {
+        return Err(RichInputError::BlockPlanMismatch);
+    }
+    let opening_source = document.slice_to_string(opening)?;
+    let closing_source = document.slice_to_string(closing)?;
+    let content_source = document.slice_to_string(content_span)?;
+    let info_source = match info {
+        Some(info) => document.slice_to_string(info)?,
+        None => String::new(),
+    };
+    let decision = crate::code_block::plan_fenced_code_edit(
+        crate::code_block::FencedCodeEvidence {
+            opening_fence_span: opening,
+            opening_fence_source: &opening_source,
+            content_span,
+            content_source: &content_source,
+            closing_fence_span: Some(closing),
+            closing_fence_source: Some(&closing_source),
+            info: &info_source,
+            fenced: true,
+            closed: true,
+        },
+        crate::code_block::CodeBlockEdit::Replace {
+            range: span,
+            replacement,
+        },
+    );
+    match decision {
+        crate::input_rules::BlockEditDecision::Apply(plan) => {
+            let [edit] = plan.edits() else {
+                return Err(RichInputError::BlockPlanMismatch);
+            };
+            if edit.range() == span && edit.replacement() == replacement {
+                Ok(true)
+            } else {
+                Err(RichInputError::BlockPlanMismatch)
+            }
+        }
+        crate::input_rules::BlockEditDecision::NoOp => {
+            if document.slice_to_string(span)? == replacement {
+                Ok(true)
+            } else {
+                Err(RichInputError::BlockPlanMismatch)
+            }
+        }
+        crate::input_rules::BlockEditDecision::RequiresSplit(issue) => {
+            Err(RichInputError::BlockPlanRejected(issue))
+        }
+    }
+}
+
+/// Returns whether the deepest semantic owner at `offset` is fenced code.
+///
+/// This is shared by non-text commands such as Tab so a code block nested in
+/// a list cannot accidentally route through the surrounding list planner.
+pub(crate) fn source_is_in_fenced_code(projection: &RichProjection, offset: Utf8Offset) -> bool {
+    let Some(block_index) = projection.block_for_source(offset) else {
+        return false;
+    };
+    projection
+        .semantic_regions(block_index)
+        .unwrap_or_default()
+        .iter()
+        .filter(|region| region.source_span.contains_inclusive_end(offset))
+        .max_by_key(|region| {
+            (
+                region.depth,
+                core::cmp::Reverse(region.source_span.len_bytes()),
+            )
+        })
+        .is_some_and(|region| {
+            matches!(
+                &region.kind,
+                crate::semantic_projection::RichSemanticRegionKind::FencedCode(_)
+            )
+        })
 }
 
 fn composition_commit_is_exact_heading_rule(

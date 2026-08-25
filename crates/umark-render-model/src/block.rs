@@ -194,6 +194,10 @@ pub enum RawBlockKind {
     FrontMatter,
     /// Syntax belonging to an unsupported extension.
     UnsupportedExtension,
+    /// Mermaid diagram source retained inertly.
+    Mermaid,
+    /// PlantUML diagram source retained inertly, including the `puml` alias.
+    PlantUml,
     /// Parser fallback that could not be represented structurally.
     ParseFallback,
 }

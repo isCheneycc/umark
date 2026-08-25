@@ -3,6 +3,7 @@
 
 /// Rich Editor actions and key bindings.
 pub mod actions;
+pub(crate) mod block_context;
 pub mod block_view;
 pub mod blockquote;
 pub mod clipboard;
@@ -15,6 +16,8 @@ pub mod events;
 pub mod formatting;
 pub mod heading;
 pub mod hit_test;
+/// Bounded renderer-owned image resource state without filesystem access.
+pub mod image_resource;
 pub mod ime;
 pub mod inline_code;
 pub mod input;
@@ -26,6 +29,10 @@ pub mod link;
 pub mod list;
 pub mod paragraph;
 pub mod pending_format;
+/// Renderer-neutral structured-block paint planning.
+pub mod presentation;
+/// Window-space geometry for structured presentation plans.
+pub mod presentation_geometry;
 /// Source-aware visual projection.
 pub mod projection;
 /// Exact mappings between visual and source positions.
@@ -36,6 +43,8 @@ pub mod reconciliation;
 pub mod selection;
 /// Caret and selection geometry over shaped visual blocks.
 pub mod selection_geometry;
+/// Typed, bounded semantic regions for structured Markdown presentation.
+pub mod semantic_projection;
 pub mod task_list;
 pub mod thematic_break;
 /// GPUI theme adapter for semantic Rich Editor tokens.
@@ -51,12 +60,31 @@ pub use formatting::{
     InlineProjectionPatch, PendingCompositionPreparation, PendingCompositionTemplate,
     PendingFormatInputKind, apply_inline_projection_patch,
 };
+pub use image_resource::{
+    ImageCompletionDisposition, ImageHandleLookupError, ImagePruneReport, ImageRequestPreparation,
+    ImageResourceError, ImageResourceLimits, ImageResourceTicket, ImageResourceUsage,
+    RichImageResourceStore,
+};
+pub use input_rules::{BlockEditDecision, BlockEditPlan, BlockPlanIssue};
 pub use link::LinkEditDescriptor;
 pub use pending_format::{
     PendingInlineFormat, PendingInlineFormatKind, PendingInlineFormatPhase, PendingInlineFormatSet,
 };
+pub use presentation::{
+    CodeBlockPresentation, CodeLanguageBadgePresentation, ImagePresentation,
+    ImagePresentationRequest, ImagePresentationResult, ImagePresentationState,
+    ImageResourceGeneration, LoadedImageMetadata, PresentationError, PresentationRect,
+    PresentationScalar, PresentationTextRole, QuoteBarPresentation, RawCardPresentation,
+    RichPaletteToken, RichPresentationMetrics, RichPresentationPrimitive,
+    RichStructuredPresentationPlan, TableCellPresentation, TablePresentation,
+    TaskControlPresentation, ThematicBreakPresentation, plan_structured_presentation,
+};
 pub use projection::{RichBlockKind, RichBlockProjection, RichProjection};
 pub use projection_map::{VisualSegment, VisualSegmentKind, VisualSourceMap};
+pub use semantic_projection::{
+    BoundedText, CodeSemanticDescriptor, ImageResourceKind, ImageSemanticDescriptor,
+    RawSemanticDescriptor, RichSemanticRegion, RichSemanticRegionKind, TableCellSemanticDescriptor,
+};
 pub use visual_text_index::{
     VisualDocumentIndex, VisualRange, VisualUtf8Offset, VisualUtf16Offset,
 };
@@ -69,3 +97,15 @@ mod input_tests;
 
 #[cfg(test)]
 mod formatting_tests;
+
+#[cfg(test)]
+mod block_tests;
+
+#[cfg(test)]
+mod presentation_tests;
+
+#[cfg(test)]
+mod image_resource_tests;
+
+#[cfg(test)]
+mod presentation_geometry_tests;

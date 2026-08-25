@@ -304,7 +304,9 @@ fn replacement_is_structure_safe_inner(
             })
     });
     let Some((block, index, identity_span)) = candidates.next() else {
-        return false;
+        return require_stable_block_context
+            && replacement.is_empty()
+            && adjacent_plain_block_deletion_is_structure_safe(document, projection, source_span);
     };
     if candidates.next().is_some() {
         return false;
@@ -353,6 +355,195 @@ fn replacement_is_structure_safe_inner(
     source_span.is_empty()
         || !require_stable_block_context
         || block_identity_context_is_stable(document, block, source_span)
+}
+
+/// Proves one exact deletion can join two adjacent plain top-level text blocks.
+///
+/// This deliberately supports only Paragraph/Heading blocks whose complete
+/// content extents are editable identity. The sole structural bytes removed
+/// between them are physical line endings and, for a second heading, its
+/// complete parser-proven ATX prefix. Lists, quotes, raw/table/atomic content,
+/// inline markers, and non-adjacent selections all fail closed.
+#[must_use]
+pub(crate) fn adjacent_plain_block_deletion_is_structure_safe(
+    document: &DocumentBuffer,
+    projection: &RichProjection,
+    source_span: SourceSpan,
+) -> bool {
+    if source_span.is_empty() {
+        return false;
+    }
+    let blocks = projection.blocks();
+    let Some(start_index) = blocks.iter().position(|block| {
+        source_span.start() < block.source_span.end()
+            && editable_identity_contains(block, source_span.start())
+    }) else {
+        return false;
+    };
+    let Some(end_index) = blocks.iter().position(|block| {
+        block.source_span.start() < source_span.end()
+            && editable_identity_contains(block, source_span.end())
+    }) else {
+        return false;
+    };
+    if start_index.checked_add(1) != Some(end_index) {
+        return false;
+    }
+    let Some(first) = blocks.get(start_index) else {
+        return false;
+    };
+    let Some(second) = blocks.get(end_index) else {
+        return false;
+    };
+    if !plain_top_level_text_block(first) || !plain_top_level_text_block(second) {
+        return false;
+    }
+    let Some(first_content) = exact_plain_content_extent(first) else {
+        return false;
+    };
+    let Some(second_content) = exact_plain_content_extent(second) else {
+        return false;
+    };
+    if !first_content.contains_inclusive_end(source_span.start())
+        || !second_content.contains_inclusive_end(source_span.end())
+        || source_span.start() >= first_content.end()
+        || source_span.end() <= second_content.start()
+    {
+        return false;
+    }
+    if crate::selection::first_invalid_grapheme_edge(
+        &match document.slice_to_string(first.source_span) {
+            Ok(source) => source,
+            Err(_) => return false,
+        },
+        first.source_span,
+        SourceSpan::empty_at(source_span.start()),
+    )
+    .is_some()
+        || crate::selection::first_invalid_grapheme_edge(
+            &match document.slice_to_string(second.source_span) {
+                Ok(source) => source,
+                Err(_) => return false,
+            },
+            second.source_span,
+            SourceSpan::empty_at(source_span.end()),
+        )
+        .is_some()
+    {
+        return false;
+    }
+    let Ok(boundary_gap) = SourceSpan::try_new(first.source_span.end(), second.source_span.start())
+    else {
+        return false;
+    };
+    if boundary_gap.is_empty() || !source_span_bytes_are_line_endings(document, boundary_gap) {
+        return false;
+    }
+    let Ok(first_retained) = SourceSpan::try_new(first_content.start(), source_span.start()) else {
+        return false;
+    };
+    let Ok(second_retained) = SourceSpan::try_new(source_span.end(), second_content.end()) else {
+        return false;
+    };
+    if source_span_contains_sensitive(document, first_retained)
+        || source_span_contains_sensitive(document, second_retained)
+    {
+        return false;
+    }
+    matches!(
+        (
+            boundary_class(char_before(document, source_span.start())),
+            boundary_class(char_at(document, source_span.end())),
+        ),
+        (
+            Some(BoundaryClass::Whitespace | BoundaryClass::Word),
+            Some(BoundaryClass::Whitespace | BoundaryClass::Word)
+        )
+    )
+}
+
+fn plain_top_level_text_block(block: &crate::projection::RichBlockProjection) -> bool {
+    block.permits_identity_editing()
+        && crate::virtualization::fallback_for_source_len(block.source_span.len_bytes()).is_none()
+        && matches!(
+            block.kind,
+            RichBlockKind::Paragraph | RichBlockKind::Heading(_)
+        )
+}
+
+fn editable_identity_contains(
+    block: &crate::projection::RichBlockProjection,
+    offset: Utf8Offset,
+) -> bool {
+    block.visual_map.segments().iter().any(|segment| {
+        matches!(
+            segment.source(),
+            VisualSource::Span(span)
+                if segment.kind() == VisualSegmentKind::EditableIdentity
+                    && span.contains_inclusive_end(offset)
+        )
+    })
+}
+
+fn exact_plain_content_extent(
+    block: &crate::projection::RichBlockProjection,
+) -> Option<SourceSpan> {
+    let content = block.content_span?;
+    match block.kind {
+        RichBlockKind::Paragraph if block.source_span.start() != content.start() => return None,
+        RichBlockKind::Heading(_) => {
+            let prefix = block.heading_prefix_edit_span()?;
+            if prefix.start() != block.source_span.start() || prefix.end() != content.start() {
+                return None;
+            }
+        }
+        RichBlockKind::Paragraph => {}
+        _ => return None,
+    }
+    if block.source_span.end() != content.end() {
+        return None;
+    }
+    let mut cursor = content.start();
+    for segment in block.visual_map.segments() {
+        let VisualSource::Span(span) = segment.source() else {
+            continue;
+        };
+        if span.end() <= content.start() || content.end() <= span.start() {
+            continue;
+        }
+        if segment.kind() != VisualSegmentKind::EditableIdentity || span.start() != cursor {
+            return None;
+        }
+        cursor = span.end();
+    }
+    (cursor == content.end()).then_some(content)
+}
+
+fn source_span_bytes_are_line_endings(document: &DocumentBuffer, span: SourceSpan) -> bool {
+    let mut cursor = span.start().get();
+    while cursor < span.end().get() {
+        let Ok((chunk, chunk_start)) = document.chunk_at_utf8(Utf8Offset::new(cursor)) else {
+            return false;
+        };
+        let Some(local_start) = cursor.checked_sub(chunk_start.get()) else {
+            return false;
+        };
+        let Some(chunk_end) = chunk_start.get().checked_add(chunk.len()) else {
+            return false;
+        };
+        let source_end = chunk_end.min(span.end().get());
+        let Some(local_end) = source_end.checked_sub(chunk_start.get()) else {
+            return false;
+        };
+        let Some(fragment) = chunk.get(local_start..local_end) else {
+            return false;
+        };
+        if fragment.is_empty() || fragment.bytes().any(|byte| !matches!(byte, b'\r' | b'\n')) {
+            return false;
+        }
+        cursor = source_end;
+    }
+    true
 }
 
 /// Returns whether the current identity token requires a matching parse after

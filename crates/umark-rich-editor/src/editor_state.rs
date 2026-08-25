@@ -3,8 +3,11 @@
 //! This state contains no Markdown source, Rope, parsed tree, or Undo stack.
 //! The shared document entity and immutable parse remain in [`crate::RichEditor`].
 
+use std::collections::BTreeMap;
+
 use gpui::{Bounds, FocusHandle, Pixels, Point};
 use umark_document::{DocumentRevision, Selection, SourceSpan};
+use umark_render_model::RenderNodeId;
 use umark_theme::UmarkTheme;
 
 use crate::selection_geometry::TextBoundaryIndex;
@@ -72,6 +75,32 @@ pub struct LaidOutRichBlock {
     pub lines: Vec<LaidOutRichLine>,
 }
 
+/// Interactive semantic surface painted independently of projected fallback
+/// text. These bounds keep pointer behavior aligned with the exact structured
+/// control visible in the current frame.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StructuredHitTargetKind {
+    /// Atomic task checkbox.
+    TaskCheckbox,
+    /// Atomic image surface.
+    Image,
+    /// Native read-only table.
+    Table,
+}
+
+/// One window-space structured-presentation hit target.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StructuredHitTarget {
+    /// Projected block that owns the semantic region.
+    pub block_index: usize,
+    /// Exact canonical source identity.
+    pub source_span: SourceSpan,
+    /// Interaction behavior for this target.
+    pub kind: StructuredHitTargetKind,
+    /// Window-space target bounds from the latest frame.
+    pub bounds: Bounds<Pixels>,
+}
+
 impl LaidOutRichBlock {
     /// Whether a visual caret position belongs to this block.
     #[must_use]
@@ -97,12 +126,26 @@ pub struct RichEditorState {
     pub pending_reparse: bool,
     /// Vertical scroll offset in logical pixels.
     pub scroll_y: Pixels,
+    /// Per-semantic-block horizontal overflow offsets for code and tables.
+    ///
+    /// The map contains geometry only; it never owns source or rendered text.
+    pub horizontal_scroll_x: BTreeMap<RenderNodeId, Pixels>,
+    /// Intrinsic structured horizontal extent for mounted table blocks.
+    ///
+    /// Unlike shaped fallback text width, this is produced by the native table
+    /// presentation plan and therefore remains authoritative while the table
+    /// source spelling is suppressed.
+    pub presentation_horizontal_extent: BTreeMap<RenderNodeId, Pixels>,
     /// Last viewport bounds in window coordinates.
     pub viewport_bounds: Option<Bounds<Pixels>>,
     /// Variable-height block position index.
     pub block_viewport: BlockViewportIndex,
     /// Mounted block geometry from the latest frame.
     pub layouts: Vec<LaidOutRichBlock>,
+    /// Structured controls from the latest frame for exact pointer routing.
+    pub structured_hit_targets: Vec<StructuredHitTarget>,
+    /// Exact hovered native table, used for its bounded Split-mode hint.
+    pub hovered_table: Option<SourceSpan>,
     /// Caret bounds from the latest frame, or an on-demand shaped active block.
     pub caret_bounds: Option<Bounds<Pixels>>,
     /// Revision represented by `layouts`.
@@ -124,9 +167,13 @@ impl RichEditorState {
             pending_inline_format: None,
             pending_reparse: true,
             scroll_y: Pixels::ZERO,
+            horizontal_scroll_x: BTreeMap::new(),
+            presentation_horizontal_extent: BTreeMap::new(),
             viewport_bounds: None,
             block_viewport: BlockViewportIndex::empty(),
             layouts: Vec::new(),
+            structured_hit_targets: Vec::new(),
+            hovered_table: None,
             caret_bounds: None,
             layout_revision: DocumentRevision::INITIAL,
             reveal_span: None,
@@ -141,6 +188,9 @@ impl RichEditorState {
             Err(error) => self.record_error("projection viewport", error),
         }
         self.layouts.clear();
+        self.presentation_horizontal_extent.clear();
+        self.structured_hit_targets.clear();
+        self.hovered_table = None;
         self.caret_bounds = None;
     }
 
@@ -151,8 +201,45 @@ impl RichEditorState {
         }
         self.theme = theme;
         self.layouts.clear();
+        self.structured_hit_targets.clear();
         self.caret_bounds = None;
         true
+    }
+
+    /// Returns the horizontal overflow offset for one semantic block.
+    #[must_use]
+    pub fn horizontal_scroll_for(&self, node_id: RenderNodeId) -> Pixels {
+        self.horizontal_scroll_x
+            .get(&node_id)
+            .copied()
+            .unwrap_or(Pixels::ZERO)
+    }
+
+    /// Updates one semantic block's non-negative horizontal offset.
+    pub fn set_horizontal_scroll(&mut self, node_id: RenderNodeId, offset: Pixels) -> bool {
+        let offset = if offset < Pixels::ZERO {
+            Pixels::ZERO
+        } else {
+            offset
+        };
+        if self.horizontal_scroll_for(node_id) == offset {
+            return false;
+        }
+        if offset == Pixels::ZERO {
+            self.horizontal_scroll_x.remove(&node_id);
+        } else {
+            self.horizontal_scroll_x.insert(node_id, offset);
+        }
+        true
+    }
+
+    /// Returns the intrinsic native-presentation width for a mounted block.
+    #[must_use]
+    pub fn presentation_horizontal_extent_for(&self, node_id: RenderNodeId) -> Pixels {
+        self.presentation_horizontal_extent
+            .get(&node_id)
+            .copied()
+            .unwrap_or(Pixels::ZERO)
     }
 
     /// Records an observable recoverable error.

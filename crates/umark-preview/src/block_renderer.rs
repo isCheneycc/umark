@@ -399,10 +399,21 @@ pub(crate) fn render_block(
                     .font_family("Menlo")
                     .child(excerpt)
                     .when(
-                        truncated || raw.kind == RawBlockKind::UnsupportedExtension,
+                        truncated
+                            || matches!(
+                                raw.kind,
+                                RawBlockKind::UnsupportedExtension
+                                    | RawBlockKind::Mermaid
+                                    | RawBlockKind::PlantUml
+                            ),
                         |element| {
                             element.child(div().pt(px(8.0)).text_size(px(11.0)).child(
-                                if raw.kind == RawBlockKind::UnsupportedExtension {
+                                if matches!(
+                                    raw.kind,
+                                    RawBlockKind::UnsupportedExtension
+                                        | RawBlockKind::Mermaid
+                                        | RawBlockKind::PlantUml
+                                ) {
                                     "Unsupported extension — view in Source"
                                 } else {
                                     "Large raw block — view in Source"
@@ -856,6 +867,8 @@ fn raw_label(kind: RawBlockKind) -> &'static str {
         RawBlockKind::Html => "Escaped raw HTML",
         RawBlockKind::FrontMatter => "Front matter",
         RawBlockKind::UnsupportedExtension => "Unsupported extension",
+        RawBlockKind::Mermaid => "Mermaid diagram source",
+        RawBlockKind::PlantUml => "PlantUML diagram source",
         RawBlockKind::ParseFallback => "Parse fallback",
     }
 }

@@ -362,7 +362,12 @@ impl InlineProjectionPatch {
             }
             blocks.push(transformed);
         }
-        let projection = RichProjection::from_blocks(outcome.revision_after(), blocks)?;
+        let projection = current.rebuild_after_transaction(
+            outcome.revision_after(),
+            blocks,
+            outcome.anchor_transform(),
+            &[affected_index],
+        )?;
         Ok(OptimisticProjectionOutcome::Patched {
             projection,
             block_index: affected_index,

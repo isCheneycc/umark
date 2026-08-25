@@ -61,6 +61,12 @@ pub enum RichEditorEvent {
         /// Exact existing simple-link descriptor, or `None` for creation.
         existing: Option<crate::link::LinkEditDescriptor>,
     },
+    /// A source-mapped image placeholder needs bytes from the integration
+    /// layer's already-bounded local-resource lane.
+    ImageResourceRequested {
+        /// Exact revision/node/span/generation identity for the bounded job.
+        ticket: crate::image_resource::ImageResourceTicket,
+    },
     /// The container should scroll the selection into view.
     RequestRevealSelection,
 }

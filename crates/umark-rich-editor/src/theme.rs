@@ -3,6 +3,8 @@
 use gpui::{Hsla, Rgba, SharedString};
 use umark_theme::{Color, FontRole, TextWeight, UmarkTheme};
 
+use crate::presentation::RichPaletteToken;
+
 /// Converts a renderer-neutral color to GPUI RGBA.
 #[must_use]
 pub fn color_to_rgba(color: Color) -> Rgba {
@@ -72,6 +74,36 @@ pub struct RichPalette {
     pub inline_code_background: Hsla,
     /// Inert raw-inline text.
     pub raw_text: Hsla,
+    /// Block-quote text.
+    pub quote_text: Hsla,
+    /// Block-quote rule.
+    pub quote_bar: Hsla,
+    /// Fenced-code text.
+    pub code_block_text: Hsla,
+    /// Fenced-code background.
+    pub code_block_background: Hsla,
+    /// Fenced-code border.
+    pub code_block_border: Hsla,
+    /// Native table text.
+    pub table_text: Hsla,
+    /// Native table grid.
+    pub table_border: Hsla,
+    /// Native table header background.
+    pub table_header_background: Hsla,
+    /// Native table alternating-row background.
+    pub table_alternate_background: Hsla,
+    /// Unchecked task control.
+    pub task_unchecked: Hsla,
+    /// Checked task control.
+    pub task_checked: Hsla,
+    /// Thematic divider.
+    pub thematic_break: Hsla,
+    /// Inert raw-block background.
+    pub raw_background: Hsla,
+    /// Inert raw-block border.
+    pub raw_border: Hsla,
+    /// Atomic image placeholder.
+    pub image_placeholder: Hsla,
 }
 
 impl RichPalette {
@@ -93,6 +125,49 @@ impl RichPalette {
             inline_code_text: color_to_hsla(theme.markdown.inline_code_text),
             inline_code_background: color_to_hsla(theme.markdown.inline_code_background),
             raw_text: color_to_hsla(theme.markdown.raw_text),
+            quote_text: color_to_hsla(theme.markdown.quote_text),
+            quote_bar: color_to_hsla(theme.markdown.quote_bar),
+            code_block_text: color_to_hsla(theme.markdown.code_text),
+            code_block_background: color_to_hsla(theme.markdown.code_background),
+            code_block_border: color_to_hsla(theme.markdown.code_border),
+            table_text: color_to_hsla(theme.markdown.table_text),
+            table_border: color_to_hsla(theme.markdown.table_border),
+            table_header_background: color_to_hsla(theme.markdown.table_header_background),
+            table_alternate_background: color_to_hsla(theme.markdown.table_alternate_background),
+            task_unchecked: color_to_hsla(theme.markdown.task_unchecked),
+            task_checked: color_to_hsla(theme.markdown.task_checked),
+            thematic_break: color_to_hsla(theme.markdown.thematic_break),
+            raw_background: color_to_hsla(theme.markdown.raw_background),
+            raw_border: color_to_hsla(theme.markdown.raw_border),
+            image_placeholder: color_to_hsla(theme.markdown.image_placeholder),
+        }
+    }
+
+    /// Resolves a renderer-neutral structured-presentation token.
+    ///
+    /// Keeping this exhaustive mapping at the GPUI boundary prevents paint
+    /// plans and views from scattering product RGB literals.
+    #[must_use]
+    pub const fn resolve(self, token: RichPaletteToken) -> Hsla {
+        match token {
+            RichPaletteToken::Body => self.body,
+            RichPaletteToken::Muted => self.muted,
+            RichPaletteToken::Accent => self.accent,
+            RichPaletteToken::QuoteText => self.quote_text,
+            RichPaletteToken::QuoteBar => self.quote_bar,
+            RichPaletteToken::CodeText => self.code_block_text,
+            RichPaletteToken::CodeBackground => self.code_block_background,
+            RichPaletteToken::CodeBorder => self.code_block_border,
+            RichPaletteToken::TableText => self.table_text,
+            RichPaletteToken::TableBorder => self.table_border,
+            RichPaletteToken::TableHeaderBackground => self.table_header_background,
+            RichPaletteToken::TableAlternateBackground => self.table_alternate_background,
+            RichPaletteToken::TaskUnchecked => self.task_unchecked,
+            RichPaletteToken::TaskChecked => self.task_checked,
+            RichPaletteToken::ThematicBreak => self.thematic_break,
+            RichPaletteToken::RawBackground => self.raw_background,
+            RichPaletteToken::RawBorder => self.raw_border,
+            RichPaletteToken::ImagePlaceholder => self.image_placeholder,
         }
     }
 }
