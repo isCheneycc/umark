@@ -9,6 +9,7 @@ use std::fmt;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
+use umark_assets::AttachmentPolicy;
 use umark_document::RecoveryId;
 use umark_workspace::{
     AutosavePreferences, MAX_RESTORE_JSON_BYTES, WORKSPACE_RESTORE_VERSION, WorkspaceError,
@@ -757,6 +758,10 @@ pub struct PersistedApplicationStateV4 {
     pub shell: ShellUiPreferences,
     /// Validated application autosave policy.
     pub autosave: AutosavePreferences,
+    /// Renderer-neutral attachment behavior. Temporary resource paths are not
+    /// part of this policy or this state file.
+    #[serde(default)]
+    pub attachment_policy: AttachmentPolicy,
     /// Path-only workspace and file-backed tab restore state.
     pub workspace: WorkspaceRestoreStateV1,
     /// File- or Recovery-keyed Edit/Preview/Split state.
@@ -769,6 +774,7 @@ impl Default for PersistedApplicationStateV4 {
             version: APPLICATION_STATE_VERSION,
             shell: ShellUiPreferences::default(),
             autosave: AutosavePreferences::default(),
+            attachment_policy: AttachmentPolicy::default(),
             workspace: WorkspaceRestoreStateV1::default(),
             document_views: Vec::new(),
         }
@@ -812,6 +818,7 @@ impl PersistedApplicationStateV4 {
                     version: APPLICATION_STATE_VERSION,
                     shell: previous.shell,
                     autosave: AutosavePreferences::default(),
+                    attachment_policy: AttachmentPolicy::default(),
                     workspace: previous.workspace,
                     document_views: Vec::new(),
                 }
@@ -823,6 +830,7 @@ impl PersistedApplicationStateV4 {
                     version: APPLICATION_STATE_VERSION,
                     shell: previous.shell,
                     autosave: previous.autosave,
+                    attachment_policy: AttachmentPolicy::default(),
                     workspace: previous.workspace,
                     document_views: Vec::new(),
                 }
@@ -834,6 +842,7 @@ impl PersistedApplicationStateV4 {
                     version: APPLICATION_STATE_VERSION,
                     shell: previous.shell,
                     autosave: previous.autosave,
+                    attachment_policy: AttachmentPolicy::default(),
                     workspace: previous.workspace,
                     document_views: previous
                         .document_views
@@ -872,6 +881,9 @@ impl PersistedApplicationStateV4 {
             });
         }
         validate_autosave(&self.autosave)?;
+        self.attachment_policy
+            .validate()
+            .map_err(|error| ApplicationStateError::InvalidAttachmentPolicy(error.to_string()))?;
         validate_document_view_limit(self.document_views.len())?;
         validate_common(&self.shell, &self.workspace)?;
         validate_document_views(&self.workspace, &self.document_views)
@@ -1082,6 +1094,8 @@ pub enum ApplicationStateError {
     InvalidDocumentViewIdentity(String),
     /// Autosave preferences violated their bounded delay contract.
     InvalidAutosavePreferences(String),
+    /// Attachment preferences violated path or byte-budget invariants.
+    InvalidAttachmentPolicy(String),
     /// A bounded restore collection exceeded the renderer-session limit.
     FieldLimitExceeded {
         /// Name of the rejected DTO field.
@@ -1135,6 +1149,12 @@ impl fmt::Display for ApplicationStateError {
                     "application autosave preferences are invalid: {message}"
                 )
             }
+            Self::InvalidAttachmentPolicy(message) => {
+                write!(
+                    formatter,
+                    "application attachment policy is invalid: {message}"
+                )
+            }
             Self::FieldLimitExceeded {
                 field,
                 actual,
@@ -1161,6 +1181,38 @@ mod tests {
 
     use super::*;
     use crate::shell_state::ThemePreference;
+
+    #[test]
+    fn version_four_persists_attachment_policy_without_temporary_paths()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let state = PersistedApplicationStateV4 {
+            attachment_policy: AttachmentPolicy {
+                mode: umark_assets::AttachmentMode::Reference,
+                directory_template: String::from("./media/${document_stem}"),
+                link_style: umark_assets::LinkStyle::Absolute,
+                name_strategy: umark_assets::NameStrategy::ContentHash,
+                ..AttachmentPolicy::default()
+            },
+            ..PersistedApplicationStateV4::default()
+        };
+        let json = state.to_json_pretty()?;
+        let decoded = PersistedApplicationStateV4::from_json(&json)?;
+        assert_eq!(decoded.attachment_policy, state.attachment_policy);
+        let text = std::str::from_utf8(&json)?;
+        assert!(!text.contains("TemporaryAttachments"));
+        assert!(!text.contains("umark-temp-asset://"));
+
+        let mut missing = serde_json::to_value(&state)?;
+        match missing.as_object_mut() {
+            Some(object) => {
+                object.remove("attachment_policy");
+            }
+            None => panic!("serialized application state must be an object"),
+        }
+        let defaulted = PersistedApplicationStateV4::from_json(&serde_json::to_vec(&missing)?)?;
+        assert_eq!(defaulted.attachment_policy, AttachmentPolicy::default());
+        Ok(())
+    }
 
     #[test]
     fn state_roundtrip_preserves_shell_and_path_only_workspace_fields()

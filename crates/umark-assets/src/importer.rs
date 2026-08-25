@@ -100,6 +100,18 @@ impl AttachmentImportRequest {
         }
     }
 
+    /// Local input identity without exposing encoded bytes through Debug.
+    #[must_use]
+    pub const fn source(&self) -> &AttachmentImportSource {
+        &self.source
+    }
+
+    /// Optional caller-supplied alternative text.
+    #[must_use]
+    pub fn alt_text(&self) -> Option<&str> {
+        self.alt_text.as_deref()
+    }
+
     /// Saved Markdown document path used for destination and link resolution.
     #[must_use]
     pub fn document_path(&self) -> &Path {

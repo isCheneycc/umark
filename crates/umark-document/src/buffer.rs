@@ -35,6 +35,18 @@ impl DocumentIdentity {
     }
 }
 
+/// Opaque authority for one frozen first-save attachment migration.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct InternalMigrationToken {
+    document_identity: DocumentIdentity,
+    generation: u64,
+}
+
+struct InternalMigrationState {
+    generation: u64,
+    rope_before: Rope,
+}
+
 impl fmt::Debug for DocumentIdentity {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("DocumentIdentity(..)")
@@ -186,6 +198,8 @@ pub struct DocumentBuffer {
     history: UndoHistory,
     saved_state: DocumentSavePoint,
     composition: Option<CompositionTransaction>,
+    internal_migration_generation: u64,
+    internal_migration: Option<InternalMigrationState>,
 }
 
 impl Default for DocumentBuffer {
@@ -226,6 +240,8 @@ impl DocumentBuffer {
             history,
             saved_state,
             composition: None,
+            internal_migration_generation: 0,
+            internal_migration: None,
         }
     }
 
@@ -491,6 +507,104 @@ impl DocumentBuffer {
         Ok(())
     }
 
+    /// Applies an internal-URI replacement as a frozen, reversible save
+    /// candidate without adding it to user Undo history.
+    ///
+    /// Ordinary editing, Undo, Redo, and composition remain blocked until the
+    /// caller either commits the candidate after a durable save or rolls it
+    /// back after failure. Commit deliberately establishes the migrated bytes
+    /// as a new clean history baseline so Undo can never resurrect deleted
+    /// temporary URIs.
+    pub fn begin_internal_migration(
+        &mut self,
+        transaction: EditTransaction,
+    ) -> Result<(InternalMigrationToken, TransactionOutcome), TransactionError> {
+        self.ensure_no_composition("begin attachment migration")?;
+        if self.internal_migration.is_some() {
+            return Err(TransactionError::InternalMigrationAlreadyActive);
+        }
+        let parts = transaction.into_parts();
+        self.ensure_revision(parts.expected_revision)?;
+        validate_selection(&self.rope, parts.selection_before)?;
+        let revision_before = self.revision;
+        let applied_edits = prepare_applied_edits(&self.rope, parts.edits, parts.original_indices)?;
+        if applied_edits.is_empty() {
+            return Err(TransactionError::InternalMigrationNoChanges);
+        }
+        let (candidate, revision_after) =
+            apply_forward_edits(&self.rope, self.revision, &applied_edits)?;
+        validate_selection(&candidate, parts.selection_after)?;
+        let generation = self.internal_migration_generation.checked_add(1).ok_or(
+            TransactionError::IdentifierExhausted {
+                identifier: "internal attachment migration",
+                current: self.internal_migration_generation,
+            },
+        )?;
+        let changed_edit_count = applied_edits.len();
+        let anchor_transform = AnchorTransform::from_replacements(
+            applied_edits
+                .iter()
+                .rev()
+                .map(|edit| (edit.before_range(), edit.inserted_text().len())),
+        );
+        self.internal_migration_generation = generation;
+        self.internal_migration = Some(InternalMigrationState {
+            generation,
+            rope_before: self.rope.clone(),
+        });
+        self.rope = candidate;
+        self.revision = revision_after;
+        let token = InternalMigrationToken {
+            document_identity: DocumentIdentity::from_shared(self.history.document_identity()),
+            generation,
+        };
+        Ok((
+            token,
+            TransactionOutcome::new(TransactionOutcomeParts {
+                changed: true,
+                committed_to_history: false,
+                changed_edit_count,
+                revision_before,
+                revision_after,
+                selection_before: parts.selection_before,
+                selection_after: parts.selection_after,
+                anchor_transform,
+            }),
+        ))
+    }
+
+    /// Commits the active migration as a clean history baseline after its
+    /// exact save candidate reaches durable storage.
+    pub fn commit_internal_migration(
+        &mut self,
+        token: &InternalMigrationToken,
+    ) -> Result<(), TransactionError> {
+        self.validate_internal_migration_token(token)?;
+        let history = UndoHistory::new();
+        self.saved_state = history.save_point();
+        self.history = history;
+        self.internal_migration = None;
+        Ok(())
+    }
+
+    /// Restores the exact pre-migration bytes and history after save failure.
+    /// The document revision still advances so no ticket for either temporary
+    /// candidate can be accepted later.
+    pub fn rollback_internal_migration(
+        &mut self,
+        token: &InternalMigrationToken,
+    ) -> Result<(), TransactionError> {
+        self.validate_internal_migration_token(token)?;
+        let revision = self.revision.checked_next()?;
+        let state = self
+            .internal_migration
+            .take()
+            .ok_or(TransactionError::NoActiveInternalMigration)?;
+        self.rope = state.rope_before;
+        self.revision = revision;
+        Ok(())
+    }
+
     /// Returns the active composition state, when marked text is present.
     #[must_use]
     pub const fn composition(&self) -> Option<&CompositionTransaction> {
@@ -560,6 +674,11 @@ impl DocumentBuffer {
         loaded: LoadedDocument,
         selection_before: Selection,
     ) -> Result<DocumentReloadOutcome, DocumentError> {
+        if self.internal_migration.is_some() {
+            return Err(DocumentError::CompositionInProgress {
+                operation: "reload during attachment migration",
+            });
+        }
         if self.composition.is_some() || loaded.document().composition().is_some() {
             return Err(DocumentError::CompositionInProgress {
                 operation: "reload from disk",
@@ -605,6 +724,7 @@ impl DocumentBuffer {
         edit: TransientEdit,
         selection_before: Selection,
     ) -> Result<TransactionOutcome, TransactionError> {
+        self.ensure_no_internal_migration("begin input-method composition")?;
         if self.composition.is_some() {
             return Err(TransactionError::CompositionAlreadyActive);
         }
@@ -931,6 +1051,7 @@ impl DocumentBuffer {
         transaction: EditTransaction,
     ) -> Result<TransactionOutcome, TransactionError> {
         self.ensure_no_composition("apply transaction")?;
+        self.ensure_no_internal_migration("apply transaction")?;
         let parts = transaction.into_parts();
         self.ensure_revision(parts.expected_revision)?;
         validate_selection(&self.rope, parts.selection_before)?;
@@ -1020,6 +1141,10 @@ impl DocumentBuffer {
         direction: HistoryDirection,
     ) -> Result<Option<HistoryOutcome>, TransactionError> {
         self.ensure_no_composition(match direction {
+            HistoryDirection::Undo => "undo",
+            HistoryDirection::Redo => "redo",
+        })?;
+        self.ensure_no_internal_migration(match direction {
             HistoryDirection::Undo => "undo",
             HistoryDirection::Redo => "redo",
         })?;
@@ -1176,6 +1301,31 @@ impl DocumentBuffer {
         } else {
             Err(TransactionError::CompositionInProgress { operation })
         }
+    }
+
+    fn ensure_no_internal_migration(
+        &self,
+        operation: &'static str,
+    ) -> Result<(), TransactionError> {
+        if self.internal_migration.is_some() {
+            Err(TransactionError::InternalMigrationInProgress { operation })
+        } else {
+            Ok(())
+        }
+    }
+
+    fn validate_internal_migration_token(
+        &self,
+        token: &InternalMigrationToken,
+    ) -> Result<(), TransactionError> {
+        let Some(state) = &self.internal_migration else {
+            return Err(TransactionError::NoActiveInternalMigration);
+        };
+        let identity = DocumentIdentity::from_shared(self.history.document_identity());
+        if state.generation != token.generation || identity != token.document_identity {
+            return Err(TransactionError::InternalMigrationTokenMismatch);
+        }
+        Ok(())
     }
 
     /// Replaces a UTF-8 span as the raw mutation foundation for Step 4C.
@@ -3228,5 +3378,98 @@ mod tests {
         assert_eq!(buffer.len_bytes(), TEN_MIB);
         must_ok(buffer.redo());
         assert_eq!(buffer.len_bytes(), TEN_MIB + "中".len());
+    }
+
+    #[test]
+    fn internal_attachment_migration_freezes_edits_and_rolls_back_exact_bytes() {
+        let temporary = "![image](umark-temp-asset://aaaaaaaaaaaaaaaa/1111111111111111)";
+        let mut buffer = DocumentBuffer::from_text(temporary);
+        let migration = transaction(
+            &buffer,
+            vec![TextEdit::new(
+                span(9, temporary.len().saturating_sub(1)),
+                "./assets/Saved/image.png",
+            )],
+            collapsed(temporary.len(), AnchorBias::After),
+            collapsed(33, AnchorBias::After),
+            EditKind::AttachmentMigration,
+        );
+        let (token, outcome) = must_ok(buffer.begin_internal_migration(migration));
+        assert!(outcome.is_changed());
+        assert!(!outcome.is_committed_to_history());
+        assert!(
+            buffer
+                .materialize_text()
+                .contains("./assets/Saved/image.png")
+        );
+        let blocked = transaction(
+            &buffer,
+            vec![TextEdit::new(span(0, 0), "new edit")],
+            collapsed(0, AnchorBias::Before),
+            collapsed(8, AnchorBias::After),
+            EditKind::Insert,
+        );
+        assert!(matches!(
+            buffer.apply_transaction(blocked),
+            Err(TransactionError::InternalMigrationInProgress { .. })
+        ));
+        let migrated_revision = buffer.revision();
+        must_ok(buffer.rollback_internal_migration(&token));
+        assert_eq!(buffer.materialize_text(), temporary);
+        assert!(buffer.revision() > migrated_revision);
+        assert!(!buffer.is_dirty());
+        assert!(!buffer.can_undo());
+    }
+
+    #[test]
+    fn committed_attachment_migration_is_a_clean_non_undoable_save_baseline() {
+        let temporary = "umark-temp-asset://aaaaaaaaaaaaaaaa/1111111111111111";
+        let mut buffer = DocumentBuffer::from_text(temporary);
+        let migration = transaction(
+            &buffer,
+            vec![TextEdit::new(
+                span(0, temporary.len()),
+                "./assets/Saved/image.png",
+            )],
+            collapsed(0, AnchorBias::Before),
+            collapsed(24, AnchorBias::After),
+            EditKind::AttachmentMigration,
+        );
+        let (token, _) = must_ok(buffer.begin_internal_migration(migration));
+        must_ok(buffer.commit_internal_migration(&token));
+        assert_eq!(buffer.materialize_text(), "./assets/Saved/image.png");
+        assert!(!buffer.is_dirty());
+        assert!(!buffer.can_undo());
+        assert!(!buffer.can_redo());
+    }
+
+    #[test]
+    fn ten_mib_markdown_with_temporary_image_migrates_without_partial_history() {
+        const TEN_MIB: usize = 10 * 1024 * 1024;
+        let temporary = "umark-temp-asset://aaaaaaaaaaaaaaaa/1111111111111111";
+        let prefix_len = TEN_MIB.saturating_sub(temporary.len());
+        let mut text = "x".repeat(prefix_len);
+        text.push_str(temporary);
+        let mut buffer = DocumentBuffer::from_text(&text);
+        drop(text);
+        let replacement = "./assets/Saved/image.png";
+        let migration = transaction(
+            &buffer,
+            vec![TextEdit::new(span(prefix_len, TEN_MIB), replacement)],
+            collapsed(TEN_MIB, AnchorBias::After),
+            collapsed(prefix_len + replacement.len(), AnchorBias::After),
+            EditKind::AttachmentMigration,
+        );
+        let (token, _) = must_ok(buffer.begin_internal_migration(migration));
+        assert_eq!(buffer.len_bytes(), prefix_len + replacement.len());
+        assert_eq!(
+            buffer.snapshot().len_bytes(),
+            prefix_len + replacement.len()
+        );
+        assert!(!buffer.can_undo());
+        must_ok(buffer.rollback_internal_migration(&token));
+        assert_eq!(buffer.len_bytes(), TEN_MIB);
+        assert!(buffer.materialize_text().ends_with(temporary));
+        assert!(!buffer.is_dirty());
     }
 }

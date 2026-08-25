@@ -13,7 +13,9 @@ pub mod termination;
 pub mod trash;
 pub mod workspace;
 
-pub use application::application_recovery_directory;
+pub use application::{
+    application_recovery_directory, application_temporary_attachments_directory,
+};
 
 #[cfg(target_os = "macos")]
 pub use finder::{

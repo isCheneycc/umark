@@ -24,7 +24,14 @@ pub use orphan::{CreatedAttachmentIdentity, OrphanDiagnostic, OrphanStage};
 pub use policy::{
     AttachmentMode, AttachmentPolicy, DEFAULT_MAX_ASSET_BYTES, LinkStyle, NameStrategy,
 };
-pub use temporary::{TemporaryAttachment, TemporaryAttachmentId, TemporaryAttachmentSessionId};
+pub use temporary::{
+    TEMPORARY_ATTACHMENT_SCHEME, TEMPORARY_ATTACHMENT_URI_PREFIX, TemporaryAttachment,
+    TemporaryAttachmentId, TemporaryAttachmentImportJob, TemporaryAttachmentImportOutcome,
+    TemporaryAttachmentMigrationError, TemporaryAttachmentMigrationJob,
+    TemporaryAttachmentMigrationOutcome, TemporaryAttachmentSessionDirectory,
+    TemporaryAttachmentSessionId, TemporaryLinkReplacement, parse_temporary_uri,
+    resolve_temporary_uri_blocking,
+};
 
 use std::io;
 use std::path::PathBuf;

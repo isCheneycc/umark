@@ -165,6 +165,37 @@ pub fn run() {
                                     false
                                 }
                             };
+                        match umark_macos::application_temporary_attachments_directory() {
+                            Ok(directory) => {
+                                let directory_display = directory.display().to_string();
+                                let configuration = diagnostic_root.update(cx, |root, cx| {
+                                    root.configure_temporary_attachments_directory(directory, cx)
+                                });
+                                match configuration {
+                                    Ok(()) => eprintln!(
+                                        "Umark attachments: configured temporary storage at {directory_display}"
+                                    ),
+                                    Err(error) => {
+                                        let message = format!(
+                                            "Untitled image attachments could not be configured: {error}"
+                                        );
+                                        eprintln!("Umark attachments: {message}");
+                                        diagnostic_root.update(cx, |root, cx| {
+                                            root.report_application_diagnostic(message, cx);
+                                        });
+                                    }
+                                }
+                            }
+                            Err(error) => {
+                                let message = format!(
+                                    "Untitled image attachments are unavailable because their Application Support path could not be resolved: {error}"
+                                );
+                                eprintln!("Umark attachments: {message}");
+                                diagnostic_root.update(cx, |root, cx| {
+                                    root.report_application_diagnostic(message, cx);
+                                });
+                            }
+                        }
                         if let Some(message) = termination_diagnostic {
                             diagnostic_root.update(cx, |root, cx| {
                                 root.disable_safe_termination_editing(message, cx);

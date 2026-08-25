@@ -74,6 +74,19 @@ impl Default for AttachmentPolicy {
 }
 
 impl AttachmentPolicy {
+    /// Validates a persistable application policy without touching the file
+    /// system. Umark's product policy keeps the byte ceiling fixed at 10 MiB.
+    pub fn validate(&self) -> Result<(), AttachmentError> {
+        if self.max_asset_bytes != DEFAULT_MAX_ASSET_BYTES {
+            return Err(AttachmentError::InvalidState {
+                operation: "validate attachment policy",
+                state: "maximum asset bytes must remain exactly 10 MiB",
+            });
+        }
+        self.expanded_directory(Path::new("/tmp/Document.md"))
+            .map(|_| ())
+    }
+
     /// Expands the one supported placeholder and returns a normalized relative directory.
     pub(crate) fn expanded_directory(
         &self,

@@ -459,6 +459,7 @@ impl RichEditor {
                         image.resource,
                         crate::semantic_projection::ImageResourceKind::LocalRelative
                             | crate::semantic_projection::ImageResourceKind::LocalAbsolute
+                            | crate::semantic_projection::ImageResourceKind::Temporary
                     )
                 {
                     return None;

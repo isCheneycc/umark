@@ -41,6 +41,12 @@ sources are removed only after that transaction commits.
 Undo removes only the Markdown transaction. It deliberately keeps the physical
 attachment.
 
+For Untitled sessions, this same input and transaction pipeline publishes into
+the Recovery-derived temporary directory and inserts `umark-temp-asset://`
+links. The application-owned Rich/Preview loader resolves those links locally.
+First Save As migrates every internal link before final Markdown is written;
+see `TEMPORARY_ATTACHMENTS.md`.
+
 ## Mode behavior
 
 - Edit inserts at the RichEditor source selection.
@@ -58,4 +64,3 @@ locked GPUI decoder runs.
 The active tab shows a small `Importing N image(s)…` indicator. Completion
 diagnostics contain only item indexes, paths, state identities, and typed
 errors—never encoded image bytes.
-

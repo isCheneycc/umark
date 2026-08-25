@@ -34,6 +34,8 @@ pub enum EditKind {
     Rich,
     /// Image source insertion or replacement.
     Image,
+    /// Internal URI replacement during first-save attachment migration.
+    AttachmentMigration,
     /// A file-conflict or collaboration merge result.
     Merge,
     /// The single committed history item produced by an input-method
@@ -52,6 +54,7 @@ impl fmt::Display for EditKind {
             Self::Source => "source",
             Self::Rich => "rich",
             Self::Image => "image",
+            Self::AttachmentMigration => "attachment migration",
             Self::Merge => "merge",
             Self::CompositionCommit => "composition commit",
         })
@@ -810,6 +813,30 @@ pub enum TransactionError {
         /// The blocked operation.
         operation: &'static str,
     },
+
+    /// Ordinary mutation was attempted while a first-save migration candidate
+    /// is frozen for atomic persistence.
+    #[error("{operation} is unavailable while attachment migration is active")]
+    InternalMigrationInProgress {
+        /// The blocked operation.
+        operation: &'static str,
+    },
+
+    /// A second internal migration was started before the first settled.
+    #[error("an attachment migration is already active")]
+    InternalMigrationAlreadyActive,
+
+    /// Commit or rollback was requested without an active migration.
+    #[error("no attachment migration is active")]
+    NoActiveInternalMigration,
+
+    /// A migration token from another document or generation was supplied.
+    #[error("attachment migration token does not match the active candidate")]
+    InternalMigrationTokenMismatch,
+
+    /// A migration transaction must replace at least one internal URI.
+    #[error("attachment migration transaction made no changes")]
+    InternalMigrationNoChanges,
 }
 
 fn validate_ordered_edits(indexed: &[(usize, TextEdit)]) -> Result<(), TransactionError> {

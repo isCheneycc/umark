@@ -11,6 +11,7 @@ use std::path::PathBuf;
 const APPLICATION_DIRECTORY_NAME: &str = "Umark";
 const APPLICATION_STATE_FILE_NAME: &str = "state.json";
 const RECOVERY_DIRECTORY_NAME: &str = "Recovery";
+const TEMPORARY_ATTACHMENTS_DIRECTORY_NAME: &str = "TemporaryAttachments";
 
 /// Failure to resolve a stable per-user application data directory.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -59,10 +60,20 @@ pub fn application_recovery_directory() -> Result<PathBuf, ApplicationPathError>
     Ok(application_support_directory()?.join(RECOVERY_DIRECTORY_NAME))
 }
 
+/// Returns the directory reserved for Recovery-bound Untitled attachments.
+///
+/// The path is deliberately a sibling of `Recovery` and `state.json`: session
+/// resources remain discoverable after restart without becoming application
+/// state or being serialized into the ordinary state file.
+pub fn application_temporary_attachments_directory() -> Result<PathBuf, ApplicationPathError> {
+    Ok(application_support_directory()?.join(TEMPORARY_ATTACHMENTS_DIRECTORY_NAME))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         application_recovery_directory, application_state_path, application_support_directory,
+        application_temporary_attachments_directory,
     };
 
     #[test]
@@ -88,6 +99,22 @@ mod tests {
         assert_eq!(recovery.parent(), Some(directory.as_path()));
         assert_eq!(recovery.file_name(), Some(std::ffi::OsStr::new("Recovery")));
         assert_ne!(recovery, application_state_path()?);
+        Ok(())
+    }
+
+    #[test]
+    fn temporary_attachments_are_a_dedicated_application_support_sibling()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = application_support_directory()?;
+        let temporary = application_temporary_attachments_directory()?;
+
+        assert_eq!(temporary.parent(), Some(directory.as_path()));
+        assert_eq!(
+            temporary.file_name(),
+            Some(std::ffi::OsStr::new("TemporaryAttachments"))
+        );
+        assert_ne!(temporary, application_recovery_directory()?);
+        assert_ne!(temporary, application_state_path()?);
         Ok(())
     }
 }

@@ -33,10 +33,15 @@ use gpui_component::{
     tooltip::Tooltip,
     v_flex,
 };
-use umark_assets::{AttachmentImportRequest, AttachmentPolicy};
+use umark_assets::{
+    AttachmentImportRequest, AttachmentMode, AttachmentPolicy, LinkStyle, NameStrategy,
+    TemporaryAttachmentMigrationJob, TemporaryAttachmentMigrationOutcome,
+    TemporaryAttachmentSessionId, parse_temporary_uri,
+};
 use umark_document::{
-    AnchorBias, DocumentBuffer, DocumentIdentity, DocumentRevision, FileIoError, FileRevision,
-    LoadedDocument, RecoveryId, SavePrecondition, Selection, TextAnchor, Utf8Offset,
+    AnchorBias, DocumentBuffer, DocumentIdentity, DocumentRevision, EditKind, EditTransaction,
+    FileIoError, FileRevision, InternalMigrationToken, LoadedDocument, RecoveryId,
+    SavePrecondition, Selection, SourceSpan, TextAnchor, TextEdit, Utf8Offset,
     load_utf8_file_blocking, read_file_revision_blocking,
 };
 use umark_preview::{
@@ -93,17 +98,23 @@ use crate::{
     image_import::{
         ImageImportAcceptance, ImageImportBatchJob, ImageImportBatchResult, ImageImportCoordinator,
         ImageImportObservedState, ImageImportOrigin, ImageImportTicket, ImageInsertionLane,
-        attachment_requests_from_clipboard, clipboard_contains_images, image_import_transaction,
+        TemporaryImageImportBatchJob, attachment_requests_from_clipboard,
+        clipboard_contains_images, image_import_transaction,
         is_image_path as is_attachment_image_path,
     },
     mode_switcher::{ModeSwitcherHandlers, ModeSwitcherState},
     outline_sidebar::{OutlineSidebarStatus, render_outline_row, render_workspace_outline_sidebar},
     preview_integration::{
         LocalImageLoadAcceptance, LocalImageLoadCoordinator, LocalImageLoadPreparation,
-        load_local_image_blocking, resolve_local_image_path_blocking,
+        load_local_image_blocking, load_temporary_image_blocking,
+        resolve_local_image_path_blocking, resolve_temporary_image_path_blocking,
     },
     read_only_document_surface::{DocumentSourceSurface, DocumentSourceSurfaceEvent},
-    settings::{AutosaveSelectionHandler, ThemeSelectionHandler, render_settings_content},
+    settings::{
+        AttachmentModeSelectionHandler, AutosaveSelectionHandler, LinkStyleSelectionHandler,
+        NameStrategySelectionHandler, SettingsHandlers, ThemeSelectionHandler,
+        render_settings_content,
+    },
     shell_layout::ShellLayout,
     shell_state::{AppShellState, ShellSurface, SystemAppearance, ThemePreference},
     source_editor_demo::{SourceEditorDemo, SourceEditorDevelopmentViewMode},
@@ -624,6 +635,19 @@ struct PreparedSaveAsTarget {
     precondition: SavePrecondition,
 }
 
+#[derive(Debug)]
+enum PendingAttachmentMigration {
+    Publishing {
+        document_identity: DocumentIdentity,
+        document_revision: DocumentRevision,
+        recovery_id: RecoveryId,
+    },
+    Saving {
+        token: InternalMigrationToken,
+        outcome: TemporaryAttachmentMigrationOutcome,
+    },
+}
+
 #[derive(Debug, Default)]
 struct SaveTargetRegistry {
     staged_by_session: HashMap<DocumentSessionId, PreparedSaveAsTarget>,
@@ -1058,6 +1082,7 @@ pub struct UmarkRoot {
     image_load_coordinator: Option<LocalImageLoadCoordinator>,
     image_import_coordinator: Option<ImageImportCoordinator>,
     attachment_policy: AttachmentPolicy,
+    temporary_attachments_root: Option<PathBuf>,
     image_import_naming_generation: u64,
     image_import_progress: HashMap<DocumentSessionId, (u64, usize)>,
     file_watch_service: Option<FileWatchService>,
@@ -1102,6 +1127,7 @@ pub struct UmarkRoot {
     pending_document_view_restores: HashMap<DocumentSessionId, PersistedDocumentViewState>,
     pending_recovery_document_view_restores: HashMap<RecoveryId, PersistedDocumentViewState>,
     pending_outline_heading_restores: HashMap<DocumentSessionId, Utf8Offset>,
+    attachment_directory_input: Entity<InputState>,
     rich_link_input: Entity<InputState>,
     pending_rich_link_edit: Option<PendingRichLinkEdit>,
     rich_link_error: Option<String>,
@@ -1116,10 +1142,12 @@ pub struct UmarkRoot {
     external_drop_completions:
         std::collections::BTreeMap<u64, (u64, u64, DroppedPathClassification)>,
     pending_close_batch: Option<PendingCloseBatch>,
+    confirmed_temporary_attachment_discards: HashSet<DocumentSessionId>,
     close_prompt_active: bool,
     close_save_waiting: Option<DocumentSessionId>,
     conflict_prompt_sessions: HashSet<DocumentSessionId>,
     save_targets: SaveTargetRegistry,
+    pending_attachment_migrations: HashMap<DocumentSessionId, PendingAttachmentMigration>,
     save_as_interaction_generation: u64,
     save_as_interaction: Option<SaveAsInteraction>,
     safe_termination_gate_state: SafeTerminationGateState,
@@ -1163,6 +1191,11 @@ impl UmarkRoot {
         });
         let rich_link_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("https://example.com"));
+        let attachment_directory_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("./assets/${document_stem}"));
+        attachment_directory_input.update(cx, |input, cx| {
+            input.set_value("./assets/${document_stem}", window, cx);
+        });
         #[cfg(debug_assertions)]
         let rich_demo_document = cx.new(|_| DocumentBuffer::from_text(RICH_EDITOR_DEMO_TEXT));
         #[cfg(debug_assertions)]
@@ -1192,6 +1225,16 @@ impl UmarkRoot {
                     cx.notify();
                 }
                 InputEvent::PressEnter { .. } | InputEvent::Focus | InputEvent::Blur => {}
+            },
+        );
+        let attachment_directory_subscription = cx.subscribe_in(
+            &attachment_directory_input,
+            window,
+            |this, input, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let value = input.read(cx).value().to_string();
+                    this.set_attachment_directory_template(value, cx);
+                }
             },
         );
 
@@ -1250,6 +1293,7 @@ impl UmarkRoot {
                 }
             },
             attachment_policy: AttachmentPolicy::default(),
+            temporary_attachments_root: None,
             image_import_naming_generation: 0,
             image_import_progress: HashMap::new(),
             file_watch_service: None,
@@ -1295,6 +1339,7 @@ impl UmarkRoot {
             pending_document_view_restores: HashMap::new(),
             pending_recovery_document_view_restores: HashMap::new(),
             pending_outline_heading_restores: HashMap::new(),
+            attachment_directory_input,
             rich_link_input,
             pending_rich_link_edit: None,
             rich_link_error: None,
@@ -1308,10 +1353,12 @@ impl UmarkRoot {
             external_drop_epoch: 0,
             external_drop_completions: std::collections::BTreeMap::new(),
             pending_close_batch: None,
+            confirmed_temporary_attachment_discards: HashSet::new(),
             close_prompt_active: false,
             close_save_waiting: None,
             conflict_prompt_sessions: HashSet::new(),
             save_targets: SaveTargetRegistry::default(),
+            pending_attachment_migrations: HashMap::new(),
             save_as_interaction_generation: 0,
             save_as_interaction: None,
             safe_termination_gate_state: SafeTerminationGateState::StartupPending,
@@ -1332,6 +1379,7 @@ impl UmarkRoot {
                 appearance_subscription,
                 activation_subscription,
                 rich_link_subscription,
+                attachment_directory_subscription,
             ],
         }
     }
@@ -1405,6 +1453,34 @@ impl UmarkRoot {
             Err(error) => {
                 self.record_shell_error(error.to_string(), cx);
                 Err(error)
+            }
+        }
+    }
+
+    /// Configures the immutable Application Support root for Untitled assets.
+    /// Directory creation remains in background import work.
+    pub fn configure_temporary_attachments_directory(
+        &mut self,
+        directory: PathBuf,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        if !directory.is_absolute() {
+            let error = String::from("Temporary attachments directory must be an absolute path");
+            self.record_shell_error(error.clone(), cx);
+            return Err(error);
+        }
+        match self.temporary_attachments_root.as_ref() {
+            Some(configured) if configured == &directory => Ok(()),
+            Some(_) => {
+                let error = String::from(
+                    "Temporary attachments directory cannot change after shell configuration",
+                );
+                self.record_shell_error(error.clone(), cx);
+                Err(error)
+            }
+            None => {
+                self.temporary_attachments_root = Some(directory);
+                Ok(())
             }
         }
     }
@@ -2443,6 +2519,8 @@ impl UmarkRoot {
                 || self.close_save_waiting.is_some()
                 || !self.conflict_prompt_sessions.is_empty()
                 || self.save_as_interaction.is_some()
+                || !self.image_import_progress.is_empty()
+                || !self.pending_attachment_migrations.is_empty()
                 || self.file_operation_active,
         })
     }
@@ -2526,6 +2604,7 @@ impl UmarkRoot {
         }
         let generation = self.durability.next_termination_generation()?;
         let mut targets = Vec::new();
+        let mut temporary_cleanup_jobs = Vec::new();
         let ready_ids = self
             .tabs
             .tabs()
@@ -2605,6 +2684,56 @@ impl UmarkRoot {
                     targets.push((session_id, expected_revision));
                 }
                 NativeTerminationRecoveryIntent::Discard => {
+                    let temporary_recovery_id =
+                        self.sessions.get(&session_id).and_then(|ui_session| {
+                            match &ui_session.load_state {
+                                DocumentLoadState::Ready { session, .. }
+                                    if session.is_untitled()
+                                        && session
+                                            .document()
+                                            .read(cx)
+                                            .materialize_text()
+                                            .contains(
+                                                umark_assets::TEMPORARY_ATTACHMENT_URI_PREFIX,
+                                            ) =>
+                                {
+                                    Some(session.recovery_id())
+                                }
+                                DocumentLoadState::Ready { .. }
+                                | DocumentLoadState::Loading(_)
+                                | DocumentLoadState::Failed { .. } => None,
+                            }
+                        });
+                    if let Some(recovery_id) = temporary_recovery_id {
+                        let root = self.temporary_attachments_root.clone().ok_or_else(|| {
+                            TerminationRecoveryError::SnapshotFailed {
+                                session_id,
+                                message: String::from(
+                                    "temporary attachment root is unavailable for explicit discard",
+                                ),
+                            }
+                        })?;
+                        let temporary_session_id =
+                            TemporaryAttachmentSessionId::try_new(recovery_id.to_hex()).map_err(
+                                |error| TerminationRecoveryError::SnapshotFailed {
+                                    session_id,
+                                    message: error.to_string(),
+                                },
+                            )?;
+                        temporary_cleanup_jobs.push(cx.background_executor().spawn(async move {
+                            match umark_assets::TemporaryAttachmentSessionDirectory::open_blocking(
+                                &root,
+                                temporary_session_id,
+                            ) {
+                                Ok(directory) => directory.cleanup_blocking(),
+                                Err(umark_assets::AttachmentError::Io {
+                                    kind: std::io::ErrorKind::NotFound,
+                                    ..
+                                }) => Ok(()),
+                                Err(error) => Err(error),
+                            }
+                        }));
+                    }
                     let preparation = self
                         .durability
                         .prepare_recovery_cleanup(session_id)
@@ -2643,7 +2772,7 @@ impl UmarkRoot {
             targets.push((session_id, None));
         }
 
-        if targets.is_empty() {
+        if targets.is_empty() && temporary_cleanup_jobs.is_empty() {
             return Ok(Task::ready(Ok(NativeTerminationRecoveryOutcome {
                 intent,
                 processed: 0,
@@ -2652,6 +2781,22 @@ impl UmarkRoot {
         }
         let processed = targets.len();
         Ok(cx.spawn_in(window, async move |this, cx| {
+            for cleanup in temporary_cleanup_jobs {
+                cleanup
+                    .await
+                    .map_err(|error| TerminationRecoveryError::WorkerFailed {
+                        message: format!(
+                            "explicit Untitled attachment discard cleanup failed: {error}"
+                        ),
+                    })?;
+            }
+            if targets.is_empty() {
+                return Ok(NativeTerminationRecoveryOutcome {
+                    intent,
+                    processed,
+                    retained: 0,
+                });
+            }
             let deadline = Instant::now() + Duration::from_secs(10);
             loop {
                 let poll = this
@@ -3031,6 +3176,7 @@ impl UmarkRoot {
         PersistedApplicationStateV4 {
             shell: self.state.ui_preferences(),
             autosave: self.autosave_preferences,
+            attachment_policy: self.attachment_policy.clone(),
             workspace: WorkspaceRestoreStateV1 {
                 root: self
                     .workspace_ui
@@ -3217,6 +3363,13 @@ impl UmarkRoot {
             }
         }
         self.pending_restore_state = Some(state.clone());
+        self.attachment_policy = state.attachment_policy.clone();
+        let restored_directory_template = state.attachment_policy.directory_template.clone();
+        self.attachment_directory_input.update(cx, |input, cx| {
+            if input.value() != restored_directory_template {
+                input.set_value(&restored_directory_template, window, cx);
+            }
+        });
         cx.emit(UmarkShellEvent::RestorePrepared);
         if restore_tabs_truncated {
             self.record_shell_error(
@@ -3652,12 +3805,14 @@ impl UmarkRoot {
                         (
                             this.state.theme_preference,
                             this.autosave_preferences,
+                            this.attachment_policy.clone(),
+                            this.attachment_directory_input.clone(),
                             ShellPalette::from_theme(&this.state.resolved_theme),
                         )
                     });
 
                     match settings {
-                        Ok((preference, autosave, palette)) => {
+                        Ok((preference, autosave, attachment_policy, directory_input, palette)) => {
                             let theme_shell = content_shell.clone();
                             let on_select: ThemeSelectionHandler =
                                 Rc::new(move |preference, window, cx| {
@@ -3676,12 +3831,46 @@ impl UmarkRoot {
                                         });
                                     }
                                 });
+                            let mode_shell = content_shell.clone();
+                            let on_attachment_mode_select: AttachmentModeSelectionHandler =
+                                Rc::new(move |mode, _, cx| {
+                                    if let Some(shell) = mode_shell.upgrade() {
+                                        shell.update(cx, |this, cx| {
+                                            this.set_attachment_mode(mode, cx);
+                                        });
+                                    }
+                                });
+                            let link_shell = content_shell.clone();
+                            let on_link_style_select: LinkStyleSelectionHandler =
+                                Rc::new(move |style, _, cx| {
+                                    if let Some(shell) = link_shell.upgrade() {
+                                        shell.update(cx, |this, cx| {
+                                            this.set_attachment_link_style(style, cx);
+                                        });
+                                    }
+                                });
+                            let naming_shell = content_shell.clone();
+                            let on_name_strategy_select: NameStrategySelectionHandler =
+                                Rc::new(move |strategy, _, cx| {
+                                    if let Some(shell) = naming_shell.upgrade() {
+                                        shell.update(cx, |this, cx| {
+                                            this.set_attachment_name_strategy(strategy, cx);
+                                        });
+                                    }
+                                });
                             content.child(render_settings_content(
                                 preference,
                                 autosave,
+                                attachment_policy,
+                                directory_input,
                                 &palette,
-                                on_select,
-                                on_autosave_select,
+                                SettingsHandlers {
+                                    theme: on_select,
+                                    autosave: on_autosave_select,
+                                    attachment_mode: on_attachment_mode_select,
+                                    link_style: on_link_style_select,
+                                    name_strategy: on_name_strategy_select,
+                                },
                             ))
                         }
                         Err(error) => {
@@ -3761,6 +3950,60 @@ impl UmarkRoot {
             return;
         }
         self.mark_autosave_preferences_changed(cx);
+        cx.notify();
+    }
+
+    fn set_attachment_mode(&mut self, mode: AttachmentMode, cx: &mut Context<Self>) {
+        if self.attachment_policy.mode == mode {
+            return;
+        }
+        let mut policy = self.attachment_policy.clone();
+        policy.mode = mode;
+        self.apply_attachment_policy(policy, cx);
+    }
+
+    fn set_attachment_link_style(&mut self, link_style: LinkStyle, cx: &mut Context<Self>) {
+        if self.attachment_policy.link_style == link_style {
+            return;
+        }
+        let mut policy = self.attachment_policy.clone();
+        policy.link_style = link_style;
+        self.apply_attachment_policy(policy, cx);
+    }
+
+    fn set_attachment_name_strategy(
+        &mut self,
+        name_strategy: NameStrategy,
+        cx: &mut Context<Self>,
+    ) {
+        if self.attachment_policy.name_strategy == name_strategy {
+            return;
+        }
+        let mut policy = self.attachment_policy.clone();
+        policy.name_strategy = name_strategy;
+        self.apply_attachment_policy(policy, cx);
+    }
+
+    fn set_attachment_directory_template(
+        &mut self,
+        directory_template: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.attachment_policy.directory_template == directory_template {
+            return;
+        }
+        let mut policy = self.attachment_policy.clone();
+        policy.directory_template = directory_template;
+        self.apply_attachment_policy(policy, cx);
+    }
+
+    fn apply_attachment_policy(&mut self, policy: AttachmentPolicy, cx: &mut Context<Self>) {
+        if let Err(error) = policy.validate() {
+            self.record_shell_error(format!("Attachment settings were rejected: {error}"), cx);
+            return;
+        }
+        self.attachment_policy = policy;
+        self.emit_persistence_changed(cx);
         cx.notify();
     }
 
@@ -6695,41 +6938,60 @@ impl UmarkRoot {
         ticket: umark_rich_editor::ImageResourceTicket,
         cx: &mut Context<Self>,
     ) {
-        let Some((document_path, rich_editor)) =
-            self.sessions.get(&session_id).and_then(|session| {
-                let document_path = session.descriptor.canonical_path()?.to_path_buf();
-                match &session.load_state {
-                    DocumentLoadState::Ready { session, .. } => {
-                        Some((document_path, session.rich_editor().clone()))
-                    }
-                    DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
-                }
+        let destination = ticket.request().descriptor.destination.as_str().to_owned();
+        let Some((document_path, recovery_id, rich_editor)) = self
+            .sessions
+            .get(&session_id)
+            .and_then(|session| match &session.load_state {
+                DocumentLoadState::Ready { session, .. } => Some((
+                    session.persistence().target().map(Path::to_path_buf),
+                    session.recovery_id(),
+                    session.rich_editor().clone(),
+                )),
+                DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
             })
         else {
-            let rich_editor =
-                self.sessions
-                    .get(&session_id)
-                    .and_then(|session| match &session.load_state {
-                        DocumentLoadState::Ready { session, .. } => {
-                            Some(session.rich_editor().clone())
-                        }
-                        DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
-                    });
-            if let Some(rich_editor) = rich_editor {
+            return;
+        };
+        let temporary = destination.starts_with(umark_assets::TEMPORARY_ATTACHMENT_URI_PREFIX);
+        if temporary {
+            let expected = TemporaryAttachmentSessionId::try_new(recovery_id.to_hex());
+            let observed = parse_temporary_uri(&destination).map(|(session, _)| session);
+            if !matches!((expected, observed), (Ok(expected), Ok(observed)) if expected == observed)
+            {
                 let _ = rich_editor.update(cx, |editor, cx| {
                     editor.accept_image_failed(
                         &ticket,
-                        "Relative images require a file-backed document directory.",
+                        "Temporary image does not belong to this Recovery session.",
                         cx,
                     )
                 });
+                return;
             }
+        } else if document_path.is_none() {
+            let _ = rich_editor.update(cx, |editor, cx| {
+                editor.accept_image_failed(
+                    &ticket,
+                    "Relative images require a file-backed document directory.",
+                    cx,
+                )
+            });
             return;
-        };
-        let destination = ticket.request().descriptor.destination.as_str().to_owned();
-        let task = cx
-            .background_executor()
-            .spawn(async move { load_local_image_blocking(&document_path, &destination) });
+        }
+        let temporary_root = self.temporary_attachments_root.clone();
+        let task = cx.background_executor().spawn(async move {
+            if temporary {
+                let root = temporary_root.ok_or(
+                    crate::preview_integration::LocalImageLoadError::MissingDocumentDirectory,
+                )?;
+                load_temporary_image_blocking(&root, &destination)
+            } else {
+                let document_path = document_path.as_deref().ok_or(
+                    crate::preview_integration::LocalImageLoadError::MissingDocumentDirectory,
+                )?;
+                load_local_image_blocking(document_path, &destination)
+            }
+        });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             if let Err(error) = this.update(cx, move |this, cx| {
@@ -7163,7 +7425,9 @@ impl UmarkRoot {
     ) {
         let Some(document_path) = self.image_import_document_path(session_id, cx) else {
             self.record_shell_notice(
-                String::from("Save the Untitled document before importing image attachments."),
+                String::from(
+                    "Image attachments are unavailable because this session has no safe storage identity.",
+                ),
                 cx,
             );
             return;
@@ -7197,22 +7461,25 @@ impl UmarkRoot {
         session_id: DocumentSessionId,
         _cx: &Context<Self>,
     ) -> Option<PathBuf> {
-        self.sessions
-            .get(&session_id)
-            .and_then(|session| match &session.load_state {
-                DocumentLoadState::Ready { session, .. } => {
-                    session.persistence().target().map(Path::to_path_buf)
-                }
-                DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
-            })
-            .filter(|path| {
-                self.tabs
-                    .descriptor(session_id)
-                    .and_then(|descriptor| descriptor.canonical_path())
-                    == Some(path.as_path())
-                    && !path.as_os_str().is_empty()
-                    && path.is_absolute()
-            })
+        let session = self.sessions.get(&session_id)?;
+        let ready = match &session.load_state {
+            DocumentLoadState::Ready { session, .. } => session.as_ref(),
+            DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => return None,
+        };
+        if let Some(path) = ready.persistence().target() {
+            return (self
+                .tabs
+                .descriptor(session_id)
+                .and_then(|descriptor| descriptor.canonical_path())
+                == Some(path)
+                && !path.as_os_str().is_empty()
+                && path.is_absolute())
+            .then(|| path.to_path_buf());
+        }
+        let root = self.temporary_attachments_root.as_ref()?;
+        let session_id =
+            TemporaryAttachmentSessionId::try_new(ready.recovery_id().to_hex()).ok()?;
+        Some(root.join(session_id.as_str()).join("Untitled.md"))
     }
 
     fn start_image_import_batch(
@@ -7233,9 +7500,11 @@ impl UmarkRoot {
             );
             return;
         }
+        let temporary_root = self.temporary_attachments_root.clone();
         let Some((
             ready_generation,
             canonical_path,
+            temporary_session_id,
             document_identity,
             document_revision,
             selection,
@@ -7272,7 +7541,19 @@ impl UmarkRoot {
             {
                 return None;
             }
-            let canonical_path = session.persistence().target()?.to_path_buf();
+            let (canonical_path, temporary_session_id) = if let Some(path) =
+                session.persistence().target()
+            {
+                (path.to_path_buf(), None)
+            } else {
+                let root = temporary_root.as_ref()?;
+                let temporary_session_id =
+                    TemporaryAttachmentSessionId::try_new(session.recovery_id().to_hex()).ok()?;
+                (
+                    root.join(temporary_session_id.as_str()).join("Untitled.md"),
+                    Some(temporary_session_id),
+                )
+            };
             let snapshot = session.document().read(cx).snapshot();
             let selection = match lane {
                 ImageInsertionLane::Rich => session.rich_editor().read(cx).selection(),
@@ -7281,6 +7562,7 @@ impl UmarkRoot {
             Some((
                 generation,
                 canonical_path,
+                temporary_session_id,
                 snapshot.document_identity().clone(),
                 snapshot.revision(),
                 selection,
@@ -7343,9 +7625,24 @@ impl UmarkRoot {
         self.last_shell_notice = None;
         cx.notify();
         let policy = self.attachment_policy.clone();
-        let task = cx
-            .background_executor()
-            .spawn(async move { ImageImportBatchJob::new(requests, policy).run_blocking() });
+        let task = cx.background_executor().spawn(async move {
+            if let Some(temporary_session_id) = temporary_session_id {
+                match temporary_root {
+                    Some(root) => TemporaryImageImportBatchJob::new(
+                        requests,
+                        root,
+                        temporary_session_id,
+                        policy,
+                    )
+                    .run_blocking(),
+                    None => unreachable!(
+                        "temporary import identity cannot exist without its configured root"
+                    ),
+                }
+            } else {
+                ImageImportBatchJob::new(requests, policy).run_blocking()
+            }
+        });
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             if let Err(error) = this.update_in(cx, |this, window, cx| {
@@ -7380,9 +7677,18 @@ impl UmarkRoot {
             ImageInsertionLane::Rich => session.rich_editor().read(cx).selection(),
             ImageInsertionLane::Source => session.source_editor().read(cx).selection(),
         };
+        let canonical_path = session.persistence().target().map_or_else(
+            || {
+                let root = self.temporary_attachments_root.as_ref()?;
+                let temporary_session_id =
+                    TemporaryAttachmentSessionId::try_new(session.recovery_id().to_hex()).ok()?;
+                Some(root.join(temporary_session_id.as_str()).join("Untitled.md"))
+            },
+            |path| Some(path.to_path_buf()),
+        )?;
         Some(ImageImportObservedState {
             ready_generation: generation,
-            canonical_path: session.persistence().target()?.to_path_buf(),
+            canonical_path,
             document_identity: snapshot.document_identity().clone(),
             document_revision: snapshot.revision(),
             selection,
@@ -7941,11 +8247,37 @@ impl UmarkRoot {
                 node_id,
                 destination,
             } => {
-                let Some(document_path) = self
-                    .sessions
-                    .get(&session_id)
-                    .and_then(|session| session.descriptor.canonical_path().map(Path::to_path_buf))
+                let Some((document_path, recovery_id)) =
+                    self.sessions
+                        .get(&session_id)
+                        .and_then(|session| match &session.load_state {
+                            DocumentLoadState::Ready { session, .. } => Some((
+                                session.persistence().target().map(Path::to_path_buf),
+                                session.recovery_id(),
+                            )),
+                            DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => {
+                                None
+                            }
+                        })
                 else {
+                    return;
+                };
+                let temporary =
+                    destination.starts_with(umark_assets::TEMPORARY_ATTACHMENT_URI_PREFIX);
+                if temporary {
+                    let expected = TemporaryAttachmentSessionId::try_new(recovery_id.to_hex());
+                    let observed = parse_temporary_uri(&destination).map(|(session, _)| session);
+                    if !matches!((expected, observed), (Ok(expected), Ok(observed)) if expected == observed)
+                    {
+                        self.record_shell_error(
+                            String::from(
+                                "Preview temporary image belongs to another Recovery session.",
+                            ),
+                            cx,
+                        );
+                        return;
+                    }
+                } else if document_path.is_none() {
                     self.record_shell_notice(
                         String::from(
                             "Relative Preview resources are unavailable until this Untitled document is saved.",
@@ -7953,7 +8285,7 @@ impl UmarkRoot {
                         cx,
                     );
                     return;
-                };
+                }
                 let Some(coordinator) = self.image_load_coordinator.as_mut() else {
                     self.record_shell_error(
                         String::from("Local image coordinator is unavailable."),
@@ -7972,9 +8304,20 @@ impl UmarkRoot {
                         return;
                     }
                 };
-                let task = cx
-                    .background_executor()
-                    .spawn(async move { load_local_image_blocking(&document_path, &destination) });
+                let temporary_root = self.temporary_attachments_root.clone();
+                let task = cx.background_executor().spawn(async move {
+                    if temporary {
+                        let root = temporary_root.ok_or(
+                            crate::preview_integration::LocalImageLoadError::MissingDocumentDirectory,
+                        )?;
+                        load_temporary_image_blocking(&root, &destination)
+                    } else {
+                        let document_path = document_path.as_deref().ok_or(
+                            crate::preview_integration::LocalImageLoadError::MissingDocumentDirectory,
+                        )?;
+                        load_local_image_blocking(document_path, &destination)
+                    }
+                });
                 cx.spawn(async move |this, cx| {
                     let result = task.await;
                     if let Err(error) = this.update(cx, move |this, cx| {
@@ -8084,27 +8427,74 @@ impl UmarkRoot {
         destination: String,
         cx: &mut Context<Self>,
     ) {
-        let Some(document_path) = self.sessions.get(&session_id).and_then(|session| {
-            (session.preview_generation() == generation)
-                .then(|| session.descriptor.canonical_path().map(Path::to_path_buf))
-                .flatten()
-        }) else {
+        let Some((document_path, recovery_id)) =
+            self.sessions.get(&session_id).and_then(|session| {
+                if session.preview_generation() != generation {
+                    return None;
+                }
+                match &session.load_state {
+                    DocumentLoadState::Ready { session, .. } => Some((
+                        session.persistence().target().map(Path::to_path_buf),
+                        session.recovery_id(),
+                    )),
+                    DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+                }
+            })
+        else {
             self.record_shell_error(
                 String::from("The Preview image source document is no longer current."),
                 cx,
             );
             return;
         };
+        let temporary = destination.starts_with(umark_assets::TEMPORARY_ATTACHMENT_URI_PREFIX);
+        if temporary {
+            let expected = TemporaryAttachmentSessionId::try_new(recovery_id.to_hex());
+            let observed = parse_temporary_uri(&destination).map(|(session, _)| session);
+            if !matches!((expected, observed), (Ok(expected), Ok(observed)) if expected == observed)
+            {
+                self.record_shell_error(
+                    String::from(
+                        "Preview temporary image reveal belongs to another Recovery session.",
+                    ),
+                    cx,
+                );
+                return;
+            }
+        } else if document_path.is_none() {
+            self.record_shell_error(
+                String::from("Relative Preview image has no file-backed document directory."),
+                cx,
+            );
+            return;
+        }
         let request_document_path = document_path.clone();
+        let temporary_root = self.temporary_attachments_root.clone();
         let task = cx.background_executor().spawn(async move {
-            resolve_local_image_path_blocking(&request_document_path, &destination)
+            if temporary {
+                let root = temporary_root.ok_or(
+                    crate::preview_integration::LocalImageLoadError::MissingDocumentDirectory,
+                )?;
+                resolve_temporary_image_path_blocking(&root, &destination)
+            } else {
+                let document_path = request_document_path.as_deref().ok_or(
+                    crate::preview_integration::LocalImageLoadError::MissingDocumentDirectory,
+                )?;
+                resolve_local_image_path_blocking(document_path, &destination)
+            }
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             if let Err(error) = this.update(cx, move |this, cx| {
                 let request_is_current = this.sessions.get(&session_id).is_some_and(|session| {
                     session.preview_generation() == generation
-                        && session.descriptor.canonical_path() == Some(document_path.as_path())
+                        && match &session.load_state {
+                            DocumentLoadState::Ready { session, .. } => {
+                                session.recovery_id() == recovery_id
+                                    && session.persistence().target() == document_path.as_deref()
+                            }
+                            DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => false,
+                        }
                 });
                 if !request_is_current {
                     eprintln!(
@@ -8112,7 +8502,9 @@ impl UmarkRoot {
                         session_id.get(),
                         generation.get(),
                         node_id,
-                        document_path.display()
+                        document_path
+                            .as_deref()
+                            .map_or_else(|| "Untitled".to_owned(), |path| path.display().to_string())
                     );
                     return;
                 }
@@ -8956,13 +9348,37 @@ impl UmarkRoot {
                     );
                     false
                 } else {
-                    self.start_document_save(
-                        ticket.session_id,
-                        Some(target),
-                        DocumentSaveOrigin::SaveAsInteraction(ticket),
-                        window,
-                        cx,
-                    )
+                    let requires_attachment_migration =
+                        self.sessions
+                            .get(&ticket.session_id)
+                            .is_some_and(|ui_session| match &ui_session.load_state {
+                                DocumentLoadState::Ready { session, .. } => {
+                                    session.is_untitled()
+                                        && session
+                                            .document()
+                                            .read(cx)
+                                            .materialize_text()
+                                            .contains(umark_assets::TEMPORARY_ATTACHMENT_URI_PREFIX)
+                                }
+                                DocumentLoadState::Loading(_)
+                                | DocumentLoadState::Failed { .. } => false,
+                            });
+                    if requires_attachment_migration {
+                        self.start_temporary_attachment_migration(
+                            ticket.session_id,
+                            target,
+                            window,
+                            cx,
+                        )
+                    } else {
+                        self.start_document_save(
+                            ticket.session_id,
+                            Some(target),
+                            DocumentSaveOrigin::SaveAsInteraction(ticket),
+                            window,
+                            cx,
+                        )
+                    }
                 }
             }
             Err(message) => {
@@ -8979,6 +9395,397 @@ impl UmarkRoot {
             self.advance_deferred_conflict_queue(window, cx);
         }
         cx.notify();
+    }
+
+    fn start_temporary_attachment_migration(
+        &mut self,
+        id: DocumentSessionId,
+        target: PreparedSaveAsTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.pending_attachment_migrations.contains_key(&id) {
+            self.record_shell_notice(
+                String::from("Temporary attachment migration is already running."),
+                cx,
+            );
+            return false;
+        }
+        let Some(root) = self.temporary_attachments_root.clone() else {
+            self.record_shell_error(
+                String::from("Temporary attachment storage is not configured."),
+                cx,
+            );
+            return false;
+        };
+        let Some((snapshot, recovery_id)) =
+            self.sessions
+                .get(&id)
+                .and_then(|ui_session| match &ui_session.load_state {
+                    DocumentLoadState::Ready { session, .. }
+                        if session.is_untitled()
+                            && !session.persistence().has_pending_save_work()
+                            && session.document().read(cx).composition().is_none() =>
+                    {
+                        Some((
+                            session.document().read(cx).snapshot(),
+                            session.recovery_id(),
+                        ))
+                    }
+                    DocumentLoadState::Ready { .. }
+                    | DocumentLoadState::Loading(_)
+                    | DocumentLoadState::Failed { .. } => None,
+                })
+        else {
+            self.record_shell_error(
+                String::from(
+                    "Temporary attachments can migrate only from an idle committed Untitled document.",
+                ),
+                cx,
+            );
+            return false;
+        };
+        if let Err(existing) = self.save_targets.reserve(id, target.clone()) {
+            self.record_shell_error(
+                format!(
+                    "Save target reservation raced with document session {}.",
+                    existing.get()
+                ),
+                cx,
+            );
+            return false;
+        }
+        let temporary_session_id = match TemporaryAttachmentSessionId::try_new(recovery_id.to_hex())
+        {
+            Ok(session_id) => session_id,
+            Err(error) => {
+                self.release_save_target_reservation(id);
+                self.record_shell_error(
+                    format!("Temporary attachment session identity is invalid: {error}"),
+                    cx,
+                );
+                return false;
+            }
+        };
+        let document_identity = snapshot.document_identity().clone();
+        let document_revision = snapshot.revision();
+        let markdown = snapshot.materialize_text();
+        let job = TemporaryAttachmentMigrationJob::new(
+            root,
+            temporary_session_id,
+            target.canonical_path,
+            markdown,
+            self.attachment_policy.clone(),
+        );
+        self.pending_attachment_migrations.insert(
+            id,
+            PendingAttachmentMigration::Publishing {
+                document_identity,
+                document_revision,
+                recovery_id,
+            },
+        );
+        self.last_shell_error = None;
+        self.last_shell_notice = Some(String::from("Migrating temporary image attachments…"));
+        cx.notify();
+        let task = cx
+            .background_executor()
+            .spawn(async move { job.run_blocking() });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            if let Err(error) = this.update_in(cx, |this, window, cx| {
+                this.accept_temporary_attachment_publication(id, result, window, cx);
+            }) {
+                eprintln!("Umark temporary attachment publication lost its window: {error}");
+            }
+        })
+        .detach();
+        true
+    }
+
+    fn accept_temporary_attachment_publication(
+        &mut self,
+        id: DocumentSessionId,
+        result: Result<
+            TemporaryAttachmentMigrationOutcome,
+            umark_assets::TemporaryAttachmentMigrationError,
+        >,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let pending = self.pending_attachment_migrations.remove(&id);
+        let Some(PendingAttachmentMigration::Publishing {
+            document_identity,
+            document_revision,
+            recovery_id,
+        }) = pending
+        else {
+            if let Ok(outcome) = result {
+                self.cleanup_temporary_attachment_migration(
+                    outcome,
+                    "stale publication",
+                    window,
+                    cx,
+                );
+            }
+            return;
+        };
+        let outcome = match result {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                self.release_save_target_reservation(id);
+                self.record_shell_error(
+                    format!(
+                        "Temporary attachment migration failed before document mutation: {error}"
+                    ),
+                    cx,
+                );
+                return;
+            }
+        };
+        let current = self.sessions.get(&id).and_then(|ui_session| {
+            let session = match &ui_session.load_state {
+                DocumentLoadState::Ready { session, .. } => session,
+                DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => return None,
+            };
+            let snapshot = session.document().read(cx).snapshot();
+            let selection = match ui_session.view_mode() {
+                DocumentViewMode::Edit => session.rich_editor().read(cx).selection(),
+                DocumentViewMode::Split | DocumentViewMode::Preview => {
+                    session.source_editor().read(cx).selection()
+                }
+            };
+            Some((
+                session.is_untitled(),
+                session.recovery_id(),
+                snapshot.document_identity().clone(),
+                snapshot.revision(),
+                selection,
+                session.document().clone(),
+                session.source_editor().clone(),
+                session.rich_editor().clone(),
+            ))
+        });
+        let Some((
+            true,
+            observed_recovery_id,
+            observed_identity,
+            observed_revision,
+            selection,
+            document,
+            source_editor,
+            rich_editor,
+        )) = current
+        else {
+            self.release_save_target_reservation(id);
+            self.cleanup_temporary_attachment_migration(
+                outcome,
+                "closed or retargeted document",
+                window,
+                cx,
+            );
+            return;
+        };
+        if observed_recovery_id != recovery_id
+            || observed_identity != document_identity
+            || observed_revision != document_revision
+        {
+            self.release_save_target_reservation(id);
+            self.cleanup_temporary_attachment_migration(
+                outcome,
+                "document changed while files were publishing",
+                window,
+                cx,
+            );
+            self.record_shell_notice(
+                String::from(
+                    "Save As was cancelled safely because the document changed during attachment migration. Save again to retry.",
+                ),
+                cx,
+            );
+            return;
+        }
+        let transaction = match temporary_attachment_migration_transaction(
+            outcome.replacements(),
+            selection,
+            document_revision,
+        ) {
+            Ok(transaction) => transaction,
+            Err(error) => {
+                self.release_save_target_reservation(id);
+                self.cleanup_temporary_attachment_migration(
+                    outcome,
+                    "invalid URI replacement transaction",
+                    window,
+                    cx,
+                );
+                self.record_shell_error(error, cx);
+                return;
+            }
+        };
+        let selection_after = transaction.selection_after();
+        let (token, _) = match document.update(cx, |document, _| {
+            document.begin_internal_migration(transaction)
+        }) {
+            Ok(result) => result,
+            Err(error) => {
+                self.release_save_target_reservation(id);
+                self.cleanup_temporary_attachment_migration(
+                    outcome,
+                    "document transaction failure",
+                    window,
+                    cx,
+                );
+                self.record_shell_error(
+                    format!("Attachment link replacement failed atomically: {error}"),
+                    cx,
+                );
+                return;
+            }
+        };
+        source_editor.update(cx, |editor, cx| {
+            editor.sync_with_external_revision(cx);
+            editor.set_selection(selection_after, cx);
+        });
+        if let Err(error) = rich_editor.update(cx, |editor, cx| {
+            editor.sync_with_external_revision(cx);
+            editor.set_selection(selection_after, cx)
+        }) {
+            let _ = document.update(cx, |document, _| {
+                document.rollback_internal_migration(&token)
+            });
+            self.release_save_target_reservation(id);
+            self.cleanup_temporary_attachment_migration(
+                outcome,
+                "editor reconciliation failure",
+                window,
+                cx,
+            );
+            self.record_shell_error(
+                format!("Attachment migration editor reconciliation failed: {error}"),
+                cx,
+            );
+            return;
+        }
+        let save_pair = document.update(cx, |document, _| document.snapshot_for_save());
+        let (snapshot, save_point) = match save_pair {
+            Ok(pair) => pair,
+            Err(error) => {
+                let _ = document.update(cx, |document, _| {
+                    document.rollback_internal_migration(&token)
+                });
+                self.release_save_target_reservation(id);
+                self.cleanup_temporary_attachment_migration(
+                    outcome,
+                    "save candidate failure",
+                    window,
+                    cx,
+                );
+                self.record_shell_error(
+                    format!("Migrated save candidate could not be captured: {error}"),
+                    cx,
+                );
+                return;
+            }
+        };
+        let Some(target) = self.save_targets.staged(id) else {
+            let _ = document.update(cx, |document, _| {
+                document.rollback_internal_migration(&token)
+            });
+            self.cleanup_temporary_attachment_migration(
+                outcome,
+                "lost save target reservation",
+                window,
+                cx,
+            );
+            self.record_shell_error(
+                String::from("Attachment migration lost its Save As target."),
+                cx,
+            );
+            return;
+        };
+        let preparation =
+            self.sessions
+                .get_mut(&id)
+                .and_then(|ui_session| match &mut ui_session.load_state {
+                    DocumentLoadState::Ready { session, .. } => {
+                        Some(session.persistence_mut().prepare_save_to(
+                            snapshot,
+                            save_point,
+                            target.canonical_path,
+                            target.precondition,
+                        ))
+                    }
+                    DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+                });
+        match preparation {
+            Some(Ok(SavePreparation::Spawn(job))) => {
+                self.pending_attachment_migrations
+                    .insert(id, PendingAttachmentMigration::Saving { token, outcome });
+                Self::emit_document_persistence_changed(id, cx);
+                self.spawn_save_job(job, window, cx);
+                self.synchronize_window_document_state(window, cx);
+                cx.notify();
+            }
+            Some(Ok(SavePreparation::PendingLatest { .. })) | Some(Err(_)) | None => {
+                let _ = document.update(cx, |document, _| {
+                    document.rollback_internal_migration(&token)
+                });
+                self.release_save_target_reservation(id);
+                self.cleanup_temporary_attachment_migration(
+                    outcome,
+                    "save preparation failure",
+                    window,
+                    cx,
+                );
+                let detail = match preparation {
+                    Some(Err(error)) => error.to_string(),
+                    Some(Ok(SavePreparation::PendingLatest { .. })) => {
+                        String::from("unexpected pending save candidate")
+                    }
+                    Some(Ok(SavePreparation::Spawn(_))) => unreachable!(),
+                    None => String::from("document became unavailable"),
+                };
+                self.record_shell_error(
+                    format!("Attachment migration save could not be prepared: {detail}"),
+                    cx,
+                );
+            }
+        }
+    }
+
+    fn cleanup_temporary_attachment_migration(
+        &mut self,
+        mut outcome: TemporaryAttachmentMigrationOutcome,
+        reason: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let task = cx
+            .background_executor()
+            .spawn(async move { outcome.cleanup_final_publications_blocking() });
+        cx.spawn_in(window, async move |this, cx| {
+            let orphans = task.await;
+            if orphans.is_empty() {
+                return;
+            }
+            if let Err(error) = this.update_in(cx, |this, _, cx| {
+                this.record_shell_error(
+                    format!(
+                        "Attachment migration cleanup after {reason} left orphan diagnostics: {}",
+                        orphans
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>()
+                            .join("; ")
+                    ),
+                    cx,
+                );
+            }) {
+                eprintln!("Umark attachment migration cleanup lost its window: {error}");
+            }
+        })
+        .detach();
     }
 
     fn start_document_save(
@@ -9268,7 +10075,115 @@ impl UmarkRoot {
         }
         let completion_error = completion.error();
 
-        if succeeded {
+        let pending_migration = match self.pending_attachment_migrations.remove(&id) {
+            Some(PendingAttachmentMigration::Saving { token, outcome }) => Some((token, outcome)),
+            Some(publishing @ PendingAttachmentMigration::Publishing { .. }) => {
+                self.pending_attachment_migrations.insert(id, publishing);
+                None
+            }
+            None => None,
+        };
+        let is_attachment_migration = pending_migration.is_some();
+        let mut migration_committed = false;
+        let mut finalized_migration = None;
+        if let Some((token, outcome)) = pending_migration {
+            let document = self.sessions.get(&id).and_then(|session| {
+                if let DocumentLoadState::Ready { session, .. } = &session.load_state {
+                    Some(session.document().clone())
+                } else {
+                    None
+                }
+            });
+            if succeeded {
+                match document.as_ref().map(|document| {
+                    document.update(cx, |document, _| document.commit_internal_migration(&token))
+                }) {
+                    Some(Ok(())) => {
+                        migration_committed = true;
+                        finalized_migration = Some(outcome);
+                    }
+                    Some(Err(error)) => {
+                        self.release_save_target_reservation(id);
+                        self.record_shell_error(
+                            format!(
+                                "Saved attachment migration could not establish its clean history baseline: {error}"
+                            ),
+                            cx,
+                        );
+                        self.cleanup_temporary_attachment_migration(
+                            outcome,
+                            "history baseline failure",
+                            window,
+                            cx,
+                        );
+                    }
+                    None => {
+                        self.release_save_target_reservation(id);
+                        self.record_shell_error(
+                            String::from(
+                                "Saved attachment migration lost its document before acknowledgement.",
+                            ),
+                            cx,
+                        );
+                        self.cleanup_temporary_attachment_migration(
+                            outcome,
+                            "lost document acknowledgement",
+                            window,
+                            cx,
+                        );
+                    }
+                }
+            } else {
+                if let Some(document) = document {
+                    match document.update(cx, |document, _| {
+                        document.rollback_internal_migration(&token)
+                    }) {
+                        Ok(()) => {
+                            if let Some(DocumentLoadState::Ready { session, .. }) =
+                                self.sessions.get(&id).map(|session| &session.load_state)
+                            {
+                                session.source_editor().update(cx, |editor, cx| {
+                                    editor.sync_with_external_revision(cx);
+                                });
+                                session.rich_editor().update(cx, |editor, cx| {
+                                    editor.sync_with_external_revision(cx);
+                                });
+                            }
+                        }
+                        Err(error) => self.record_shell_error(
+                            format!(
+                                "Failed Save As could not roll back its attachment links: {error}"
+                            ),
+                            cx,
+                        ),
+                    }
+                }
+                if committed {
+                    // The atomic rename is already externally visible even
+                    // though parent-directory durability failed. Retain the
+                    // complete final asset set so those visible Markdown
+                    // bytes never point at files Umark just removed. The
+                    // Untitled session and its temporary files also remain
+                    // recoverable and the target is not adopted.
+                    self.record_shell_error(
+                        String::from(
+                            "Save As durability is uncertain; the complete visible target and its final assets were retained, while the Untitled session and temporary attachments remain recoverable.",
+                        ),
+                        cx,
+                    );
+                    drop(outcome);
+                } else {
+                    self.cleanup_temporary_attachment_migration(
+                        outcome,
+                        "Markdown save failure",
+                        window,
+                        cx,
+                    );
+                }
+            }
+        }
+
+        if succeeded && !is_attachment_migration {
             let document = self.sessions.get(&id).and_then(|session| {
                 if let DocumentLoadState::Ready { session, .. } = &session.load_state {
                     Some(session.document().clone())
@@ -9302,7 +10217,10 @@ impl UmarkRoot {
             .as_ref()
             .filter(|staged| staged.canonical_path == target)
             .cloned();
-        if committed && let Some(staged) = staged_save_as {
+        if committed
+            && (!is_attachment_migration || migration_committed)
+            && let Some(staged) = staged_save_as
+        {
             let previous_view_identity = self.document_view_identity(id);
             let previous_canonical_path = self
                 .tabs
@@ -9360,6 +10278,30 @@ impl UmarkRoot {
             }
         }
 
+        if let Some(mut outcome) = finalized_migration {
+            let task = cx
+                .background_executor()
+                .spawn(async move { outcome.finalize_after_save_blocking() });
+            cx.spawn_in(window, async move |this, cx| {
+                let result = task.await;
+                if let Err(error) = result
+                    && let Err(update_error) = this.update_in(cx, |this, _, cx| {
+                        this.record_shell_error(
+                            format!(
+                                "Save As committed, but exact temporary resource finalization failed: {error}"
+                            ),
+                            cx,
+                        );
+                    })
+                {
+                    eprintln!(
+                        "Umark temporary attachment finalization lost its window: {update_error}"
+                    );
+                }
+            })
+            .detach();
+        }
+
         let (dirty, composition_active) =
             if let Some(DocumentLoadState::Ready { session, .. }) = self
                 .sessions
@@ -9376,7 +10318,7 @@ impl UmarkRoot {
             };
 
         if let Some(error) = completion_error {
-            if !committed {
+            if !committed || is_attachment_migration {
                 self.release_save_target_reservation(id);
             }
             self.abort_pending_close_for(id);
@@ -10131,6 +11073,7 @@ impl UmarkRoot {
                         }
                     }
                     Ok(1) => {
+                        this.confirmed_temporary_attachment_discards.insert(id);
                         this.approve_current_close_session(id, window, cx);
                         this.continue_pending_close(window, cx);
                     }
@@ -10171,12 +11114,100 @@ impl UmarkRoot {
             );
             return;
         }
+        if self.confirmed_temporary_attachment_discards.remove(&id)
+            && self.start_confirmed_temporary_attachment_cleanup(id, window, cx)
+        {
+            return;
+        }
         if let Some(batch) = self.pending_close_batch.as_mut()
             && batch.sessions.front().copied() == Some(id)
         {
             batch.sessions.pop_front();
         }
         self.force_close_tab(id, window, cx);
+    }
+
+    fn start_confirmed_temporary_attachment_cleanup(
+        &mut self,
+        id: DocumentSessionId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let evidence = self.sessions.get(&id).and_then(|ui_session| {
+            let session = match &ui_session.load_state {
+                DocumentLoadState::Ready { session, .. } if session.is_untitled() => session,
+                DocumentLoadState::Ready { .. }
+                | DocumentLoadState::Loading(_)
+                | DocumentLoadState::Failed { .. } => return None,
+            };
+            session
+                .document()
+                .read(cx)
+                .materialize_text()
+                .contains(umark_assets::TEMPORARY_ATTACHMENT_URI_PREFIX)
+                .then_some(session.recovery_id())
+        });
+        let Some(recovery_id) = evidence else {
+            return false;
+        };
+        let Some(root) = self.temporary_attachments_root.clone() else {
+            self.abort_pending_close();
+            self.record_shell_error(
+                String::from(
+                    "Untitled attachment cleanup was confirmed, but its exact storage root is unavailable; the document remains open.",
+                ),
+                cx,
+            );
+            return true;
+        };
+        let session_id = match TemporaryAttachmentSessionId::try_new(recovery_id.to_hex()) {
+            Ok(session_id) => session_id,
+            Err(error) => {
+                self.abort_pending_close();
+                self.record_shell_error(
+                    format!("Untitled attachment cleanup identity is invalid: {error}"),
+                    cx,
+                );
+                return true;
+            }
+        };
+        self.close_save_waiting = Some(id);
+        let task = cx.background_executor().spawn(async move {
+            match umark_assets::TemporaryAttachmentSessionDirectory::open_blocking(
+                &root, session_id,
+            ) {
+                Ok(directory) => directory.cleanup_blocking(),
+                Err(umark_assets::AttachmentError::Io {
+                    kind: std::io::ErrorKind::NotFound,
+                    ..
+                }) => Ok(()),
+                Err(error) => Err(error),
+            }
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            if let Err(error) = this.update_in(cx, |this, window, cx| match result {
+                Ok(()) => {
+                    this.close_save_waiting = None;
+                    this.approve_current_close_session(id, window, cx);
+                    this.continue_pending_close(window, cx);
+                }
+                Err(error) => {
+                    this.close_save_waiting = None;
+                    this.abort_pending_close();
+                    this.record_shell_error(
+                        format!(
+                            "Exact Untitled attachment cleanup failed; the document remains open: {error}"
+                        ),
+                        cx,
+                    );
+                }
+            }) {
+                eprintln!("Umark Untitled attachment cleanup lost its window: {error}");
+            }
+        })
+        .detach();
+        true
     }
 
     fn finish_pending_close(&mut self) {
@@ -12466,7 +13497,9 @@ impl UmarkRoot {
             };
             let Some(document_path) = self.image_import_document_path(session_id, cx) else {
                 self.record_shell_notice(
-                    String::from("Save the Untitled document before importing image attachments."),
+                    String::from(
+                        "Image attachments are unavailable because this session has no safe storage identity.",
+                    ),
                     cx,
                 );
                 return;
@@ -14973,6 +16006,43 @@ fn classify_dropped_paths_blocking(paths: Vec<PathBuf>) -> DroppedPathClassifica
         }
     }
     classification
+}
+
+fn temporary_attachment_migration_transaction(
+    replacements: &[umark_assets::TemporaryLinkReplacement],
+    selection_before: Selection,
+    expected_revision: DocumentRevision,
+) -> Result<EditTransaction, String> {
+    let edits = replacements
+        .iter()
+        .map(|replacement| {
+            let range = SourceSpan::try_new(
+                Utf8Offset::new(replacement.range.start),
+                Utf8Offset::new(replacement.range.end),
+            )
+            .map_err(|error| format!("Temporary attachment URI range is invalid: {error}"))?;
+            Ok(TextEdit::new(range, replacement.destination.clone()))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    let provisional = EditTransaction::try_new(
+        edits.clone(),
+        selection_before,
+        selection_before,
+        EditKind::AttachmentMigration,
+        expected_revision,
+    )
+    .map_err(|error| format!("Temporary attachment edits overlap: {error}"))?;
+    let selection_after = provisional
+        .transform_selection(selection_before)
+        .map_err(|error| format!("Temporary attachment selection transform failed: {error}"))?;
+    EditTransaction::try_new(
+        edits,
+        selection_before,
+        selection_after,
+        EditKind::AttachmentMigration,
+        expected_revision,
+    )
+    .map_err(|error| format!("Temporary attachment transaction is invalid: {error}"))
 }
 
 #[derive(Clone, Copy)]

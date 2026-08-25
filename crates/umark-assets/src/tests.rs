@@ -5,7 +5,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use crate::{
     AttachmentCleanupOutcome, AttachmentError, AttachmentImportJob, AttachmentImportPlan,
     AttachmentImportRequest, AttachmentImportState, AttachmentMode, AttachmentMoveOutcome,
-    AttachmentPolicy, DEFAULT_MAX_ASSET_BYTES, LinkStyle, NameStrategy, percent_decode_path,
+    AttachmentPolicy, DEFAULT_MAX_ASSET_BYTES, LinkStyle, NameStrategy,
+    TemporaryAttachmentImportJob, TemporaryAttachmentMigrationJob,
+    TemporaryAttachmentSessionDirectory, TemporaryAttachmentSessionId, percent_decode_path,
+    resolve_temporary_uri_blocking,
 };
 
 static NEXT_SCRATCH_ID: AtomicU64 = AtomicU64::new(1);
@@ -21,6 +24,9 @@ impl ScratchDirectory {
             std::env::temp_dir().join(format!("umark-assets-{label}-{}-{id}", std::process::id()));
         fs::create_dir(&path)
             .unwrap_or_else(|error| panic!("failed to create scratch directory {path:?}: {error}"));
+        let path = fs::canonicalize(&path).unwrap_or_else(|error| {
+            panic!("failed to canonicalize scratch directory {path:?}: {error}")
+        });
         Self { path }
     }
 
@@ -366,5 +372,222 @@ fn encoded_clipboard_bytes_use_the_same_bounded_publish_lane_without_debugging_b
             .finalize_after_markdown_commit_blocking()
             .unwrap_or_else(|error| panic!("encoded-byte finalize failed: {error}")),
         AttachmentMoveOutcome::NotMove
+    );
+}
+
+fn temporary_session_id(fill: char) -> TemporaryAttachmentSessionId {
+    TemporaryAttachmentSessionId::try_new(std::iter::repeat_n(fill, 64).collect::<String>())
+        .unwrap_or_else(|error| panic!("temporary session identity failed: {error}"))
+}
+
+#[test]
+fn untitled_attachment_survives_recovery_reopen_and_resolves_without_state_json() {
+    let scratch = ScratchDirectory::new("temporary-recovery");
+    let root = scratch.path().join("TemporaryAttachments");
+    let source = scratch.path().join("恢复 😀.PNG");
+    fs::write(&source, b"image").unwrap_or_else(|error| panic!("failed to write source: {error}"));
+    let session_id = temporary_session_id('a');
+    let request = AttachmentImportRequest::new(source, scratch.path().join("Untitled.md"));
+    let mut outcome = TemporaryAttachmentImportJob::new(
+        request,
+        root.clone(),
+        session_id.clone(),
+        AttachmentPolicy::default(),
+    )
+    .run_blocking()
+    .unwrap_or_else(|error| panic!("temporary import failed: {error}"));
+    let uri = outcome.attachment().markdown_uri();
+    assert!(outcome.markdown().contains(&uri));
+
+    let reopened = resolve_temporary_uri_blocking(&root, &uri)
+        .unwrap_or_else(|error| panic!("Recovery reopen failed: {error}"));
+    assert_eq!(
+        fs::read(reopened.path())
+            .unwrap_or_else(|error| panic!("failed to read reopened image: {error}")),
+        b"image"
+    );
+    assert_eq!(reopened.session_id(), &session_id);
+    assert!(outcome.finalize_after_markdown_commit_blocking().is_ok());
+}
+
+#[test]
+fn first_save_migration_replaces_every_internal_uri_then_removes_exact_session() {
+    let scratch = ScratchDirectory::new("temporary-migrate");
+    let root = scratch.path().join("TemporaryAttachments");
+    let source = scratch.path().join("incoming.png");
+    fs::write(&source, b"image").unwrap_or_else(|error| panic!("failed to write source: {error}"));
+    let session_id = temporary_session_id('b');
+    let request = AttachmentImportRequest::new(source, scratch.path().join("Untitled.md"));
+    let mut imported = TemporaryAttachmentImportJob::new(
+        request,
+        root.clone(),
+        session_id.clone(),
+        AttachmentPolicy::default(),
+    )
+    .run_blocking()
+    .unwrap_or_else(|error| panic!("temporary import failed: {error}"));
+    imported
+        .finalize_after_markdown_commit_blocking()
+        .unwrap_or_else(|error| panic!("temporary commit failed: {error}"));
+    let markdown = format!("# Untitled\n{}\n", imported.markdown());
+    let target = scratch.path().join("Saved.md");
+    let mut migration = TemporaryAttachmentMigrationJob::new(
+        root,
+        session_id,
+        target.clone(),
+        markdown.clone(),
+        AttachmentPolicy::default(),
+    )
+    .run_blocking()
+    .unwrap_or_else(|error| panic!("migration failed: {error}"));
+    assert_eq!(migration.replacements().len(), 1);
+    let replacement = &migration.replacements()[0];
+    let mut saved_markdown = markdown;
+    saved_markdown.replace_range(replacement.range.clone(), &replacement.destination);
+    assert!(!saved_markdown.contains("umark-temp-asset://"));
+    assert!(saved_markdown.contains("./assets/Saved/incoming.png"));
+    fs::write(&target, saved_markdown)
+        .unwrap_or_else(|error| panic!("failed to mimic atomic Markdown save: {error}"));
+    assert_eq!(
+        fs::read(scratch.path().join("assets/Saved/incoming.png"))
+            .unwrap_or_else(|error| panic!("failed to read migrated image: {error}")),
+        b"image"
+    );
+    migration
+        .finalize_after_save_blocking()
+        .unwrap_or_else(|error| panic!("migration finalization failed: {error}"));
+    assert!(!imported.directory().path().exists());
+}
+
+#[test]
+fn migration_failure_cleans_only_final_publications_and_keeps_temporary_session() {
+    let scratch = ScratchDirectory::new("temporary-migrate-failure");
+    let root = scratch.path().join("TemporaryAttachments");
+    let session_id = temporary_session_id('c');
+    let mut fragments = Vec::new();
+    let mut paths = Vec::new();
+    for name in ["one.png", "two.png"] {
+        let source = scratch.path().join(name);
+        fs::write(&source, name.as_bytes())
+            .unwrap_or_else(|error| panic!("failed to write source: {error}"));
+        let request = AttachmentImportRequest::new(source, scratch.path().join("Untitled.md"));
+        let mut imported = TemporaryAttachmentImportJob::new(
+            request,
+            root.clone(),
+            session_id.clone(),
+            AttachmentPolicy::default(),
+        )
+        .run_blocking()
+        .unwrap_or_else(|error| panic!("temporary import failed: {error}"));
+        fragments.push(imported.markdown().to_owned());
+        paths.push(imported.attachment().path().to_path_buf());
+        imported
+            .finalize_after_markdown_commit_blocking()
+            .unwrap_or_else(|error| panic!("temporary commit failed: {error}"));
+    }
+    fs::remove_file(&paths[1])
+        .unwrap_or_else(|error| panic!("failed to create migration failure: {error}"));
+    let target = scratch.path().join("Saved.md");
+    let error = match TemporaryAttachmentMigrationJob::new(
+        root.clone(),
+        session_id.clone(),
+        target,
+        fragments.join("\n"),
+        AttachmentPolicy::default(),
+    )
+    .run_blocking()
+    {
+        Ok(_) => panic!("missing second temporary file must fail the complete migration"),
+        Err(error) => error,
+    };
+    assert!(error.orphans.is_empty());
+    assert!(
+        paths[0].exists(),
+        "recoverable temporary source must remain"
+    );
+    let published = scratch.path().join("assets/Saved/one.png");
+    assert!(
+        !published.exists(),
+        "first final publication must roll back"
+    );
+    assert!(
+        TemporaryAttachmentSessionDirectory::open_blocking(&root, session_id).is_ok(),
+        "failure must not create or remove the Recovery session"
+    );
+}
+
+#[test]
+fn temporary_reference_and_move_preserve_their_commit_boundaries() {
+    let scratch = ScratchDirectory::new("temporary-modes");
+    let root = scratch.path().join("TemporaryAttachments");
+    for (index, mode) in [AttachmentMode::Reference, AttachmentMode::Move]
+        .into_iter()
+        .enumerate()
+    {
+        let source = scratch.path().join(format!("mode-{index}.png"));
+        fs::write(&source, b"image")
+            .unwrap_or_else(|error| panic!("failed to write source: {error}"));
+        let session_id = temporary_session_id(if index == 0 { 'd' } else { 'e' });
+        let policy = AttachmentPolicy {
+            mode,
+            ..AttachmentPolicy::default()
+        };
+        let request =
+            AttachmentImportRequest::new(source.clone(), scratch.path().join("Untitled.md"));
+        let mut imported = TemporaryAttachmentImportJob::new(
+            request,
+            root.clone(),
+            session_id.clone(),
+            policy.clone(),
+        )
+        .run_blocking()
+        .unwrap_or_else(|error| panic!("temporary {mode:?} import failed: {error}"));
+        assert!(source.exists(), "source deletion waits for Markdown commit");
+        imported
+            .finalize_after_markdown_commit_blocking()
+            .unwrap_or_else(|error| panic!("temporary {mode:?} commit failed: {error}"));
+        assert_eq!(source.exists(), mode == AttachmentMode::Reference);
+        let mut migration = TemporaryAttachmentMigrationJob::new(
+            root.clone(),
+            session_id,
+            scratch.path().join(format!("Saved-{index}.md")),
+            imported.markdown().to_owned(),
+            policy,
+        )
+        .run_blocking()
+        .unwrap_or_else(|error| panic!("temporary {mode:?} migration failed: {error}"));
+        migration
+            .finalize_after_save_blocking()
+            .unwrap_or_else(|error| panic!("temporary {mode:?} finalize failed: {error}"));
+    }
+}
+
+#[test]
+fn discarded_untitled_cleanup_rejects_session_directory_replacement() {
+    let scratch = ScratchDirectory::new("temporary-cleanup-identity");
+    let root = scratch.path().join("TemporaryAttachments");
+    let session_id = temporary_session_id('f');
+    let directory = TemporaryAttachmentSessionDirectory::prepare_blocking(&root, session_id)
+        .unwrap_or_else(|error| panic!("session preparation failed: {error}"));
+    fs::write(directory.path().join("image.png"), b"original")
+        .unwrap_or_else(|error| panic!("failed to write original: {error}"));
+    let displaced = scratch.path().join("displaced-session");
+    fs::rename(directory.path(), &displaced)
+        .unwrap_or_else(|error| panic!("failed to displace session: {error}"));
+    fs::create_dir(directory.path())
+        .unwrap_or_else(|error| panic!("failed to create replacement: {error}"));
+    fs::write(directory.path().join("replacement.png"), b"replacement")
+        .unwrap_or_else(|error| panic!("failed to write replacement: {error}"));
+
+    assert!(directory.cleanup_blocking().is_err());
+    assert_eq!(
+        fs::read(directory.path().join("replacement.png"))
+            .unwrap_or_else(|error| panic!("failed to read replacement: {error}")),
+        b"replacement"
+    );
+    assert_eq!(
+        fs::read(displaced.join("image.png"))
+            .unwrap_or_else(|error| panic!("failed to read displaced original: {error}")),
+        b"original"
     );
 }

@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::os::unix::fs::MetadataExt as _;
 
 use gpui::{Image, ImageFormat, RenderImage, SvgRenderer};
-use umark_assets::percent_decode_path;
+use umark_assets::{AttachmentError, percent_decode_path, resolve_temporary_uri_blocking};
 use umark_workspace::DocumentSessionId;
 
 use crate::document_session::PreviewDocumentGeneration;
@@ -111,6 +111,8 @@ pub enum LocalImageLoadError {
         /// Accepted maximum.
         max_bytes: u64,
     },
+    /// The Recovery-bound internal URI did not resolve to its exact file.
+    TemporaryResolution(AttachmentError),
 }
 
 impl fmt::Display for LocalImageLoadError {
@@ -154,6 +156,9 @@ impl fmt::Display for LocalImageLoadError {
                 formatter,
                 "image has {actual_bytes} bytes and exceeds the {max_bytes}-byte limit"
             ),
+            Self::TemporaryResolution(error) => {
+                write!(formatter, "temporary image resolution failed: {error}")
+            }
         }
     }
 }
@@ -172,6 +177,47 @@ pub fn load_local_image_blocking(
     let relative = validated_local_image_destination(destination)?;
     let format = image_format_for_path(&relative).ok_or(LocalImageLoadError::UnsupportedFormat)?;
     let (path, _, metadata) = resolve_local_image_file_blocking(document_path, destination)?;
+    load_validated_image_file_blocking(path, metadata, format)
+}
+
+/// Resolves a Umark internal URI beneath the exact Recovery-derived directory
+/// and passes the file through the ordinary native image budgets.
+pub fn load_temporary_image_blocking(
+    root: &Path,
+    destination: &str,
+) -> Result<LoadedLocalImage, LocalImageLoadError> {
+    let attachment = resolve_temporary_uri_blocking(root, destination)
+        .map_err(LocalImageLoadError::TemporaryResolution)?;
+    let path = attachment.path().to_path_buf();
+    let format = image_format_for_path(&path).ok_or(LocalImageLoadError::UnsupportedFormat)?;
+    let metadata = std::fs::symlink_metadata(&path).map_err(|error| LocalImageLoadError::Io {
+        stage: "temporary metadata",
+        kind: error.kind(),
+    })?;
+    if metadata.file_type().is_symlink() {
+        return Err(LocalImageLoadError::SymbolicLink);
+    }
+    if !metadata.is_file() {
+        return Err(LocalImageLoadError::NotRegularFile);
+    }
+    load_validated_image_file_blocking(path, metadata, format)
+}
+
+/// Resolves a temporary URI to its exact regular-file path for Finder reveal.
+pub fn resolve_temporary_image_path_blocking(
+    root: &Path,
+    destination: &str,
+) -> Result<PathBuf, LocalImageLoadError> {
+    resolve_temporary_uri_blocking(root, destination)
+        .map(|attachment| attachment.path().to_path_buf())
+        .map_err(LocalImageLoadError::TemporaryResolution)
+}
+
+fn load_validated_image_file_blocking(
+    path: PathBuf,
+    metadata: std::fs::Metadata,
+    format: ImageFormat,
+) -> Result<LoadedLocalImage, LocalImageLoadError> {
     if metadata.len() > MAX_LOCAL_IMAGE_BYTES {
         return Err(LocalImageLoadError::TooLarge {
             actual_bytes: metadata.len(),

@@ -90,6 +90,8 @@ pub enum ImageResourceKind {
     LocalRelative,
     /// An absolute local path is present but is not read by the Rich Editor.
     LocalAbsolute,
+    /// A Recovery-bound Umark internal URI resolved only by the application.
+    Temporary,
     /// A network URL is deliberately not loaded by the Rich Editor.
     Remote,
     /// An embedded data URL is deliberately not decoded by the Rich Editor.
@@ -1247,6 +1249,8 @@ fn classify_image_resource(destination: &str) -> ImageResourceKind {
         ImageResourceKind::Data
     } else if destination.starts_with("http://") || destination.starts_with("https://") {
         ImageResourceKind::Remote
+    } else if destination.starts_with("umark-temp-asset://") {
+        ImageResourceKind::Temporary
     } else if destination.starts_with('/') || destination.starts_with("file://") {
         ImageResourceKind::LocalAbsolute
     } else if destination.contains(':') {

@@ -27,6 +27,7 @@ pub mod undo;
 pub use anchor::{AnchorBias, AnchorTransform, AnchorTransformError, TextAnchor};
 pub use buffer::{
     DocumentBuffer, DocumentIdentity, DocumentReloadOutcome, DocumentRevision, DocumentSnapshot,
+    InternalMigrationToken,
 };
 pub use encoding::{DocumentMetadata, TextEncoding, Utf8Bom};
 pub use file_io::{

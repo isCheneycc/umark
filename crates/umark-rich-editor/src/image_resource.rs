@@ -368,6 +368,7 @@ impl LocalImageResourceKey {
         let kind = match request.descriptor.resource {
             ImageResourceKind::LocalRelative => 0,
             ImageResourceKind::LocalAbsolute => 1,
+            ImageResourceKind::Temporary => 2,
             kind => return Err(ImageResourceError::UnsupportedResource { kind }),
         };
         if request.descriptor.destination.is_truncated() {

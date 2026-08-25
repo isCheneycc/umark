@@ -1408,6 +1408,22 @@ fn remote_image_is_described_but_never_loaded_by_projection() {
 }
 
 #[test]
+fn temporary_image_uses_the_application_resource_lane_not_a_network_lane() {
+    let document =
+        DocumentBuffer::from_text("![temp](umark-temp-asset://aaaaaaaaaaaaaaaa/1111111111111111)");
+    let projection = must_project(&document);
+    let resource = projection
+        .semantic_regions(0)
+        .unwrap_or_default()
+        .iter()
+        .find_map(|region| match &region.kind {
+            RichSemanticRegionKind::Image(image) => Some(image.resource),
+            _ => None,
+        });
+    assert_eq!(resource, Some(ImageResourceKind::Temporary));
+}
+
+#[test]
 fn giant_structured_source_routes_to_split_without_copying_for_view_planning() {
     let mut source = String::from("<pre>\n");
     source.extend(core::iter::repeat_n(

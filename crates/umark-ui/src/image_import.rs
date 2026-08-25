@@ -12,7 +12,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use gpui::{ClipboardEntry, ClipboardItem};
 use umark_assets::{
     AttachmentError, AttachmentImportJob, AttachmentImportOutcome, AttachmentImportPlan,
-    AttachmentImportRequest, AttachmentPolicy, OrphanDiagnostic,
+    AttachmentImportRequest, AttachmentPolicy, OrphanDiagnostic, TemporaryAttachmentImportJob,
+    TemporaryAttachmentImportOutcome, TemporaryAttachmentSessionId,
 };
 use umark_document::{
     AnchorBias, DocumentIdentity, DocumentRevision, EditKind, EditTransaction, Selection, TextEdit,
@@ -260,6 +261,93 @@ pub struct ImageImportBatchJob {
     policy: AttachmentPolicy,
 }
 
+/// Executor-neutral Untitled batch bound to a Recovery-derived session.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TemporaryImageImportBatchJob {
+    requests: Vec<AttachmentImportRequest>,
+    root: PathBuf,
+    session_id: TemporaryAttachmentSessionId,
+    policy: AttachmentPolicy,
+}
+
+impl TemporaryImageImportBatchJob {
+    /// Retains user selection order while capturing the exact temporary root.
+    #[must_use]
+    pub fn new(
+        requests: Vec<AttachmentImportRequest>,
+        root: PathBuf,
+        session_id: TemporaryAttachmentSessionId,
+        policy: AttachmentPolicy,
+    ) -> Self {
+        Self {
+            requests,
+            root,
+            session_id,
+            policy,
+        }
+    }
+
+    /// Runs every item independently inside the Recovery-bound directory.
+    #[must_use]
+    pub fn run_blocking(self) -> ImageImportBatchResult {
+        let items = self
+            .requests
+            .into_iter()
+            .map(|request| {
+                TemporaryAttachmentImportJob::new(
+                    request,
+                    self.root.clone(),
+                    self.session_id.clone(),
+                    self.policy.clone(),
+                )
+                .run_blocking()
+                .map(|outcome| ImageImportItemOutcome::Temporary(Box::new(outcome)))
+            })
+            .collect();
+        ImageImportBatchResult { items }
+    }
+}
+
+#[derive(Debug)]
+enum ImageImportItemOutcome {
+    Published(Box<AttachmentImportOutcome>),
+    Temporary(Box<TemporaryAttachmentImportOutcome>),
+}
+
+impl ImageImportItemOutcome {
+    fn markdown(&self) -> &str {
+        match self {
+            Self::Published(outcome) => outcome.markdown(),
+            Self::Temporary(outcome) => outcome.markdown(),
+        }
+    }
+
+    fn cleanup_after_rejection_blocking(&mut self) -> Vec<OrphanDiagnostic> {
+        match self {
+            Self::Published(outcome) => {
+                match outcome.cleanup_after_transaction_failure_blocking() {
+                    umark_assets::AttachmentCleanupOutcome::Orphan(diagnostic) => vec![diagnostic],
+                    umark_assets::AttachmentCleanupOutcome::Cleaned
+                    | umark_assets::AttachmentCleanupOutcome::NothingCreated
+                    | umark_assets::AttachmentCleanupOutcome::AlreadyAbsent => Vec::new(),
+                }
+            }
+            Self::Temporary(outcome) => outcome.cleanup_after_transaction_failure_blocking(),
+        }
+    }
+
+    fn finalize_after_commit_blocking(&mut self) -> Result<(), AttachmentError> {
+        match self {
+            Self::Published(outcome) => outcome
+                .finalize_after_markdown_commit_blocking()
+                .map(|_| ()),
+            Self::Temporary(outcome) => outcome
+                .finalize_after_markdown_commit_blocking()
+                .map(|_| ()),
+        }
+    }
+}
+
 impl ImageImportBatchJob {
     /// Retains user selection order.
     #[must_use]
@@ -276,6 +364,7 @@ impl ImageImportBatchJob {
             .map(|request| {
                 AttachmentImportPlan::try_new(request, self.policy.clone())
                     .and_then(|plan| AttachmentImportJob::new(plan).run_blocking())
+                    .map(|outcome| ImageImportItemOutcome::Published(Box::new(outcome)))
             })
             .collect();
         ImageImportBatchResult { items }
@@ -285,7 +374,7 @@ impl ImageImportBatchJob {
 /// Ordered per-item results for one user action.
 #[derive(Debug)]
 pub struct ImageImportBatchResult {
-    items: Vec<Result<AttachmentImportOutcome, AttachmentError>>,
+    items: Vec<Result<ImageImportItemOutcome, AttachmentError>>,
 }
 
 impl ImageImportBatchResult {
@@ -321,7 +410,7 @@ impl ImageImportBatchResult {
         self.items
             .iter()
             .filter_map(|item| item.as_ref().ok())
-            .map(AttachmentImportOutcome::markdown)
+            .map(ImageImportItemOutcome::markdown)
             .collect::<Vec<_>>()
             .join("\n")
     }
@@ -332,14 +421,7 @@ impl ImageImportBatchResult {
         self.items
             .iter_mut()
             .filter_map(|item| item.as_mut().ok())
-            .filter_map(
-                |outcome| match outcome.cleanup_after_transaction_failure_blocking() {
-                    umark_assets::AttachmentCleanupOutcome::Orphan(diagnostic) => Some(diagnostic),
-                    umark_assets::AttachmentCleanupOutcome::Cleaned
-                    | umark_assets::AttachmentCleanupOutcome::NothingCreated
-                    | umark_assets::AttachmentCleanupOutcome::AlreadyAbsent => None,
-                },
-            )
+            .flat_map(ImageImportItemOutcome::cleanup_after_rejection_blocking)
             .collect()
     }
 
@@ -349,7 +431,7 @@ impl ImageImportBatchResult {
         self.items
             .iter_mut()
             .filter_map(|item| item.as_mut().ok())
-            .filter_map(|outcome| outcome.finalize_after_markdown_commit_blocking().err())
+            .filter_map(|outcome| outcome.finalize_after_commit_blocking().err())
             .collect()
     }
 }
@@ -487,7 +569,8 @@ mod tests {
         ));
         fs::create_dir(&path)
             .unwrap_or_else(|error| panic!("failed to create scratch directory: {error}"));
-        path
+        fs::canonicalize(&path)
+            .unwrap_or_else(|error| panic!("failed to canonicalize scratch directory: {error}"))
     }
 
     fn session_id() -> DocumentSessionId {
@@ -650,5 +733,67 @@ mod tests {
             };
             assert_eq!(coordinator.accept(&ticket, observed.as_ref()), expected);
         }
+    }
+
+    #[test]
+    fn untitled_clipboard_bitmap_and_file_share_one_recovery_bound_transaction() {
+        let root = scratch("untitled-batch");
+        let temporary_root = root.join("TemporaryAttachments");
+        let source = root.join("文件 😀.png");
+        fs::write(&source, b"file image")
+            .unwrap_or_else(|error| panic!("failed to write file image: {error}"));
+        let temporary_session_id = umark_assets::TemporaryAttachmentSessionId::try_new(
+            "abababababababababababababababababababababababababababababababab",
+        )
+        .unwrap_or_else(|error| panic!("temporary identity failed: {error}"));
+        let synthetic_document = temporary_root
+            .join(temporary_session_id.as_str())
+            .join("Untitled.md");
+        let requests = vec![
+            AttachmentImportRequest::new(source, synthetic_document.clone()),
+            AttachmentImportRequest::from_encoded_bytes(
+                b"bitmap image".to_vec(),
+                "pasted-image.png",
+                synthetic_document.clone(),
+            ),
+        ];
+        let mut document = DocumentBuffer::from_text("# Untitled\n");
+        let snapshot = document.snapshot();
+        let selection =
+            Selection::collapsed_at(Utf8Offset::new(document.len_bytes()), AnchorBias::After);
+        let mut coordinator = ImageImportCoordinator::new()
+            .unwrap_or_else(|error| panic!("coordinator failed: {error:?}"));
+        let ticket = coordinator
+            .prepare(
+                session_id(),
+                1,
+                synthetic_document,
+                snapshot.document_identity().clone(),
+                snapshot.revision(),
+                selection,
+                ImageInsertionLane::Source,
+                ImageImportOrigin::ClipboardBitmap,
+                2,
+            )
+            .unwrap_or_else(|error| panic!("prepare failed: {error:?}"));
+        let mut result = super::TemporaryImageImportBatchJob::new(
+            requests,
+            temporary_root.clone(),
+            temporary_session_id,
+            AttachmentPolicy::default(),
+        )
+        .run_blocking();
+        assert_eq!(result.success_count(), 2);
+        assert_eq!(result.failure_count(), 0);
+        let transaction = image_import_transaction(&ticket, &result)
+            .unwrap_or_else(|error| panic!("transaction failed: {error}"))
+            .unwrap_or_else(|| panic!("two successful imports must create a transaction"));
+        document
+            .apply_transaction(transaction)
+            .unwrap_or_else(|error| panic!("document transaction failed: {error}"));
+        let markdown = document.materialize_text();
+        assert_eq!(markdown.matches("umark-temp-asset://").count(), 2);
+        assert!(result.finalize_after_commit_blocking().is_empty());
+        let _ = fs::remove_dir_all(root);
     }
 }

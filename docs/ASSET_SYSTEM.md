@@ -122,5 +122,6 @@ automatically delete orphaned assets.
 - No renderer or editor reads attachment bytes through this crate.
 - No Markdown buffer is mutated by an import job.
 - No automatic orphan collection or link rewrite exists.
-- Temporary Untitled storage identities are defined here, but storage,
-  Recovery binding, and first-save migration are Step 12C responsibilities.
+- Untitled storage, Recovery binding, the `umark-temp-asset://` resource lane,
+  explicit discard, and first-save migration are described in
+  `TEMPORARY_ATTACHMENTS.md` and ADR 035.
