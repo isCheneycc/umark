@@ -20,6 +20,8 @@ pub mod mode_switcher;
 pub mod outline_sidebar;
 pub mod preview_integration;
 pub mod read_only_document_surface;
+#[cfg(debug_assertions)]
+pub mod rich_editor_demo;
 pub mod settings;
 pub mod shell;
 pub mod shell_layout;
@@ -35,9 +37,10 @@ pub mod workspace_ui;
 /// Process-local identity used by public shell/session coordination types.
 pub use umark_workspace::DocumentSessionId;
 
-/// Registers UI-layer actions and historical development-spike key bindings.
+/// Registers UI-layer actions and the Source/Rich editor key bindings.
 pub fn init(cx: &mut gpui::App) {
     actions::init(cx);
+    umark_rich_editor::actions::init(cx);
     umark_source_editor::actions::init(cx);
     umark_source_editor::low_level_input_spike::init(cx);
 }

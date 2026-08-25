@@ -2,11 +2,31 @@
 
 ## Current milestone
 
-M0 — Step 10E: Workspace File Operations and Relative Markdown Navigation —
-**implementation and final exact-candidate automated gate pass; interactive
-native/manual evidence remains pending**
+M0 — Step 11A: Source-driven Rich Projection, Paragraph, Heading, and Native
+Input — **implementation and final independent automated gate pass;
+native/manual interaction evidence remains pending**
 
 ## Outcome
+
+> **Step 11A adds a source-driven Rich Editor over exactly one injected
+> `Entity<DocumentBuffer>`. Typed visual UTF-8/UTF-16 maps preserve exact
+> source boundaries while hiding Markdown markers, Paragraph and conservative
+> ATX H1-H6 surfaces edit through formal document transactions, and the GPUI
+> input bridge handles exact IME callback state, candidate geometry,
+> grapheme-safe movement, pointer selection, clipboard ordering, Undo/Redo,
+> reconciliation, and bounded variable-height virtualization. Unsupported,
+> read-only, and giant structures fail closed to an explicit Split request;
+> no second Rope, parser, full-document materialization, or Rich serialization
+> authority is introduced. The Debug Developer menu now contains a separate
+> Rich Editor demo backed by one analysis session. Native IME/candidate-window
+> interaction remains pending manual verification. The final gate passes 63
+> Rich Editor tests, 187 UI tests, and 901 unit tests plus one doctest across
+> the Workspace, warning-denied Clippy/Rustdoc, locked dependency checks, and
+> FFI F1 (arm64, macOS minos 14.0). A clean public native termination request
+> completed final state flush and Cargo exited 0. Step 11B inline formatting,
+> Step 11C block editing, and Step 11D product-mode integration remain absent.**
+
+The prior milestone results remain accepted:
 
 > **Step 10E adds renderer-neutral background New Markdown File, New Folder,
 > Rename, and Move jobs with native path identity, strict Workspace containment,
@@ -26,8 +46,6 @@ native/manual evidence remains pending**
 > by automated suites. Cross-volume
 > Move, link rewriting, tree drag, batch Rename, permanent Delete, Git operations,
 > and Step 11 Rich Editor remain absent.**
-
-The prior milestone results remain accepted:
 
 - Step 10D provides truthful Source, Preview, and Split presentations over the
   same document/editor/Preview/analysis identities, checked 25%–75% ratios,
@@ -172,6 +190,8 @@ verification** per the handoff.
 
 ## Baseline and locked environment
 
+- Step 11A baseline: `dc3c6d15612da4b69b32be8aa0fb9a25b71505bf`.
+- Baseline subject: `feat(workspace): add file operations and Finder integration`.
 - Step 10E baseline: `b4a0c4331a5734ace92c35abe5058c5dfb0ee8ee`.
 - Baseline subject: `feat(ui): add source preview split mode`.
 - Step 10D baseline: `c16b8636b7762f1ee5826da9fdc9ef92dbebe6ea`.
@@ -1229,6 +1249,11 @@ Step 10C commit is checked out.
 
 ## Documentation
 
+- Rich Editor architecture: `docs/RICH_EDITOR_ARCHITECTURE.md`.
+- Rich projection and position contract: `docs/RICH_PROJECTION.md`.
+- Source-driven Rich Editor architecture decision:
+  `docs/adr/029-source-driven-rich-editor.md`.
+- Step 11A handoff: `docs/STEP_11A_HANDOFF.md`.
 - Workspace file-operation contract: `docs/WORKSPACE_FILE_OPERATIONS.md`.
 - Relative Markdown navigation contract: `docs/RELATIVE_MARKDOWN_LINKS.md`.
 - Workspace file-operation architecture decision:
@@ -1315,21 +1340,22 @@ Step 10C commit is checked out.
 
 ## Remaining scope boundary
 
-Step 10E adds controlled New File/Folder, Umark-initiated Rename/Move/Trash,
-Finder reveal, and relative Markdown tab/heading navigation. It does not add
-automatic link/image rewriting, tree drag, batch Rename, Git operations,
-cross-volume copy/remove, permanent Delete, inode-based external move tracking,
-a second realtime tree index, bidirectional scroll synchronization, WYSIWYG
-Edit, file associations, packaging, or Rich Editor. Workspace Restore V1
-intentionally rejects non-UTF-8 paths during JSON serialization rather than
-writing lossy identity. Literal Dock-menu and full Light/Macchiato/Split/file-
-operation visual acceptance remain user-manual, and Step 10C native
-watcher/conflict flows retain their recorded manual status.
+Step 11A adds the source-driven Rich Editor projection, paragraph and
+conservative ATX-heading editing, native input/IME geometry, viewport planning,
+and a Debug-only development surface. It does not add inline formatting,
+inline code or link editing, lists, quotes, code blocks, tables, image editing,
+formal product Edit mode, Preview/Split integration, or Rich Editor file
+lifecycle. Those remain sequenced work for Steps 11B through 11D.
+
+Workspace Restore V1 intentionally rejects non-UTF-8 paths during JSON
+serialization rather than writing lossy identity. Literal Dock-menu and full
+Light/Macchiato/Split/file-operation visual acceptance remain user-manual, and
+Step 10C native watcher/conflict flows retain their recorded manual status.
 
 Earlier editor, parser, document, and disk limitations remain as recorded in
 their handoffs.
 
-**Steps 10A through 10E have accepted independent commits. Step 10E's
-implementation and complete exact-candidate automated gate pass; resolve its
-commit through `docs/STEP_10E_HANDOFF.md`. Step 11 has not been entered and
-remains outside the current scope.**
+**Steps 10A through 10E have accepted independent commits. Step 11A's complete
+implementation and automated acceptance evidence are recorded in
+`docs/STEP_11A_HANDOFF.md`; its accepted commit is resolved through the
+documented Git query. Step 11B is the next allowed scope.**

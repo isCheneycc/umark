@@ -8,9 +8,10 @@ dependencies to `umark-document`: `ropey` 1.6.1 and `thiserror` 2.0.20.
 locked `thiserror` dependency.
 
 Step 6C adds `unicode-segmentation` 1.12.0 as a production dependency of
-`umark-source-editor` (pinned exactly, default features). It powers the
-grapheme-boundary engine and UAX #29 word segmentation. Dual-licensed under
-MIT OR Apache-2.0.
+`umark-source-editor` (pinned exactly, default features). Step 11A reuses the
+same locked package in `umark-rich-editor`; no new package identity or feature
+is introduced. It powers grapheme-boundary and UAX #29 word segmentation.
+Dual-licensed under MIT OR Apache-2.0.
 
 Step 6D adds `tree-sitter` 0.26.9 (default features disabled) and
 `tree-sitter-md` 0.5.3 (`parser` feature) as production dependencies of
@@ -466,8 +467,9 @@ SOFTWARE.
 - License: MIT OR Apache-2.0
 - Copyright: Copyright (c) 2015 The unicode-segmentation Project Developers
 - Usage: Extended Grapheme Cluster and word-boundary segmentation inside the
-  Source Editor's boundary engine (`umark-source-editor/src/grapheme.rs`).
-  No other crate may depend on it.
+  Source Editor boundary engine and Rich Editor's independent visual-input
+  boundary engine. Both consume the same exact locked package and neither
+  exposes its types through a public Umark boundary.
 
 ## tree-sitter 0.26.9 / tree-sitter-md 0.5.3
 

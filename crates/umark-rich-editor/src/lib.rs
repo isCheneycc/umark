@@ -1,3 +1,8 @@
+#![forbid(unsafe_code)]
+#![doc = "Source-driven rich Markdown editing over one shared document entity."]
+
+/// Rich Editor actions and key bindings.
+pub mod actions;
 pub mod block_view;
 pub mod blockquote;
 pub mod clipboard;
@@ -5,17 +10,47 @@ pub mod code_block;
 pub mod cursor;
 pub mod editor;
 pub mod editor_state;
+/// Typed editor events emitted to the integration layer.
+pub mod events;
 pub mod formatting;
 pub mod heading;
 pub mod hit_test;
 pub mod ime;
 pub mod input;
+/// GPUI platform-text input bridge.
+pub mod input_handler;
 pub mod input_rules;
 pub mod keymap;
 pub mod list;
 pub mod paragraph;
+/// Source-aware visual projection.
+pub mod projection;
+/// Exact mappings between visual and source positions.
+pub mod projection_map;
 pub mod raw_block;
+/// Accepted-parse and optimistic projection reconciliation.
+pub mod reconciliation;
 pub mod selection;
+/// Caret and selection geometry over shaped visual blocks.
+pub mod selection_geometry;
 pub mod task_list;
 pub mod thematic_break;
+/// GPUI theme adapter for semantic Rich Editor tokens.
+pub mod theme;
 pub mod virtualization;
+/// Typed prefix index for the platform-visible document.
+pub mod visual_text_index;
+
+pub use editor::{RichEditor, RichEditorError};
+pub use events::RichEditorEvent;
+pub use projection::{RichBlockKind, RichBlockProjection, RichProjection};
+pub use projection_map::{VisualSegment, VisualSegmentKind, VisualSourceMap};
+pub use visual_text_index::{
+    VisualDocumentIndex, VisualRange, VisualUtf8Offset, VisualUtf16Offset,
+};
+
+#[cfg(test)]
+mod projection_tests;
+
+#[cfg(test)]
+mod input_tests;

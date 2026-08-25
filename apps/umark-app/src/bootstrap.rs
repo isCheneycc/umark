@@ -16,7 +16,8 @@ use umark_ui::{
 
 #[cfg(debug_assertions)]
 use umark_ui::actions::{
-    RequestNativeTermination, ShowImeSpike, ShowLowLevelInputSpike, ShowSourceEditorDevelopment,
+    RequestNativeTermination, ShowImeSpike, ShowLowLevelInputSpike, ShowRichEditorDevelopment,
+    ShowSourceEditorDevelopment,
 };
 
 pub fn run() {
@@ -106,6 +107,7 @@ pub fn run() {
             let mut menus = menus;
             menus.push(Menu::new("Developer").items([
                 MenuItem::action("Source Editor Demo", ShowSourceEditorDevelopment),
+                MenuItem::action("Rich Editor Demo", ShowRichEditorDevelopment),
                 MenuItem::action("IME Spike", ShowImeSpike),
                 MenuItem::action("Low-Level Input Spike", ShowLowLevelInputSpike),
                 MenuItem::separator(),

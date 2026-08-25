@@ -1,8 +1,8 @@
 //! Application-shell actions and key bindings.
 //!
 //! Shell shortcuts are registered once from [`crate::init`]. Editing actions
-//! remain owned by `umark-source-editor`, so menu and keyboard dispatch both
-//! reach the focused formal editor instead of a UI-layer proxy.
+//! remain owned by the Source and Rich editor crates, so keyboard dispatch
+//! reaches the focused editor instead of a UI-layer text proxy.
 
 use gpui::{App, KeyBinding, actions};
 
@@ -78,6 +78,8 @@ actions!(
 actions!(
     umark_shell_developer,
     [
+        /// Opens the source-driven Rich Editor development surface.
+        ShowRichEditorDevelopment,
         /// Requests the same native AppKit termination path used by Dock Quit.
         RequestNativeTermination,
     ]

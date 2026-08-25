@@ -109,8 +109,11 @@ pub use crate::autosave_recovery::{
 
 #[cfg(debug_assertions)]
 use crate::{
-    actions::{RequestNativeTermination, ShowImeSpike, ShowLowLevelInputSpike},
+    actions::{
+        RequestNativeTermination, ShowImeSpike, ShowLowLevelInputSpike, ShowRichEditorDevelopment,
+    },
     ime_spike_page::ImeSpikePage,
+    rich_editor_demo::{RICH_EDITOR_DEMO_TEXT, RichEditorDemo},
     spike_page::SpikePage,
 };
 
@@ -536,6 +539,7 @@ impl Render for SplitResizeDrag {
 enum DeveloperSurface {
     ImeSpike,
     LowLevelInputSpike,
+    RichEditor,
 }
 
 #[derive(Debug)]
@@ -980,6 +984,8 @@ pub struct UmarkRoot {
     tab_scroll: ScrollHandle,
     demo_document: Entity<DocumentBuffer>,
     source_editor_demo: Entity<SourceEditorDemo>,
+    #[cfg(debug_assertions)]
+    rich_editor_demo: Entity<RichEditorDemo>,
     workspace_ui: WorkspaceUiModel,
     tabs: TabModel,
     sessions: HashMap<DocumentSessionId, UiDocumentSession>,
@@ -1065,7 +1071,7 @@ pub struct UmarkRoot {
 }
 
 impl UmarkRoot {
-    /// Creates an honest Welcome shell and exactly one demo document entity.
+    /// Creates an honest Welcome shell and one document per development demo.
     ///
     /// Construction deliberately fails closed. The application must first
     /// attach its application-level coordinator and only then call
@@ -1085,6 +1091,12 @@ impl UmarkRoot {
                 window,
                 cx,
             )
+        });
+        #[cfg(debug_assertions)]
+        let rich_demo_document = cx.new(|_| DocumentBuffer::from_text(RICH_EDITOR_DEMO_TEXT));
+        #[cfg(debug_assertions)]
+        let rich_editor_demo = cx.new(|cx| {
+            RichEditorDemo::new(rich_demo_document, state.resolved_theme.clone(), window, cx)
         });
         let shell_focus = cx.focus_handle();
         let tree_focus = cx.focus_handle().tab_stop(true);
@@ -1134,6 +1146,8 @@ impl UmarkRoot {
             tab_scroll,
             demo_document,
             source_editor_demo,
+            #[cfg(debug_assertions)]
+            rich_editor_demo,
             workspace_ui: WorkspaceUiModel::new(),
             tabs: TabModel::new(),
             sessions: HashMap::new(),
@@ -1225,7 +1239,7 @@ impl UmarkRoot {
         &self.state
     }
 
-    /// Returns the single shell-owned demo document.
+    /// Returns the shell-owned Source Editor demo document.
     #[must_use]
     pub const fn demo_document(&self) -> &Entity<DocumentBuffer> {
         &self.demo_document
@@ -3641,6 +3655,9 @@ impl UmarkRoot {
         let theme = self.state.resolved_theme.clone();
         sync_component_theme(&theme, cx);
         self.source_editor_demo
+            .update(cx, |demo, cx| demo.set_theme(theme.clone(), cx));
+        #[cfg(debug_assertions)]
+        self.rich_editor_demo
             .update(cx, |demo, cx| demo.set_theme(theme.clone(), cx));
         for session in self.sessions.values() {
             if let DocumentLoadState::Ready { session, .. } = &session.load_state {
@@ -11406,12 +11423,29 @@ impl UmarkRoot {
         cx.notify();
     }
 
+    #[cfg(debug_assertions)]
+    fn show_rich_editor_development_action(
+        &mut self,
+        _: &ShowRichEditorDevelopment,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.invalidate_pending_restore(cx);
+        self.developer_surface = Some(DeveloperSurface::RichEditor);
+        cx.defer_in(window, |this, window, cx| {
+            this.rich_editor_demo
+                .update(cx, |demo, cx| demo.focus_editor(window, cx));
+        });
+        cx.notify();
+    }
+
     fn surface_label(&self) -> &'static str {
         #[cfg(debug_assertions)]
         if let Some(surface) = self.developer_surface {
             return match surface {
                 DeveloperSurface::ImeSpike => "Dev: IME Spike",
                 DeveloperSurface::LowLevelInputSpike => "Dev: Low-Level Input Spike",
+                DeveloperSurface::RichEditor => "Dev: Rich Editor",
             };
         }
 
@@ -11887,6 +11921,7 @@ impl UmarkRoot {
                         |page| page.into_any_element(),
                     )
                 }
+                DeveloperSurface::RichEditor => self.rich_editor_demo.clone().into_any_element(),
             };
         }
 
@@ -12729,6 +12764,7 @@ impl Render for UmarkRoot {
         let root = {
             root.on_action(cx.listener(Self::show_ime_spike_action))
                 .on_action(cx.listener(Self::show_low_level_input_spike_action))
+                .on_action(cx.listener(Self::show_rich_editor_development_action))
         };
 
         root

@@ -80,13 +80,36 @@ umark-source-editor
 ```
 
 `unicode-segmentation` powers Extended Grapheme Clusters and UAX #29 word
-segments in the boundary engine. `tree-sitter`/`tree-sitter-md` power the
+segments in the Source Editor boundary engine and the independent Rich Editor
+visual-input boundary engine. `tree-sitter`/`tree-sitter-md` power the
 source-highlighting side pipeline; their resolved trees contain regex,
 streaming-iterator, tree-sitter-language, and cc/serde_json build-time only —
 no CLI, Clap, Oniguruma, second GPUI, or network runtime. The pre-existing
 Syntect entry inside pinned `gpui-base` predates Step 6D and is unchanged.
-No internal Umark crate other than `umark-source-editor` may depend on any of
-these.
+Tree-sitter remains exclusive to `umark-source-editor`.
+
+## Rich Editor Dependencies
+
+Step 11A gives `umark-rich-editor` two direct external dependencies already
+present under exact Workspace policy:
+
+```text
+umark-rich-editor
+├── gpui (locked Zed revision)
+├── unicode-segmentation = 1.12.0 (default features)
+├── umark-document
+├── umark-markdown
+├── umark-render-model
+└── umark-theme
+```
+
+GPUI provides only the custom View, shaping, focus, event, and public platform
+input interfaces. `unicode-segmentation` provides Extended Grapheme Cluster and
+word boundaries over bounded source/visual fragments. Rich Editor does not add
+`gpui-component`, Tree-sitter, a parser, a filesystem crate, an async runtime,
+or another internal dependency. Its four internal dependencies are the exact
+edges already reserved by ADR 006; adding external renderer/input packages does
+not change the 15-package internal graph.
 
 ## Document Core Dependencies
 

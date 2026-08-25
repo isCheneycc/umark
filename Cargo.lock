@@ -7340,10 +7340,12 @@ version = "0.1.0"
 name = "umark-rich-editor"
 version = "0.1.0"
 dependencies = [
+ "gpui",
  "umark-document",
  "umark-markdown",
  "umark-render-model",
  "umark-theme",
+ "unicode-segmentation",
 ]
 
 [[package]]
