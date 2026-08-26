@@ -24,6 +24,7 @@ umark-workspace.workspace = true
 
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }
+umark-markdown.workspace = true
 
 [lints]
 workspace = true

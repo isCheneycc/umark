@@ -13,6 +13,8 @@ use umark_render_model::RenderNodeId;
 pub const DEFAULT_OVERSCAN_PIXELS: f32 = 480.0;
 /// Default upper bound for retained measured block heights.
 pub const DEFAULT_MEASUREMENT_CACHE_CAPACITY: usize = 2_048;
+/// Hard ceiling for top-level Preview blocks mounted by one frame plan.
+pub const MAX_MOUNTED_BLOCKS: usize = 512;
 
 const MIN_HEIGHT: f32 = 0.0;
 const DEFAULT_VIEWPORT_WIDTH: f32 = 720.0;
@@ -323,6 +325,7 @@ impl PreviewLayoutPlanner {
         } else {
             self.heights.block_at(overscanned_bottom).saturating_add(1)
         }
+        .min(overscanned_start.saturating_add(MAX_MOUNTED_BLOCKS))
         .min(self.len());
         let top_spacer = self.heights.prefix(overscanned_start);
         let rendered_height = self.heights.range(overscanned_start..overscanned_end);
@@ -632,7 +635,15 @@ mod tests {
             planner.total_height() / 2.0,
         ));
         assert!(range.blocks.len() < 100);
+        assert!(range.blocks.len() <= MAX_MOUNTED_BLOCKS);
         assert!(range.top_spacer > 0.0);
         assert!(range.bottom_spacer > 0.0);
+    }
+
+    #[test]
+    fn tiny_blocks_cannot_exceed_the_per_frame_mount_ceiling() {
+        let planner = PreviewLayoutPlanner::new(estimates(10_000, 0.001), 700.0);
+        let range = planner.visible_range(PreviewViewport::new(700.0, 10_000.0, 0.0));
+        assert_eq!(range.blocks.len(), MAX_MOUNTED_BLOCKS);
     }
 }

@@ -3,13 +3,14 @@
 //! Scope (v0.1): Find / Find Next / Find Previous / Replace Current. No
 //! regex, no replace-all, no cross-document global search.
 //!
-//! Execution boundary: one search generation materializes the committed
-//! snapshot exactly once, on whatever thread runs `SearchJob::run` — never
-//! per render frame. The coordinator retains only identities, match spans,
-//! and the current-match cursor; it never stores document text.
+//! Execution boundary: one search generation scans borrowed Rope chunks on
+//! whatever thread runs `SearchJob::run` — never on a render frame and never
+//! through a full-document `String`. The coordinator retains only identities,
+//! match spans, and the current-match cursor; it never stores document text.
 
 use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use umark_document::{
     AnchorBias, DocumentBuffer, DocumentIdentity, DocumentRevision, DocumentSnapshot, EditKind,
@@ -227,21 +228,35 @@ pub struct SearchJob {
     query: SearchQuery,
     options: SearchOptions,
     ticket: SearchTicket,
+    latest_generation: Arc<AtomicU64>,
 }
 
 impl SearchJob {
     /// Runs the scan synchronously wherever the caller scheduled it.
     #[must_use]
     pub fn run(self) -> SearchCompletion {
-        let matches = if self.snapshot.query.is_empty() {
+        let disposition =
+            if self.latest_generation.load(Ordering::Acquire) == self.ticket.generation.get() {
+                SearchDisposition::Completed
+            } else {
+                SearchDisposition::ObsoleteBeforeRun
+            };
+        let matches = if disposition == SearchDisposition::ObsoleteBeforeRun
+            || self.snapshot.query.is_empty()
+        {
             Vec::new()
         } else {
-            find_matches(&self.snapshot.text, &self.query.text, &self.options)
+            find_matches_in_chunks(
+                self.snapshot.document.chunks(),
+                &self.query.text,
+                &self.options,
+            )
         };
         SearchCompletion {
             ticket: self.ticket,
             fingerprint: fingerprint(&self.query, &self.options),
             matches: Arc::from(matches.into_boxed_slice()),
+            disposition,
         }
     }
 }
@@ -255,7 +270,7 @@ struct SearchSnapshot {
     query: SearchQuery,
     #[allow(dead_code, reason = "echoed into the completion fingerprint")]
     options: SearchOptions,
-    text: Arc<str>,
+    document: DocumentSnapshot,
 }
 
 /// The immutable result of one [`SearchJob`].
@@ -264,6 +279,16 @@ pub struct SearchCompletion {
     ticket: SearchTicket,
     fingerprint: u64,
     matches: Arc<[SearchMatch]>,
+    disposition: SearchDisposition,
+}
+
+/// Observable execution state for one search job.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SearchDisposition {
+    /// The complete chunk-aware scan ran.
+    Completed,
+    /// A newer generation existed before the queued scan began.
+    ObsoleteBeforeRun,
 }
 
 impl SearchCompletion {
@@ -277,6 +302,12 @@ impl SearchCompletion {
     #[must_use]
     pub fn matches(&self) -> &[SearchMatch] {
         &self.matches
+    }
+
+    /// Returns whether scanning ran or was skipped before work began.
+    #[must_use]
+    pub const fn disposition(&self) -> SearchDisposition {
+        self.disposition
     }
 }
 
@@ -335,17 +366,19 @@ pub struct SearchCoordinator {
     latest: Option<(SearchTicket, SearchQuery, SearchOptions)>,
     result: Option<SearchResultSet>,
     delivered: Option<SearchTicket>,
+    latest_generation: Arc<AtomicU64>,
 }
 
 impl SearchCoordinator {
     /// Creates an unbound coordinator.
     #[must_use]
-    pub const fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             identity: None,
             latest: None,
             result: None,
             delivered: None,
+            latest_generation: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -396,19 +429,22 @@ impl SearchCoordinator {
             generation,
             revision: snapshot.revision(),
         };
+        self.latest_generation
+            .store(ticket.generation.get(), Ordering::Release);
         self.latest = Some((ticket, query.clone(), *options));
         let job_snapshot = SearchSnapshot {
             revision: snapshot.revision(),
             identity: snapshot.document_identity().clone(),
             query: query.clone(),
             options: *options,
-            text: Arc::from(snapshot.materialize_text().into_boxed_str()),
+            document: snapshot.clone(),
         };
         Ok(SearchPreparation::Job(SearchJob {
             snapshot: job_snapshot,
             query: query.clone(),
             options: *options,
             ticket,
+            latest_generation: Arc::clone(&self.latest_generation),
         }))
     }
 
@@ -454,6 +490,7 @@ impl SearchCoordinator {
 
     /// Clears results when the query empties or the bar closes.
     pub fn clear(&mut self) {
+        self.latest_generation.store(0, Ordering::Release);
         self.result = None;
         self.latest = None;
         self.delivered = None;
@@ -467,44 +504,72 @@ impl Default for SearchCoordinator {
 }
 
 /// Byte-level scan with optional ASCII case folding.
-fn find_matches(text: &str, needle: &str, options: &SearchOptions) -> Vec<SearchMatch> {
+fn find_matches_in_chunks<'a>(
+    chunks: impl IntoIterator<Item = &'a str>,
+    needle: &str,
+    options: &SearchOptions,
+) -> Vec<SearchMatch> {
     let fold = !options.case_sensitive && options.ascii_case_insensitive;
-    let haystack_owner: String;
-    let needle_owner: String;
-    let (haystack, needle_ref): (&str, &str) = if fold {
-        haystack_owner = text.to_ascii_lowercase();
-        needle_owner = needle.to_ascii_lowercase();
-        (&haystack_owner, &needle_owner)
-    } else {
-        (text, needle)
-    };
-
-    let hay = haystack.as_bytes();
-    let nee = needle_ref.as_bytes();
+    let needle_bytes = needle.as_bytes();
     let mut matches = Vec::new();
-    if nee.is_empty() || nee.len() > hay.len() {
+    if needle_bytes.is_empty() {
         return matches;
     }
-    let mut position = 0usize;
-    while position + nee.len() <= hay.len() {
-        if &hay[position..position + nee.len()] == nee {
-            // Accept only whole-byte sequences that align with char boundaries.
-            if text.is_char_boundary(position) && text.is_char_boundary(position + nee.len()) {
-                if let Ok(span) = SourceSpan::try_new(
-                    Utf8Offset::new(position),
-                    Utf8Offset::new(position + nee.len()),
-                ) {
+
+    let folded_needle = needle_bytes
+        .iter()
+        .map(|byte| fold_ascii(*byte, fold))
+        .collect::<Vec<_>>();
+    let prefix = kmp_prefix(&folded_needle);
+    let mut matched = 0usize;
+    let mut absolute = 0usize;
+
+    for chunk in chunks {
+        for byte in chunk.as_bytes() {
+            let candidate = fold_ascii(*byte, fold);
+            while matched > 0 && candidate != folded_needle[matched] {
+                matched = prefix[matched - 1];
+            }
+            if candidate == folded_needle[matched] {
+                matched += 1;
+            }
+            absolute += 1;
+            if matched == folded_needle.len() {
+                let start = absolute - folded_needle.len();
+                if let Ok(span) =
+                    SourceSpan::try_new(Utf8Offset::new(start), Utf8Offset::new(absolute))
+                {
                     matches.push(SearchMatch { span });
                 }
-                position += nee.len();
-            } else {
-                position += 1;
+                // Preserve the original non-overlapping match semantics.
+                matched = 0;
             }
-        } else {
-            position += 1;
         }
     }
     matches
+}
+
+fn kmp_prefix(needle: &[u8]) -> Vec<usize> {
+    let mut prefix = vec![0usize; needle.len()];
+    let mut matched = 0usize;
+    for index in 1..needle.len() {
+        while matched > 0 && needle[index] != needle[matched] {
+            matched = prefix[matched - 1];
+        }
+        if needle[index] == needle[matched] {
+            matched += 1;
+        }
+        prefix[index] = matched;
+    }
+    prefix
+}
+
+const fn fold_ascii(byte: u8, fold: bool) -> u8 {
+    if fold && byte.is_ascii_uppercase() {
+        byte + (b'a' - b'A')
+    } else {
+        byte
+    }
 }
 
 fn fingerprint(query: &SearchQuery, options: &SearchOptions) -> u64 {
@@ -550,4 +615,38 @@ pub fn replace_current(
         changed: outcome.is_changed(),
         committed_to_history: outcome.is_committed_to_history(),
     })
+}
+
+#[cfg(test)]
+mod chunk_search_tests {
+    use super::{SearchOptions, find_matches_in_chunks};
+
+    #[test]
+    fn finds_non_overlapping_matches_across_storage_chunks() {
+        let matches = find_matches_in_chunks(
+            ["prefix nee", "dle and NEED", "LE suffix"],
+            "needle",
+            &SearchOptions::default(),
+        );
+        assert_eq!(matches.len(), 2);
+        assert_eq!(matches[0].start().get(), 7);
+        assert_eq!(matches[0].end().get(), 13);
+        assert_eq!(matches[1].start().get(), 18);
+        assert_eq!(matches[1].end().get(), 24);
+    }
+
+    #[test]
+    fn preserves_non_overlapping_and_unicode_byte_offsets() {
+        let matches = find_matches_in_chunks(
+            ["中", "文😀aaaa"],
+            "aa",
+            &SearchOptions {
+                case_sensitive: true,
+                ascii_case_insensitive: false,
+            },
+        );
+        assert_eq!(matches.len(), 2);
+        assert_eq!(matches[0].start().get(), "中文😀".len());
+        assert_eq!(matches[1].start().get(), "中文😀aa".len());
+    }
 }

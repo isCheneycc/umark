@@ -7535,6 +7535,7 @@ dependencies = [
  "umark-assets",
  "umark-document",
  "umark-macos",
+ "umark-markdown",
  "umark-preview",
  "umark-rich-editor",
  "umark-source-editor",

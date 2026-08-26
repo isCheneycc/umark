@@ -14,6 +14,10 @@ use crate::projection_map::{
     ReplacementVisualKind, ReplacementVisualPart, VisualSegmentKind, VisualSourceMapBuilder,
     transformed_source_span,
 };
+
+/// The editor owns only its current projection. Reconciliation consumes or
+/// replaces it and never retains a revision history of semantic trees.
+pub const MAX_RETAINED_PROJECTIONS: usize = 1;
 use crate::visual_text_index::{VisualRange, VisualUtf8Offset, VisualUtf16Offset};
 
 /// Result of updating a projection immediately after one document operation.

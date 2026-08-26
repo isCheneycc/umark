@@ -138,9 +138,11 @@ pub use crate::autosave_recovery::{
 #[cfg(debug_assertions)]
 use crate::{
     actions::{
-        RequestNativeTermination, ShowImeSpike, ShowLowLevelInputSpike, ShowRichEditorDevelopment,
+        RequestNativeTermination, ShowImeSpike, ShowLowLevelInputSpike, ShowPerformanceLab,
+        ShowRichEditorDevelopment,
     },
     ime_spike_page::ImeSpikePage,
+    performance_lab::PerformanceLab,
     rich_editor_demo::{RICH_EDITOR_DEMO_TEXT, RichEditorDemo},
     spike_page::SpikePage,
 };
@@ -612,6 +614,7 @@ impl Render for SplitResizeDrag {
 enum DeveloperSurface {
     ImeSpike,
     LowLevelInputSpike,
+    PerformanceLab,
     RichEditor,
 }
 
@@ -1072,6 +1075,8 @@ pub struct UmarkRoot {
     source_editor_demo: Entity<SourceEditorDemo>,
     #[cfg(debug_assertions)]
     rich_editor_demo: Entity<RichEditorDemo>,
+    #[cfg(debug_assertions)]
+    performance_lab: Entity<PerformanceLab>,
     workspace_ui: WorkspaceUiModel,
     tabs: TabModel,
     sessions: HashMap<DocumentSessionId, UiDocumentSession>,
@@ -1202,6 +1207,8 @@ impl UmarkRoot {
         let rich_editor_demo = cx.new(|cx| {
             RichEditorDemo::new(rich_demo_document, state.resolved_theme.clone(), window, cx)
         });
+        #[cfg(debug_assertions)]
+        let performance_lab = cx.new(|_| PerformanceLab::new());
         let shell_focus = cx.focus_handle();
         let tree_focus = cx.focus_handle().tab_stop(true);
         let tree_scroll = UniformListScrollHandle::new();
@@ -1277,6 +1284,8 @@ impl UmarkRoot {
             source_editor_demo,
             #[cfg(debug_assertions)]
             rich_editor_demo,
+            #[cfg(debug_assertions)]
+            performance_lab,
             workspace_ui: WorkspaceUiModel::new(),
             tabs: TabModel::new(),
             sessions: HashMap::new(),
@@ -13850,12 +13859,25 @@ impl UmarkRoot {
         cx.notify();
     }
 
+    #[cfg(debug_assertions)]
+    fn show_performance_lab_action(
+        &mut self,
+        _: &ShowPerformanceLab,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.invalidate_pending_restore(cx);
+        self.developer_surface = Some(DeveloperSurface::PerformanceLab);
+        cx.notify();
+    }
+
     fn surface_label(&self) -> &'static str {
         #[cfg(debug_assertions)]
         if let Some(surface) = self.developer_surface {
             return match surface {
                 DeveloperSurface::ImeSpike => "Dev: IME Spike",
                 DeveloperSurface::LowLevelInputSpike => "Dev: Low-Level Input Spike",
+                DeveloperSurface::PerformanceLab => "Dev: Performance Lab",
                 DeveloperSurface::RichEditor => "Dev: Rich Editor",
             };
         }
@@ -14598,6 +14620,7 @@ impl UmarkRoot {
                         |page| page.into_any_element(),
                     )
                 }
+                DeveloperSurface::PerformanceLab => self.performance_lab.clone().into_any_element(),
                 DeveloperSurface::RichEditor => self.render_rich_menu_adapter(
                     self.rich_editor_demo.read(cx).editor().clone(),
                     self.rich_editor_demo.clone().into_any_element(),
@@ -15601,6 +15624,7 @@ impl Render for UmarkRoot {
         let root = {
             root.on_action(cx.listener(Self::show_ime_spike_action))
                 .on_action(cx.listener(Self::show_low_level_input_spike_action))
+                .on_action(cx.listener(Self::show_performance_lab_action))
                 .on_action(cx.listener(Self::show_rich_editor_development_action))
         };
 

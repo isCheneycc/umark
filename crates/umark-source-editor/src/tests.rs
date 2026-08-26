@@ -1672,6 +1672,53 @@ fn stale_search_results_are_rejected() {
 }
 
 #[test]
+fn queued_obsolete_search_does_not_scan_the_snapshot() {
+    use crate::search::{
+        SearchAcceptance, SearchCoordinator, SearchDisposition, SearchOptions, SearchPreparation,
+        SearchQuery,
+    };
+    let mut buffer = DocumentBuffer::from_text("old needle");
+    let mut coordinator = SearchCoordinator::new();
+    let old_job = match must(
+        coordinator.prepare(
+            &snapshot(&buffer),
+            &SearchQuery::new("needle"),
+            &SearchOptions::default(),
+        ),
+        "old prepare",
+    ) {
+        SearchPreparation::Job(job) => job,
+        SearchPreparation::Coalesced(_) => panic!("first request must run"),
+    };
+    must(
+        apply_committed_replacement(&mut buffer, collapsed(0), None, "new "),
+        "edit",
+    );
+    let _fresh = match must(
+        coordinator.prepare(
+            &snapshot(&buffer),
+            &SearchQuery::new("new"),
+            &SearchOptions::default(),
+        ),
+        "fresh prepare",
+    ) {
+        SearchPreparation::Job(job) => job,
+        SearchPreparation::Coalesced(_) => panic!("new revision must run"),
+    };
+
+    let completion = old_job.run();
+    assert_eq!(
+        completion.disposition(),
+        SearchDisposition::ObsoleteBeforeRun
+    );
+    assert!(completion.matches().is_empty());
+    assert_eq!(
+        coordinator.accept(&completion),
+        SearchAcceptance::StaleGeneration
+    );
+}
+
+#[test]
 fn replace_current_uses_one_transaction_and_requeries() {
     use crate::search::{SearchCoordinator, SearchOptions, SearchQuery};
     let mut buffer = DocumentBuffer::from_text("cat catalog cat");

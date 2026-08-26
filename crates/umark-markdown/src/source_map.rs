@@ -27,6 +27,9 @@ pub struct SourceMap {
     index_by_id: BTreeMap<RenderNodeId, usize>,
     children_by_id: BTreeMap<RenderNodeId, Vec<RenderNodeId>>,
     position_order: Vec<usize>,
+    /// Maximum span end through each position-order slot. Point queries use
+    /// this interval prefix to stop before unrelated earlier blocks.
+    position_prefix_max_end: Vec<usize>,
 }
 
 impl SourceMap {
@@ -73,14 +76,23 @@ impl SourceMap {
     /// The query works only on typed spans and never materializes Markdown text.
     #[must_use]
     pub fn nodes_containing(&self, offset: Utf8Offset) -> Vec<RenderNodeId> {
-        let mut matches: Vec<_> = self
-            .position_order
-            .iter()
-            .filter_map(|index| self.entries.get(*index))
-            .take_while(|entry| entry.span.start().get() <= offset.get())
-            .filter(|entry| span_contains_position(entry.span, offset))
-            .map(|entry| (entry.id, self.depth_of(entry.id), entry.span.len_bytes()))
-            .collect();
+        let upper = self.position_order.partition_point(|index| {
+            self.entries
+                .get(*index)
+                .is_some_and(|entry| entry.span.start().get() <= offset.get())
+        });
+        let mut matches = Vec::new();
+        for position in (0..upper).rev() {
+            if self.position_prefix_max_end[position] < offset.get() {
+                break;
+            }
+            let Some(entry) = self.entries.get(self.position_order[position]) else {
+                continue;
+            };
+            if span_contains_position(entry.span, offset) {
+                matches.push((entry.id, self.depth_of(entry.id), entry.span.len_bytes()));
+            }
+        }
         matches.sort_by_key(|(id, depth, length)| (*depth, core::cmp::Reverse(*length), *id));
         matches.into_iter().map(|(id, _, _)| id).collect()
     }
@@ -88,17 +100,32 @@ impl SourceMap {
     /// Returns the deepest mapped node containing `offset`.
     #[must_use]
     pub fn deepest_node_at(&self, offset: Utf8Offset) -> Option<RenderNodeId> {
-        self.entries
-            .iter()
-            .filter(|entry| span_contains_position(entry.span, offset))
-            .max_by_key(|entry| {
-                (
-                    self.depth_of(entry.id),
-                    core::cmp::Reverse(entry.span.len_bytes()),
-                    entry.id,
-                )
-            })
-            .map(|entry| entry.id)
+        let upper = self.position_order.partition_point(|index| {
+            self.entries
+                .get(*index)
+                .is_some_and(|entry| entry.span.start().get() <= offset.get())
+        });
+        let mut deepest = None;
+        for position in (0..upper).rev() {
+            if self.position_prefix_max_end[position] < offset.get() {
+                break;
+            }
+            let Some(entry) = self.entries.get(self.position_order[position]) else {
+                continue;
+            };
+            if !span_contains_position(entry.span, offset) {
+                continue;
+            }
+            let key = (
+                self.depth_of(entry.id),
+                core::cmp::Reverse(entry.span.len_bytes()),
+                entry.id,
+            );
+            if deepest.is_none_or(|(_, current_key)| key > current_key) {
+                deepest = Some((entry.id, key));
+            }
+        }
+        deepest.map(|(id, _)| id)
     }
 
     /// Returns the containing top-level block at `offset`.
@@ -224,6 +251,7 @@ impl SourceMapBuilder {
                 index_by_id: BTreeMap::new(),
                 children_by_id: BTreeMap::new(),
                 position_order: Vec::new(),
+                position_prefix_max_end: Vec::new(),
             },
         }
     }
@@ -343,6 +371,18 @@ impl SourceMapBuilder {
         self.map.position_order = ordered_entries
             .into_iter()
             .map(|(_, _, _, index)| index)
+            .collect();
+        let mut max_end = 0usize;
+        self.map.position_prefix_max_end = self
+            .map
+            .position_order
+            .iter()
+            .map(|index| {
+                if let Some(entry) = self.map.entries.get(*index) {
+                    max_end = max_end.max(entry.span.end().get());
+                }
+                max_end
+            })
             .collect();
         self.map
     }

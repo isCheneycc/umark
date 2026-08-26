@@ -26,7 +26,9 @@ use crate::editing;
 use crate::editor_state::SourceEditorState;
 use crate::events::SourceEditorEvent;
 use crate::grapheme::GraphemeEngine;
-use crate::highlighting::{SyntaxCoordinator, SyntaxPreparation};
+use crate::highlighting::{
+    SyntaxAcceptance, SyntaxCoordinator, SyntaxDisposition, SyntaxPreparation,
+};
 use crate::navigation::{self, MoveDirection, VisualXProvider};
 use crate::search::{SearchCoordinator, SearchOptions, SearchPreparation, SearchQuery};
 
@@ -131,7 +133,13 @@ impl SourceEditor {
                 cx.spawn(async move |this, cx| {
                     let completion = task.await;
                     let _ = this.update(cx, |editor, cx| {
-                        editor.syntax.accept(&completion);
+                        let disposition = completion.disposition().clone();
+                        let acceptance = editor.syntax.accept(&completion);
+                        if acceptance == SyntaxAcceptance::Accepted
+                            && let SyntaxDisposition::Failed(error) = disposition
+                        {
+                            editor.state.record_error("highlight execution", error);
+                        }
                         cx.notify();
                     });
                 })

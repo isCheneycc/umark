@@ -2,10 +2,27 @@
 
 ## Current milestone
 
-M0 — Step 14A: reproducible performance baseline — **implemented as an
-independent local candidate with 72 locked/offline Criterion benchmarks**
+M0 — Step 14B: targeted performance hardening — **implemented as an
+independent local candidate after the accepted 72-benchmark Step 14A baseline**
 
 ## Outcome
+
+> **Step 14B replaces the measured 20.997-second 10 MiB Tree-sitter path with
+> an explicit 2 MiB plain-source fallback, makes queued obsolete highlight and
+> search jobs exit before expensive work, moves search to a Rope-chunk KMP
+> scan, and adds an interval prefix index to Source Map point queries. On the
+> current Apple M4 Pro, Source Map queries improve from about 253.925 ms to
+> 242 µs and 10 MiB search from about 21.716 ms to 14.261 ms. Formal fixed-seed
+> edit-to-layout P95 is 0.003 ms for both normal 1 MiB and 10 MiB fixtures;
+> first 10 MiB Editor model/layout is usable in about 2.931 ms. Debug builds
+> add Developer → Performance Lab without logging source content. Source,
+> Rich, Preview, image, and background-work limits are explicit ordinary-test
+> contracts. Live AppKit/compositor memory and physical macOS 14 QA remain
+> pending and are not inferred from model-process probes.**
+
+Step 14B's measurements, tradeoffs, memory probes, structural budgets, and
+independent gate are recorded in `docs/PERFORMANCE_RESULTS.md`,
+`docs/PERFORMANCE.md`, and `docs/STEP_14B_HANDOFF.md`.
 
 > **Step 14A adds Criterion 0.8.2 as development-only infrastructure across
 > seven existing crates, deterministic runtime performance fixtures, isolated

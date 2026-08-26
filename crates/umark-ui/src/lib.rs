@@ -21,6 +21,8 @@ pub mod mode_switcher;
 pub mod outline_sidebar;
 #[cfg(any(debug_assertions, feature = "performance-diagnostics"))]
 pub mod performance_diagnostics;
+#[cfg(any(debug_assertions, feature = "performance-diagnostics"))]
+pub mod performance_lab;
 pub mod preview_integration;
 pub mod read_only_document_surface;
 #[cfg(debug_assertions)]

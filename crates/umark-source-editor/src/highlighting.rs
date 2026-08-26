@@ -23,10 +23,16 @@
 
 use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use tree_sitter::{Query, QueryCursor, StreamingIterator as _, Tree};
 
 use umark_document::{DocumentBuffer, DocumentIdentity, DocumentRevision, DocumentSnapshot};
+
+/// Full Tree-sitter source highlighting is intentionally bounded. Larger
+/// documents remain fully editable and use plain source presentation while
+/// Comrak analysis continues on its independent background lane.
+pub const MAX_FULL_HIGHLIGHT_BYTES: usize = 2 * 1024 * 1024;
 
 /// A resolved semantic highlight class.
 ///
@@ -188,7 +194,12 @@ pub struct SyntaxTicket {
 pub struct SyntaxSnapshot {
     revision: DocumentRevision,
     identity: DocumentIdentity,
-    text: Arc<str>,
+    input: SyntaxInput,
+}
+
+enum SyntaxInput {
+    Text(Arc<str>),
+    SourceTooLarge { source_bytes: usize },
 }
 
 impl SyntaxSnapshot {
@@ -201,11 +212,17 @@ impl SyntaxSnapshot {
         if !snapshot.contains_only_committed_text() {
             return Err(SyntaxError::CompositionActive);
         }
-        let text: Arc<str> = Arc::from(snapshot.materialize_text().into_boxed_str());
+        let input = if snapshot.len_bytes() > MAX_FULL_HIGHLIGHT_BYTES {
+            SyntaxInput::SourceTooLarge {
+                source_bytes: snapshot.len_bytes(),
+            }
+        } else {
+            SyntaxInput::Text(Arc::from(snapshot.materialize_text().into_boxed_str()))
+        };
         Ok(Self {
             revision: snapshot.revision(),
             identity: snapshot.document_identity().clone(),
-            text,
+            input,
         })
     }
 
@@ -226,13 +243,22 @@ impl SyntaxSnapshot {
 pub struct SyntaxJob {
     snapshot: SyntaxSnapshot,
     ticket: SyntaxTicket,
+    latest_generation: Arc<AtomicU64>,
 }
 
 impl SyntaxJob {
     /// Creates a job from a prepared snapshot.
     #[must_use]
-    pub const fn new(snapshot: SyntaxSnapshot, ticket: SyntaxTicket) -> Self {
-        Self { snapshot, ticket }
+    fn new(
+        snapshot: SyntaxSnapshot,
+        ticket: SyntaxTicket,
+        latest_generation: Arc<AtomicU64>,
+    ) -> Self {
+        Self {
+            snapshot,
+            ticket,
+            latest_generation,
+        }
     }
 
     /// The job's ticket.
@@ -243,16 +269,52 @@ impl SyntaxJob {
 
     /// Runs the parser and query pipeline synchronously.
     ///
-    /// Parse or query failures degrade to `Plain` (an empty span set) rather
-    /// than poisoning the editor; only identity/revision problems are errors.
+    /// Parse/query failure, large-source fallback, and pre-run obsolescence are
+    /// explicit completion dispositions. None mutates the document.
     #[must_use]
     pub fn run(self) -> SyntaxCompletion {
-        let spans = highlight_text(&self.snapshot.text).unwrap_or_default();
+        let (spans, disposition) =
+            if self.latest_generation.load(Ordering::Acquire) != self.ticket.generation.get() {
+                (Vec::new(), SyntaxDisposition::ObsoleteBeforeRun)
+            } else {
+                match self.snapshot.input {
+                    SyntaxInput::SourceTooLarge { source_bytes } => (
+                        Vec::new(),
+                        SyntaxDisposition::SourceTooLarge {
+                            source_bytes,
+                            limit_bytes: MAX_FULL_HIGHLIGHT_BYTES,
+                        },
+                    ),
+                    SyntaxInput::Text(text) => match highlight_text(&text) {
+                        Ok(spans) => (spans, SyntaxDisposition::Highlighted),
+                        Err(error) => (Vec::new(), SyntaxDisposition::Failed(error)),
+                    },
+                }
+            };
         SyntaxCompletion {
             ticket: self.ticket,
             spans: Arc::from(spans.into_boxed_slice()),
+            disposition,
         }
     }
+}
+
+/// Observable outcome of a source-highlighting job.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SyntaxDisposition {
+    /// Tree-sitter and its queries completed normally.
+    Highlighted,
+    /// The committed source exceeded the explicit full-highlight budget.
+    SourceTooLarge {
+        /// Captured committed byte length.
+        source_bytes: usize,
+        /// Configured byte ceiling.
+        limit_bytes: usize,
+    },
+    /// A newer generation existed before this queued job began parsing.
+    ObsoleteBeforeRun,
+    /// Tree-sitter or its query failed; details remain observable.
+    Failed(SyntaxError),
 }
 
 /// The immutable result of one [`SyntaxJob`].
@@ -260,6 +322,7 @@ impl SyntaxJob {
 pub struct SyntaxCompletion {
     ticket: SyntaxTicket,
     spans: Arc<[HighlightSpan]>,
+    disposition: SyntaxDisposition,
 }
 
 impl SyntaxCompletion {
@@ -273,6 +336,12 @@ impl SyntaxCompletion {
     #[must_use]
     pub fn spans(&self) -> &[HighlightSpan] {
         &self.spans
+    }
+
+    /// Returns the explicit job outcome.
+    #[must_use]
+    pub const fn disposition(&self) -> &SyntaxDisposition {
+        &self.disposition
     }
 }
 
@@ -298,19 +367,21 @@ pub enum SyntaxAcceptance {
 pub struct SyntaxCoordinator {
     identity: Option<DocumentIdentity>,
     latest: Option<SyntaxTicket>,
-    accepted: Option<(SyntaxTicket, Arc<[HighlightSpan]>)>,
+    accepted: Option<(SyntaxTicket, Arc<[HighlightSpan]>, SyntaxDisposition)>,
     delivered: Option<SyntaxTicket>,
+    latest_generation: Arc<AtomicU64>,
 }
 
 impl SyntaxCoordinator {
     /// Creates an unbound coordinator.
     #[must_use]
-    pub const fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             identity: None,
             latest: None,
             accepted: None,
             delivered: None,
+            latest_generation: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -355,11 +426,14 @@ impl SyntaxCoordinator {
             generation,
             revision: snapshot.revision(),
         };
+        self.latest_generation
+            .store(ticket.generation.get(), Ordering::Release);
         self.latest = Some(ticket);
         let syntax_snapshot = SyntaxSnapshot::from_committed(snapshot)?;
         Ok(SyntaxPreparation::Job(SyntaxJob::new(
             syntax_snapshot,
             ticket,
+            Arc::clone(&self.latest_generation),
         )))
     }
 
@@ -381,21 +455,33 @@ impl SyntaxCoordinator {
             return SyntaxAcceptance::Duplicate;
         }
         self.delivered = Some(ticket);
-        self.accepted = Some((ticket, Arc::clone(&completion.spans)));
+        self.accepted = Some((
+            ticket,
+            Arc::clone(&completion.spans),
+            completion.disposition.clone(),
+        ));
         SyntaxAcceptance::Accepted
     }
 
     /// The accepted spans for the current revision, if any.
     #[must_use]
     pub fn current(&self) -> Option<&[HighlightSpan]> {
-        self.accepted.as_ref().map(|(_, spans)| spans.as_ref())
+        self.accepted.as_ref().map(|(_, spans, _)| spans.as_ref())
+    }
+
+    /// The explicit disposition accepted for the current revision.
+    #[must_use]
+    pub fn current_disposition(&self) -> Option<&SyntaxDisposition> {
+        self.accepted
+            .as_ref()
+            .map(|(_, _, disposition)| disposition)
     }
 
     /// The revision the accepted spans belong to.
     #[must_use]
     pub const fn current_revision(&self) -> Option<DocumentRevision> {
         match &self.accepted {
-            Some((ticket, _)) => Some(ticket.revision),
+            Some((ticket, _, _)) => Some(ticket.revision),
             None => None,
         }
     }
@@ -682,14 +768,17 @@ pub fn highlight_buffer(buffer: &DocumentBuffer) -> Result<Vec<HighlightSpan>, S
         .committed_snapshot()
         .map_err(|_| SyntaxError::CompositionActive)?;
     let syntax_snapshot = SyntaxSnapshot::from_committed(&snapshot)?;
-    highlight_text(&syntax_snapshot.text)
+    match syntax_snapshot.input {
+        SyntaxInput::Text(text) => highlight_text(&text),
+        SyntaxInput::SourceTooLarge { .. } => Ok(Vec::new()),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        HighlightClass, HighlightSpan, SyntaxAcceptance, SyntaxCoordinator, SyntaxGeneration,
-        highlight_buffer,
+        HighlightClass, HighlightSpan, MAX_FULL_HIGHLIGHT_BYTES, SyntaxAcceptance,
+        SyntaxCoordinator, SyntaxDisposition, SyntaxGeneration, highlight_buffer,
     };
 
     fn must<T, E: std::fmt::Display>(result: Result<T, E>, context: &str) -> T {
@@ -942,6 +1031,60 @@ mod tests {
             super::SyntaxSnapshot::from_committed(&buffer.snapshot()),
             Err(super::SyntaxError::CompositionActive)
         ));
+    }
+
+    #[test]
+    fn oversized_source_uses_observable_plain_fallback_without_materialization() {
+        let text = "a".repeat(MAX_FULL_HIGHLIGHT_BYTES + 1);
+        let buffer = umark_document::DocumentBuffer::from_text(&text);
+        let mut coordinator = SyntaxCoordinator::new();
+        let job = match must(coordinator.prepare(&snapshot_of(&buffer)), "prepare") {
+            super::SyntaxPreparation::Job(job) => job,
+            super::SyntaxPreparation::Coalesced(_) => panic!("first request must run"),
+        };
+        let completion = job.run();
+        assert_eq!(
+            completion.disposition(),
+            &SyntaxDisposition::SourceTooLarge {
+                source_bytes: MAX_FULL_HIGHLIGHT_BYTES + 1,
+                limit_bytes: MAX_FULL_HIGHLIGHT_BYTES,
+            }
+        );
+        assert!(completion.spans().is_empty());
+        assert_eq!(coordinator.accept(&completion), SyntaxAcceptance::Accepted);
+        assert_eq!(
+            coordinator.current_disposition(),
+            Some(completion.disposition())
+        );
+    }
+
+    #[test]
+    fn queued_obsolete_job_does_not_start_tree_sitter() {
+        let mut buffer = umark_document::DocumentBuffer::from_text("# old\n");
+        let mut coordinator = SyntaxCoordinator::new();
+        let old_job = match must(coordinator.prepare(&snapshot_of(&buffer)), "old") {
+            super::SyntaxPreparation::Job(job) => job,
+            super::SyntaxPreparation::Coalesced(_) => panic!("first request must run"),
+        };
+        apply_edit(&mut buffer);
+        let fresh_job = match must(coordinator.prepare(&snapshot_of(&buffer)), "fresh") {
+            super::SyntaxPreparation::Job(job) => job,
+            super::SyntaxPreparation::Coalesced(_) => panic!("new revision must run"),
+        };
+
+        let obsolete = old_job.run();
+        assert_eq!(
+            obsolete.disposition(),
+            &SyntaxDisposition::ObsoleteBeforeRun
+        );
+        assert_eq!(
+            coordinator.accept(&obsolete),
+            SyntaxAcceptance::StaleGeneration
+        );
+
+        let fresh = fresh_job.run();
+        assert_eq!(fresh.disposition(), &SyntaxDisposition::Highlighted);
+        assert_eq!(coordinator.accept(&fresh), SyntaxAcceptance::Accepted);
     }
 
     #[test]

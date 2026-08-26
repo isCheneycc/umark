@@ -89,10 +89,16 @@ impl ViewportCache {
     pub fn new(capacity: usize) -> Self {
         Self {
             entries: HashMap::new(),
-            capacity: capacity.max(1),
+            capacity: capacity.clamp(1, DEFAULT_CACHE_CAPACITY),
             hits: 0,
             misses: 0,
         }
+    }
+
+    /// Effective entry ceiling after applying the product-wide hard cap.
+    #[must_use]
+    pub const fn capacity(&self) -> usize {
+        self.capacity
     }
 
     /// Returns the cached shaped line for `key`.
@@ -282,6 +288,9 @@ impl SourceEditorViewport {
 
 /// Default shaped-line cache capacity.
 pub const DEFAULT_CACHE_CAPACITY: usize = 256;
+/// Maximum source bytes represented by default cached shaped-line inputs.
+/// Every production insertion first applies [`MAX_SHAPE_BYTES_PER_LINE`].
+pub const MAX_CACHE_SHAPED_TEXT_BYTES: usize = DEFAULT_CACHE_CAPACITY * MAX_SHAPE_BYTES_PER_LINE;
 
 /// Clamps a vertical offset into `[0, content - viewport]`.
 #[must_use]
@@ -362,6 +371,16 @@ mod tests {
         assert!(cache.hits() >= 1);
         assert!(cache.get(&key_at(new, 9)).is_none(), "absent key misses");
         assert!(cache.misses() >= 1);
+    }
+
+    #[test]
+    fn cache_capacity_and_shaped_text_budget_have_hard_product_ceilings() {
+        let cache = ViewportCache::new(usize::MAX);
+        assert_eq!(cache.capacity(), super::DEFAULT_CACHE_CAPACITY);
+        assert_eq!(
+            super::MAX_CACHE_SHAPED_TEXT_BYTES,
+            super::DEFAULT_CACHE_CAPACITY * super::MAX_SHAPE_BYTES_PER_LINE
+        );
     }
 
     #[test]

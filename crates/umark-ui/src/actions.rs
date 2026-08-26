@@ -80,6 +80,8 @@ actions!(
     [
         /// Opens the source-driven Rich Editor development surface.
         ShowRichEditorDevelopment,
+        /// Opens the deterministic production-pipeline Performance Lab.
+        ShowPerformanceLab,
         /// Cancels the Debug Rich Editor's modal link edit surface.
         CancelRichLinkEdit,
         /// Requests the same native AppKit termination path used by Dock Quit.

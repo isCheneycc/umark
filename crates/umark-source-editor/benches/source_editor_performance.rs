@@ -9,7 +9,9 @@ use umark_document::{
     Utf8Offset,
 };
 use umark_source_editor::grapheme::GraphemeEngine;
-use umark_source_editor::highlighting::{SyntaxAcceptance, SyntaxCoordinator, SyntaxPreparation};
+use umark_source_editor::highlighting::{
+    SyntaxAcceptance, SyntaxCoordinator, SyntaxDisposition, SyntaxPreparation,
+};
 use umark_source_editor::layout::plan_visible_lines;
 use umark_source_editor::search::{
     SearchCoordinator, SearchOptions, SearchPreparation, SearchQuery, replace_current,
@@ -142,6 +144,12 @@ fn source_editor_performance(criterion: &mut Criterion) {
             black_box(job.run())
         })
     });
+    let mut highlight_precheck = SyntaxCoordinator::new();
+    let highlight_completion = syntax_job(must(highlight_precheck.prepare(&snapshot))).run();
+    assert!(matches!(
+        highlight_completion.disposition(),
+        SyntaxDisposition::SourceTooLarge { .. }
+    ));
     let mut stale_document = DocumentBuffer::from_text(&ten_mib);
     let old_snapshot = must(stale_document.committed_snapshot());
     let mut stale_syntax_coordinator = SyntaxCoordinator::new();

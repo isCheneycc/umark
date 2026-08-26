@@ -32,7 +32,7 @@ pub use link_handler::{PreviewLink, PreviewLinkKind};
 pub use preview::{NativePreview, PreviewDocumentState, PreviewEvent, PreviewScrollPosition};
 pub use table_renderer::{LARGE_TABLE_ROWS, PreviewTable, PreviewTableDisplay};
 pub use virtualization::{
-    DEFAULT_MEASUREMENT_CACHE_CAPACITY, DEFAULT_OVERSCAN_PIXELS, PreviewAnchorAdjustment,
-    PreviewBlockEstimate, PreviewBlockMeasurement, PreviewLayoutCache, PreviewLayoutPlanner,
-    PreviewScrollAnchor, PreviewViewport, PreviewVisibleRange,
+    DEFAULT_MEASUREMENT_CACHE_CAPACITY, DEFAULT_OVERSCAN_PIXELS, MAX_MOUNTED_BLOCKS,
+    PreviewAnchorAdjustment, PreviewBlockEstimate, PreviewBlockMeasurement, PreviewLayoutCache,
+    PreviewLayoutPlanner, PreviewScrollAnchor, PreviewViewport, PreviewVisibleRange,
 };
