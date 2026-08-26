@@ -2,7 +2,7 @@
 
 ## Scope and commit
 
-- Step 15A: `2f409fbd3b07c97e4e659242b7bc86b43f85dc8e`.
+- Step 15A: `2f409fbf07b3e8dac1a8153907327fb4ffc97c57`.
 - Subject: `build: add ad-hoc signing and installation verification`.
 - Resolve the independent Step 15B SHA after checkout with:
   `git log -1 --format='%H' --grep='^build: add ad-hoc signing and installation verification$'`.

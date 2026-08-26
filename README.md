@@ -55,3 +55,10 @@ testing a downloaded build. The scripts do not install to `/Applications`.
 The local DMG, fixed SHA-256 record, and release manifest contracts are in
 [`docs/DMG_PACKAGING.md`](docs/DMG_PACKAGING.md) and
 [`docs/RELEASE_ARTIFACTS.md`](docs/RELEASE_ARTIFACTS.md).
+
+Validate the pinned official GitHub workflow policy with
+`./scripts/check-github-workflows.sh`. `make release-dry-run` repeats all
+release-sensitive build and packaging gates locally without creating a tag,
+calling the GitHub API, or publishing a Release. See
+[`docs/GITHUB_ACTIONS.md`](docs/GITHUB_ACTIONS.md) and
+[`docs/GITHUB_RELEASE_WORKFLOW.md`](docs/GITHUB_RELEASE_WORKFLOW.md).

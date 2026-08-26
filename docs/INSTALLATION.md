@@ -55,3 +55,7 @@ same safe document preparation lane as Umark's Open panel.
 
 Because this build is unnotarized, follow the visible first-launch process in
 `docs/UNNOTARIZED_DISTRIBUTION.md`. Do not disable Gatekeeper globally.
+
+Workflow Artifacts use the same three DMG/SHA/manifest names as local builds.
+A successful Workflow Artifact is still ad-hoc signed and unnotarized; it does
+not replace checksum verification or the manual first-launch instructions.

@@ -2,10 +2,29 @@
 
 ## Current milestone
 
-M0 — Step 15C: unnotarized DMG packaging and installation-media verification —
-**implemented as an independent local candidate**
+M0 — Step 15D: GitHub CI, guarded release workflow, and local release dry run —
+**implemented as an independent unpushed candidate**
 
 ## Outcome
+
+> **Step 15D adds arm64 `macos-15` CI and release workflows using only current
+> official Node-24 GitHub Actions pinned to audited full SHAs. Read-only CI
+> runs debug/release Rust gates, FFI/Quick Look probes, final Bundle signing,
+> DMG/SHA/manifest verification, and quarantine smoke before a private
+> Workflow Artifact upload. Release defaults to build-only; publication
+> requires an existing exact Workspace-version tag at the checked-out commit
+> and `gh release create --verify-tag`. It cannot create or push a tag and has
+> no Apple secret, Developer ID, notarization, stapling, third-party Action,
+> or `pull_request_target` surface. The local dry run repeats every
+> release-sensitive gate without changing refs or calling GitHub. Hosted
+> workflow status remains not run until an authorized push; physical macOS 14
+> and installation QA remain Step 16 work.**
+
+The workflow policy, guarded publication model, release checklist, decision,
+notes, and independent handoff are recorded in `docs/GITHUB_ACTIONS.md`,
+`docs/GITHUB_RELEASE_WORKFLOW.md`, `docs/RELEASE_CHECKLIST.md`,
+`docs/adr/044-github-unnotarized-release-pipeline.md`,
+`docs/RELEASE_NOTES_0.1.0.md`, and `docs/STEP_15D_HANDOFF.md`.
 
 > **Step 15C packages the exact ad-hoc-signed production App in a compressed,
 > read-only UDZO HFS+ image whose root contains only Umark.app and an
@@ -1692,11 +1711,11 @@ Step 10C commit is checked out.
 
 Steps 14A–14C provide the reproducible 72-scenario baseline, evidence-driven
 large-document hardening, deterministic release soak, and final performance
-gate. Steps 15A–15C provide the formal Bundle, ad-hoc integrity seal,
-disposable installation verification, and an unnotarized DMG with checksum
-and manifest. They do not publish a release, notarize, or use Developer ID.
-CI and the local release dry run remain Step 15D; physical installation and
-release approval remain later work.
+gate. Steps 15A–15D provide the formal Bundle, ad-hoc integrity seal,
+disposable installation verification, unnotarized DMG/checksum/manifest,
+GitHub workflow definitions, and local release dry run. They do not push,
+create a version tag, publish a Release, notarize, or use Developer ID.
+Physical installation and release approval remain later work.
 
 Workspace Restore V1 intentionally rejects non-UTF-8 paths during JSON
 serialization rather than writing lossy identity. Literal Dock-menu and full
@@ -1706,6 +1725,6 @@ Step 10C native watcher/conflict flows retain their recorded manual status.
 Earlier editor, parser, document, and disk limitations remain as recorded in
 their handoffs.
 
-**Steps 10A–10E, 11A–11D, 12A–12C, 13A–13D, 14A–14C, and 15A–15B have accepted
-independent commits. Step 15C implementation and its locked gate are complete
-in this independent commit. Step 15D has not started.**
+**Steps 10A–10E, 11A–11D, 12A–12C, 13A–13D, 14A–14C, and 15A–15C have accepted
+independent commits. Step 15D implementation and its locked local gate are
+complete in this independent commit. Step 16 has not started.**

@@ -1,0 +1,102 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  MACOSX_DEPLOYMENT_TARGET: "14.0"
+
+jobs:
+  build-test-package:
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - name: Check out exact source
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Require Apple Silicon and configure SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          printf 'SDKROOT=%s\n' "$(xcrun --sdk macosx --show-sdk-path)" >> "$GITHUB_ENV"
+
+      - name: Install pinned Rust toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.97.1 \
+            --profile minimal \
+            --component rustfmt,clippy \
+            --target aarch64-apple-darwin
+          rustup run 1.97.1 rustc --version --verbose
+
+      - name: Verify locked dependency policy
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./scripts/check-gpui-revision.sh
+          ./scripts/check-crate-dependency-graph.sh
+          rustup run 1.97.1 cargo metadata --locked --format-version 1 \
+            > "$RUNNER_TEMP/umark-cargo-metadata.json"
+
+      - name: Check formatting and warnings
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup run 1.97.1 cargo check --workspace --locked
+          rustup run 1.97.1 cargo fmt --all -- --check
+          rustup run 1.97.1 cargo clippy \
+            --workspace \
+            --all-targets \
+            --locked \
+            -- -D warnings
+
+      - name: Run debug and release Workspace tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup run 1.97.1 cargo test --workspace --locked
+          rustup run 1.97.1 cargo test --workspace --release --locked
+
+      - name: Run FFI and Quick Look gates
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./scripts/test-ffi-spike.sh
+          ./scripts/test-quicklook-payload.sh
+          ./scripts/test-quicklook-core-probe.sh
+          ./scripts/test-quicklook.sh
+
+      - name: Build and verify release artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          make app
+          make inspect-app
+          make sign-app
+          make verify-app
+          make dmg
+          make verify-dmg
+          ./scripts/quarantine-release-smoke.sh
+
+      - name: Upload unnotarized release candidate
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: Umark-v0.1.0-arm64-unnotarized
+          if-no-files-found: error
+          retention-days: 14
+          path: |
+            target/distribution/Umark-v0.1.0-arm64-unnotarized.dmg
+            target/distribution/Umark-v0.1.0-arm64-unnotarized.dmg.sha256
+            target/distribution/Umark-v0.1.0-arm64-unnotarized.json

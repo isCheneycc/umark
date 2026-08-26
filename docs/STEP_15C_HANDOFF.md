@@ -2,7 +2,7 @@
 
 ## Accepted lineage
 
-- Step 15A: `2f409fbd3b07c97e4e659242b7bc86b43f85dc8e`
+- Step 15A: `2f409fbf07b3e8dac1a8153907327fb4ffc97c57`
 - Step 15B: `f1e5e62b365857b231ea942e8e1acdfb671e5acc`
 - Step 15C subject: `build: add unnotarized Umark DMG packaging`
 - Query the final Step 15C identity after commit with

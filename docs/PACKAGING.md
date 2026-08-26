@@ -42,6 +42,13 @@ explicit `--force`, and verifies quarantine propagation plus expected
 Gatekeeper rejection on temporary copies. It still does not tag, publish,
 notarize, staple, or bypass Gatekeeper.
 
+Step 15D applies the same scripts on an arm64 `macos-15` GitHub runner. CI is
+read-only and uploads private Workflow Artifacts. Release build-only is the
+default; publication requires an existing, exact version tag and
+`gh release create --verify-tag`. The local `make release-dry-run` force-
+replaces only the exact ignored candidate artifacts, validates their new
+source identity, and never calls GitHub or changes refs.
+
 All destructive staging operations are limited to the exact
 `target/distribution/Umark.app` identity. Packaging scripts do not write to
 `/Applications` and do not request administrator privileges.

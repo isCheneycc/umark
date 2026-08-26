@@ -1,0 +1,108 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish from an existing version tag after all gates pass
+        required: true
+        type: boolean
+        default: false
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  MACOSX_DEPLOYMENT_TARGET: "14.0"
+
+jobs:
+  validate-build-release:
+    runs-on: macos-15
+    timeout-minutes: 120
+    steps:
+      - name: Check out exact release source
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Require Apple Silicon and configure SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          printf 'SDKROOT=%s\n' "$(xcrun --sdk macosx --show-sdk-path)" >> "$GITHUB_ENV"
+
+      - name: Install pinned Rust toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.97.1 \
+            --profile minimal \
+            --component rustfmt,clippy \
+            --target aarch64-apple-darwin
+          rustup run 1.97.1 rustc --version --verbose
+
+      - name: Validate release tag and clean source identity
+        id: context
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          PUBLISH_INPUT: ${{ inputs.publish }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(awk '/^\[workspace.package\]/{seen=1; next} seen && /^version = /{gsub(/[" ]/, "", $3); print $3; exit}' Cargo.toml)"
+          tag="v${version}"
+          publish=false
+          if [[ "$EVENT_NAME" == push || "$PUBLISH_INPUT" == true ]]; then
+            publish=true
+            test "$REF_TYPE" = tag
+            test "$REF_NAME" = "$tag"
+            ./scripts/validate-release-context.sh \
+              --tag "$tag" \
+              --verify-tag \
+              --require-clean
+          else
+            ./scripts/validate-release-context.sh \
+              --tag "$tag" \
+              --require-clean
+          fi
+          printf 'tag=%s\n' "$tag" >> "$GITHUB_OUTPUT"
+          printf 'publish=%s\n' "$publish" >> "$GITHUB_OUTPUT"
+
+      - name: Run complete local release dry run
+        shell: bash
+        run: ./scripts/release-dry-run.sh
+
+      - name: Upload verified unnotarized artifacts
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: Umark-v0.1.0-arm64-unnotarized
+          if-no-files-found: error
+          retention-days: 30
+          path: |
+            target/distribution/Umark-v0.1.0-arm64-unnotarized.dmg
+            target/distribution/Umark-v0.1.0-arm64-unnotarized.dmg.sha256
+            target/distribution/Umark-v0.1.0-arm64-unnotarized.json
+
+      - name: Publish existing verified tag
+        if: steps.context.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.context.outputs.tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh release create "$RELEASE_TAG" \
+            --verify-tag \
+            --title "Umark 0.1.0" \
+            --notes-file docs/RELEASE_NOTES_0.1.0.md \
+            target/distribution/Umark-v0.1.0-arm64-unnotarized.dmg \
+            target/distribution/Umark-v0.1.0-arm64-unnotarized.dmg.sha256 \
+            target/distribution/Umark-v0.1.0-arm64-unnotarized.json
