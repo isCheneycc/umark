@@ -2,11 +2,35 @@
 
 ## Current milestone
 
-M0 — Step 11D: Final Edit / Preview / Split Integration — **implemented and
-accepted by the locked automated gate; independent local completion commit is
-this change; native/manual interaction evidence pending**
+M0 — Step 13A: Safe Quick Look HTML Renderer — **implemented and accepted by
+the locked automated gate; independent local commit is this change**
 
 ## Outcome
+
+> **Step 13A activates the renderer-neutral `umark-render-html` boundary over
+> `RenderDocument` and semantic Quick Look theme/typography values. It emits a
+> complete bounded HTML5 document, strict no-script/no-network CSP, controlled
+> Light/Dark CSS, inert Raw HTML/front matter/diagram handling, safe link
+> classification, and unique renderer-generated CID attachment requests
+> without parsing Markdown or reading files. Atomic block publication and
+> explicit paragraph/code/table/list/attachment/nesting/diagnostic ceilings
+> keep dynamic 10 MiB input inside a 16 MiB valid UTF-8 HTML envelope with one
+> visible truncation notice. The crate retains only `umark-render-model` and
+> `umark-theme` dependencies and adds no third-party package.**
+
+The Step 13A gate passes 18 focused renderer tests and 1,158 complete
+Workspace tests, warning-denied Workspace Clippy and renderer Rustdoc, exact
+dependency/GPUI guards, and the existing FFI `F1` arm64/macOS-minos-14.0
+probe.
+
+Steps 12A–12C are accepted as three independent commits. They provide the
+renderer-neutral attachment core, Finder/clipboard/editor image insertion,
+Recovery-bound Untitled resources, first-Save-As migration, and persisted
+attachment settings. Their final gate passed 17 assets tests, 213 UI tests,
+1,140 complete Workspace tests, and FFI F1; native interaction remains manual
+QA as recorded in `docs/STEP_12C_HANDOFF.md`.
+
+The prior milestone results remain accepted:
 
 > **Step 11D makes Rich Editor the formal Edit surface, retains Native Preview,
 > and keeps Split as Source Editor + Native Preview. Every Ready session owns
@@ -27,8 +51,6 @@ this change; native/manual interaction evidence pending**
 > 14.0. Native visual, Chinese IME, candidate-window, mode, lifecycle, image,
 > 10 MiB interaction, and normal-close QA remains pending user manual
 > verification.**
-
-The prior milestone results remain accepted:
 
 - Step 11C provides exact parser-proven List/Task/Quote/Fenced Code editing,
   bounded Table/Raw/Image/Thematic/diagram fallbacks, real structured GPUI
@@ -1524,12 +1546,10 @@ Step 10C commit is checked out.
 
 ## Remaining scope boundary
 
-Step 11D integrates formal Rich Edit, Native Preview, and Source/Preview Split
-over one Ready session and one document/history/lifecycle authority. It does
-not add Rich Table cell editing, execute diagrams/HTML, fetch remote images, or
-add image insertion/copying/attachment operations. Those resource operations
-remain Step 12 scope. Step 13 Quick Look and later packaging work were not
-executed.
+Step 13A is a pure HTML renderer. It does not expose the formal Quick Look FFI
+payload, decode JSON in Swift, resolve image bytes, create an Extension/Host,
+register with Finder, sign a bundle, notarize, package, or benchmark. Those
+boundaries remain Steps 13B–13D and later work. Step 14 has not been executed.
 
 Workspace Restore V1 intentionally rejects non-UTF-8 paths during JSON
 serialization rather than writing lossy identity. Literal Dock-menu and full
@@ -1539,7 +1559,6 @@ Step 10C native watcher/conflict flows retain their recorded manual status.
 Earlier editor, parser, document, and disk limitations remain as recorded in
 their handoffs.
 
-**Steps 10A through 10E and Steps 11A through 11C have accepted independent
-commits. Step 11D implementation is present; its final locked root-task gate,
-independent commit, and user-native QA remain pending. Step 12 and Step 13 have
-not started.**
+**Steps 10A–10E, 11A–11D, and 12A–12C have accepted independent commits. Step
+13A implementation and its locked gate are complete pending the independent
+commit. Step 13B–13D and Step 14 have not started.**
