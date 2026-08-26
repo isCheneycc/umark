@@ -29,6 +29,12 @@ product after test-only entitlement injection, then audits final plists,
 entitlements, architecture, deployment target, linked frameworks, Rust
 symbols, Bundle fixtures, forbidden APIs, and registration state.
 
+The UTI gate always requires `UniformTypeIdentifiers` to resolve `.md` as
+`net.daringfireball.markdown`. Spotlight is an additional environment probe:
+a real nonmatching `kMDItemContentType` fails, while an explicit `mdls`
+failure or `(null)` from an unindexed Hosted CI checkout is reported as
+`spotlight=unavailable`. It is never reported as verified in that case.
+
 Swift Extension tests cover:
 
 - exact Markdown UTI;

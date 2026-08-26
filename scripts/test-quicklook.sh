@@ -75,10 +75,24 @@ if plutil -convert xml1 -o - "${extension_info}" | grep -Fq '<string>public.text
 fi
 
 actual_uti="$(xcrun swift -e 'import UniformTypeIdentifiers; print(UTType(filenameExtension: "md", conformingTo: .plainText)?.identifier ?? "nil")')"
-spotlight_uti="$(mdls -raw -name kMDItemContentType "${repo_root}/resources/fixtures/gfm.md")"
-if [[ "${actual_uti}" != "${expected_uti}" || "${spotlight_uti}" != "${expected_uti}" ]]; then
-  echo "Current UniformTypeIdentifiers and Spotlight disagree with ${expected_uti}." >&2
+if [[ "${actual_uti}" != "${expected_uti}" ]]; then
+  echo "UniformTypeIdentifiers resolved Markdown as ${actual_uti}, expected ${expected_uti}." >&2
   exit 1
+fi
+set +e
+spotlight_uti="$(mdls -raw -name kMDItemContentType "${repo_root}/resources/fixtures/gfm.md")"
+spotlight_status=$?
+set -e
+if [[ "${spotlight_status}" -ne 0 || -z "${spotlight_uti}" ||
+      "${spotlight_uti}" == "(null)" ]]; then
+  spotlight_state="unavailable"
+  printf 'Spotlight metadata unavailable for the checkout fixture: status=%s value=%s\n' \
+    "${spotlight_status}" "${spotlight_uti:-empty}" >&2
+elif [[ "${spotlight_uti}" != "${expected_uti}" ]]; then
+  echo "Spotlight resolved Markdown as ${spotlight_uti}, expected ${expected_uti}." >&2
+  exit 1
+else
+  spotlight_state="verified"
 fi
 
 codesign --verify --deep --strict "${output_app}" >&2
@@ -189,4 +203,4 @@ if [[ -n "${registration}" ]]; then
 fi
 
 printf '%s\n' \
-  "QLFinderAutoF1 body=passed localImages=placeholder network=disabled uti=${actual_uti} hostArch=arm64 extensionArch=arm64 minos=${deployment_target} registration=${registration_state}"
+  "QLFinderAutoF1 body=passed localImages=placeholder network=disabled uti=${actual_uti} spotlight=${spotlight_state} hostArch=arm64 extensionArch=arm64 minos=${deployment_target} registration=${registration_state}"
