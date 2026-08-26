@@ -17,7 +17,7 @@ expected_version="0.1.0"
 expected_minos="14.0"
 expected_uti="net.daringfireball.markdown"
 
-for tool in plutil xcrun lipo otool strings iconutil rg git; do
+for tool in plutil xcrun lipo otool strings iconutil grep git; do
   if ! command -v "${tool}" >/dev/null 2>&1; then
     echo "Umark App inspection requires ${tool}." >&2
     exit 1
@@ -114,8 +114,9 @@ if otool -L "${extension_binary}" | grep -Fq '/WebKit.framework/'; then
   echo "Quick Look Extension must not link WebKit." >&2
   exit 1
 fi
-if rg -n -g '*.swift' 'WKWebView|WebView|URLSession|dataTask' \
-  "${repo_root}/macos/UmarkQuickLook" "${repo_root}/macos/UmarkQuickLookCore" >/dev/null; then
+if grep -nE 'WKWebView|WebView|URLSession|dataTask' \
+  "${repo_root}/macos/UmarkQuickLook/"*.swift \
+  "${repo_root}/macos/UmarkQuickLookCore/"*.swift >/dev/null; then
   echo "Quick Look production sources contain a forbidden WebView or network surface." >&2
   exit 1
 fi
@@ -155,8 +156,8 @@ while IFS= read -r bundled_file; do
     exit 1
   fi
 done < <(find "${app_bundle}" -type f -print)
-if rg -a -F 'io.umark.quicklook.devhost' "${app_bundle}" >/dev/null || \
-   rg -a -F 'UmarkQuickLookDevHost' "${app_bundle}" >/dev/null; then
+if grep -aRFq 'io.umark.quicklook.devhost' "${app_bundle}" || \
+   grep -aRFq 'UmarkQuickLookDevHost' "${app_bundle}"; then
   echo "Umark App Bundle contains a Development Host identity." >&2
   exit 1
 fi

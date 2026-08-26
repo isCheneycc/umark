@@ -6,8 +6,8 @@ repo_root="$(cd "${script_dir}/.." && pwd)"
 expected_binary="/tmp/umark-quicklook-core-probe"
 expected_output="QLCoreF1 fixtures=7 imageTypes=3 isolatedFailures=4 bridgeCalls=101"
 
-if ! command -v rg >/dev/null 2>&1; then
-  echo "Quick Look Core policy scan requires ripgrep (rg)." >&2
+if ! command -v grep >/dev/null 2>&1; then
+  echo "Quick Look Core policy scan requires grep." >&2
   exit 1
 fi
 
@@ -23,13 +23,14 @@ if [[ "${probe_output}" != "${expected_output}" ]]; then
   exit 1
 fi
 
-if rg -n 'WKWebView|WebView|URLSession|dataTask' \
-  "${repo_root}/macos/UmarkQuickLookCore" \
-  "${repo_root}/macos/QuickLookCoreProbe" >/dev/null; then
+if grep -nE 'WKWebView|WebView|URLSession|dataTask' \
+  "${repo_root}/macos/UmarkQuickLookCore/"*.swift \
+  "${repo_root}/macos/QuickLookCoreProbe/"*.swift >/dev/null; then
   echo "Quick Look Swift Core contains a forbidden WebView or network surface." >&2
   exit 1
 fi
-if rg -n 'https?://' "${repo_root}/macos/UmarkQuickLookCore" >/dev/null; then
+if grep -nE 'https?://' \
+  "${repo_root}/macos/UmarkQuickLookCore/"*.swift >/dev/null; then
   echo "Quick Look Swift Core contains a remote URL." >&2
   exit 1
 fi

@@ -11,8 +11,8 @@ bundle_id="io.umark.quicklook.devhost.preview"
 expected_uti="net.daringfireball.markdown"
 deployment_target="14.0"
 
-if ! command -v rg >/dev/null 2>&1; then
-  echo "Quick Look policy scan requires ripgrep (rg)." >&2
+if ! command -v grep >/dev/null 2>&1; then
+  echo "Quick Look policy scan requires grep." >&2
   exit 1
 fi
 
@@ -156,18 +156,18 @@ for symbol in \
   fi
 done
 
-if rg -n -g '*.swift' 'WKWebView|WebView|URLSession|dataTask' \
-  "${repo_root}/macos/UmarkQuickLook" \
-  "${repo_root}/macos/UmarkQuickLookCore" >/dev/null; then
+if grep -nE 'WKWebView|WebView|URLSession|dataTask' \
+  "${repo_root}/macos/UmarkQuickLook/"*.swift \
+  "${repo_root}/macos/UmarkQuickLookCore/"*.swift >/dev/null; then
   echo "Quick Look production sources contain a forbidden WebView or network surface." >&2
   exit 1
 fi
-if rg -n -g '*.swift' 'https?://' "${repo_root}/macos/UmarkQuickLook" \
-  "${repo_root}/macos/UmarkQuickLookCore" >/dev/null; then
+if grep -nE 'https?://' "${repo_root}/macos/UmarkQuickLook/"*.swift \
+  "${repo_root}/macos/UmarkQuickLookCore/"*.swift >/dev/null; then
   echo "Quick Look production sources contain a remote URL." >&2
   exit 1
 fi
-if rg -n 'startAccessingSecurityScopedResource|NSFilePresenter|NSIsRelatedItemType' \
+if grep -nE 'startAccessingSecurityScopedResource|NSFilePresenter|NSIsRelatedItemType' \
   "${repo_root}/macos/UmarkQuickLook/PreviewProvider.swift" >/dev/null; then
   echo "Quick Look Extension must not attempt to expand Finder file authorization." >&2
   exit 1
@@ -175,7 +175,7 @@ fi
 for placeholder_text in \
   'Local image unavailable in Finder Quick Look' \
   'Open in Umark to view this image'; do
-  if ! rg -Fq "${placeholder_text}" \
+  if ! grep -Fq "${placeholder_text}" \
     "${repo_root}/macos/UmarkQuickLookCore/QuickLookReplyFactory.swift"; then
     echo "Quick Look safe local-image placeholder contract is missing." >&2
     exit 1
