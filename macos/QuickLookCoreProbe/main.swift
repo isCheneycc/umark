@@ -301,6 +301,10 @@ private func verifyLoader(documentURL: URL) throws -> (types: Int, failures: Int
     try require(ordinaryReport.attachments.count == 3, "PNG/JPEG/WebP did not all load")
     try require(ordinaryReport.failures.isEmpty, "ordinary images produced failures")
     try require(
+        ordinaryReport.dispositions.values.allSatisfy { $0 == .loaded },
+        "ordinary images did not receive loaded dispositions"
+    )
+    try require(
         ordinaryReport.attachments["umark-image-1"]?.contentType == .png,
         "PNG type was not detected"
     )
@@ -393,13 +397,26 @@ private func verifyRustFixtures(repoRoot: URL, documentURL: URL) throws -> Int {
         payload: localPayload,
         documentURL: documentURL
     )
-    let localHTMLData = try localPayload.htmlData()
-    try require(replyProduct.htmlData == localHTMLData, "reply HTML Data changed")
+    let replyHTML = String(decoding: replyProduct.htmlData, as: UTF8.self)
+    try require(
+        replyHTML.contains("src=\"cid:umark-image-1\""),
+        "loaded image CID was removed from reply HTML"
+    )
+    try require(
+        replyHTML.contains("Missing image")
+            && !replyHTML.contains("src=\"cid:umark-image-2\""),
+        "missing image did not become a safe placeholder"
+    )
     try require(
         replyProduct.attachedContentIDs == ["umark-image-1"],
         "reply attachment CID dictionary is incorrect"
     )
     try require(replyProduct.attachmentFailures.count == 1, "missing image was not isolated")
+    try require(
+        replyProduct.attachmentDispositions["umark-image-1"] == .loaded
+            && replyProduct.attachmentDispositions["umark-image-2"] == .missing,
+        "reply attachment dispositions are incorrect"
+    )
     try require(replyProduct.reply.stringEncoding == .utf8, "reply encoding is not UTF-8")
     try require(
         Set(replyProduct.reply.attachments.keys) == replyProduct.attachedContentIDs,

@@ -301,6 +301,15 @@ fn unsafe_image_destinations_are_placeholders_without_manifest_entries() {
             .iter()
             .all(|item| item.message.len() < 128)
     );
+    assert!(rendered.html.contains("Remote image not loaded"));
+    assert!(rendered.html.contains("Traversal image rejected"));
+    assert!(rendered.html.contains("Temporary asset unavailable"));
+    assert!(
+        rendered
+            .html
+            .contains("Image rejected by Quick Look safety policy")
+    );
+    assert!(rendered.html.contains("umark-image-placeholder-icon"));
 }
 
 #[test]

@@ -43,10 +43,12 @@ as data and are never forwarded to a system logger.
 
 The decoded HTML is the only body. `QuickLookReplyFactory` converts it to UTF-8
 Data, sets `.utf8` string encoding and a bounded payload/file title, and maps
-successful attachment data under the exact manifest CID. Missing or rejected
-images remain unattached, so the renderer's existing alt placeholder remains
-in HTML. The factory performs no file read in its Quick Look data-creation
-closure; attachment work is complete before the reply is returned.
+successful attachment data under the exact manifest CID. For a failed CID, it
+replaces only the exact renderer-generated figure with a fixed category
+placeholder built from escaped structured alt text. No destination, absolute
+path, or raw NSError enters the HTML. The factory performs no file read in its
+Quick Look data-creation closure; attachment work is complete before the reply
+is returned.
 
 ## Attachment path authority
 
@@ -80,9 +82,12 @@ unsupported types remain placeholders.
 The loader caps the manifest at 32 and unique accepted bytes at 64 MiB. A
 device/inode/size/mtime cache reuses one `Data` value when multiple CIDs refer
 to the same unchanged canonical file and charges its bytes once. Every
-descriptor produces an independent success or bounded failure reason; one
-failure never discards another attachment. The loader performs no network
-request and writes no file.
+descriptor produces an independent, bounded reason and one of `loaded`,
+`unavailableInFinderSandbox`, `missing`, `rejected`, or `unsupported`. Cocoa
+file-read permission error 257 and POSIX `EPERM`/`EACCES` map to the Finder
+sandbox disposition without masking traversal, symlink, limit, animation,
+type, or identity checks. One failure never discards another attachment. The
+loader performs no network request and writes no file.
 
 ## Reply and error page
 
@@ -102,7 +107,8 @@ Fixed Light/Dark CSS is local and contains no script or remote URL.
 header and official Rust 1.97.1 static library. The Probe runs off the main
 thread, reads the CommonMark, GFM, CJK, Emoji, Raw HTML, Front Matter, and Table
 fixtures, exercises an exact 10 MiB document and invalid UTF-8, loads PNG/JPEG/
-static WebP, and checks CID reply mapping.
+static WebP, checks CID reply mapping, and verifies safe missing-image
+replacement while retaining successful CIDs.
 
 The Probe also covers unknown schema, duplicate CID, HTML/count/NUL limits,
 absolute/remote/temporary/traversal paths, directory targets, final and

@@ -2,21 +2,30 @@
 
 ## Current milestone
 
-M0 — Step 13C: Swift Quick Look Core — **implemented and accepted by the
-locked automated gate; independent local commit is this change**
+M0 — Step 13D: Finder Markdown Quick Look Extension — **implemented with the
+documented local-image placeholder policy; independent local commit is this
+change**
 
 ## Outcome
 
-> **Step 13C adds the reusable Swift Quick Look Core without Finder
-> registration. It verifies ABI/schema identity, owns every Rust buffer, decodes
-> bounded payloads, proves lexical and canonical attachment containment, checks
-> regular-file identity before/after read, and accepts only bounded static PNG,
-> JPEG, or WebP through ImageIO. Per-CID failure isolation preserves safe HTML
-> and alt placeholders. Public QuickLookUI constructs UTF-8 data replies and
-> CID attachments from already prepared values; no reply closure reads disk.
-> The fixed error page escapes file names and category messages without
-> revealing full paths or Rust details. The background Core Probe covers the
-> complete fixture and malicious-input matrix and emits only `QLCoreF1`.**
+> **Step 13D adds an arm64/macOS-14 data-based Preview Extension and an ad-hoc
+> signed Development Host for Markdown-specific Finder registration. Finder
+> renders the bounded Rust HTML payload without launching Umark, WebView,
+> JavaScript, or network access. The tested Finder sandbox authorizes the
+> requested Markdown but not arbitrary sibling/nested image resources, so
+> permission-denied CIDs become escaped local-image placeholders by product
+> design. Explicitly accessible Bundle/Core Probe PNG, JPEG, and static WebP
+> still prove ImageIO and exact CID mapping. The extension retains only App
+> Sandbox plus user-selected read-only access, and `public.text`, network, App
+> Group, broad directories, and temporary exceptions remain mechanically
+> rejected.**
+
+Step 13D's Extension gate passes 11 Swift tests, exact built-plist and
+entitlement audits, deep strict ad-hoc signature verification, arm64/minos-14
+Mach-O checks, framework and Rust-symbol checks, and the bounded
+`QLFinderAutoF1 body=passed localImages=placeholder network=disabled` result.
+Finder manual validation and the complete final Workspace gate are recorded in
+`docs/STEP_13D_HANDOFF.md`.
 
 Step 13A remains accepted at independent commit `e2aa6fa`; its gate passed 18
 focused renderer tests and 1,158 complete Workspace tests, warning-denied
@@ -246,6 +255,8 @@ verification** per the handoff.
 
 ## Baseline and locked environment
 
+- Step 13D baseline: `cd12afb451e89e11af4463b036294ac339c5b4fd`.
+- Baseline subject: `feat(quicklook): add Swift payload and attachment core`.
 - Step 13C baseline: `5ba6f865de1aaa2095e879875024aec0bff57ee7`.
 - Baseline subject: `feat(ffi): add Quick Look rendering payload`.
 - Step 13B baseline: `e2aa6fad8850cdcaa0ea0e6e62f86523607acf78`.
@@ -1464,6 +1475,13 @@ Step 10C commit is checked out.
 
 ## Documentation
 
+- Finder Quick Look product contract: `docs/QUICK_LOOK.md`.
+- Finder Extension contract: `docs/QUICK_LOOK_EXTENSION.md`.
+- Finder Extension testing: `docs/QUICK_LOOK_TESTING.md`.
+- Data-based Extension architecture decision:
+  `docs/adr/039-data-based-quicklook-extension.md`.
+- Step 13D handoff: `docs/STEP_13D_HANDOFF.md`.
+- Step 13D original blocker evidence and resolution: `docs/BLOCKED_13D.md`.
 - Swift Quick Look Core contract: `docs/QUICK_LOOK_SWIFT_CORE.md`.
 - Quick Look attachment loading architecture decision:
   `docs/adr/038-quicklook-attachment-loading.md`.
@@ -1577,10 +1595,12 @@ Step 10C commit is checked out.
 
 ## Remaining scope boundary
 
-Step 13C provides the reusable Swift payload/attachment/reply Core but does not
-create an Extension/Host, register with Finder, sign a bundle, notarize,
-package, or benchmark. Those boundaries remain Step 13D and later work. Step
-14 has not been executed.
+Step 13D provides the data-based Extension, Development Host, Finder
+registration, bounded local-image placeholders, and ad-hoc development
+signing. It does not notarize, use Developer ID, create a DMG, publish a
+release, integrate the final Umark application bundle, or benchmark. Those
+boundaries remain Step 14, Step 15, and later work. Step 14 has not been
+executed.
 
 Workspace Restore V1 intentionally rejects non-UTF-8 paths during JSON
 serialization rather than writing lossy identity. Literal Dock-menu and full
@@ -1590,6 +1610,6 @@ Step 10C native watcher/conflict flows retain their recorded manual status.
 Earlier editor, parser, document, and disk limitations remain as recorded in
 their handoffs.
 
-**Steps 10A–10E, 11A–11D, 12A–12C, and 13A–13B have accepted independent
-commits. Step 13C implementation and its locked gate are complete pending this
-independent commit. Step 13D and Step 14 have not started.**
+**Steps 10A–10E, 11A–11D, 12A–12C, and 13A–13C have accepted independent
+commits. Step 13D implementation and its locked gate are complete pending this
+independent commit. Step 14 has not started.**

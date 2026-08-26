@@ -5,6 +5,7 @@ enum AttachmentResolutionError: Error, Equatable {
     case invalidDestination
     case documentDirectoryUnavailable
     case missing
+    case permissionDenied
     case symbolicLink
     case outsideDocumentDirectory
     case notRegularFile
@@ -126,6 +127,9 @@ struct AttachmentResolver {
             guard lstat(pathPointer, &metadata) == 0 else {
                 if errno == ENOENT {
                     throw AttachmentResolutionError.missing
+                }
+                if errno == EACCES || errno == EPERM {
+                    throw AttachmentResolutionError.permissionDenied
                 }
                 throw AttachmentResolutionError.invalidFileIdentity
             }

@@ -108,6 +108,28 @@ options, or lifetime appears in an Umark public type. Renderer consumers see
 the owned `umark-render-model` tree; editor consumers additionally receive the
 owned typed source and marker maps.
 
+## Application and Finder Quick Look support
+
+Finder Quick Look receives access to the Markdown file, not to arbitrary
+related asset directories. This is a platform authorization boundary, not a
+Markdown parsing limitation.
+
+| Capability | Umark App | Finder Quick Look |
+|---|---:|---:|
+| Markdown text | Yes | Yes |
+| GFM table | Yes | Yes |
+| Code block | Yes | Yes |
+| Raw HTML execution | No | No |
+| Local image | Yes | Placeholder |
+| Remote image | No network | No network |
+| Temporary attachment | Yes | Not applicable |
+| PNG/JPEG/WebP decode | Yes | Core probe only |
+
+The Finder placeholder preserves escaped alt text and never exposes an
+absolute path or raw sandbox error. Explicitly accessible fixtures still prove
+CID attachment and decoder behavior; that result does not claim Finder access
+to sibling Markdown assets.
+
 ## Changing support
 
 Changing a syntax from disabled/raw/read-only to lossless editable requires:

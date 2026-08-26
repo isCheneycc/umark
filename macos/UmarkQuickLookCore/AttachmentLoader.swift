@@ -2,6 +2,14 @@ import Foundation
 import ImageIO
 import UniformTypeIdentifiers
 
+enum AttachmentLoadDisposition: String, Equatable, Sendable {
+    case loaded
+    case unavailableInFinderSandbox
+    case missing
+    case rejected
+    case unsupported
+}
+
 enum AttachmentFailureReason: String, Equatable, Sendable {
     case attachmentCountExceeded
     case invalidPath
@@ -14,6 +22,7 @@ enum AttachmentFailureReason: String, Equatable, Sendable {
     case animatedImage
     case pixelLimitExceeded
     case fileChanged
+    case unavailableInFinderSandbox
     case unreadableImage
     case mainThreadIORejected
 }
@@ -21,6 +30,7 @@ enum AttachmentFailureReason: String, Equatable, Sendable {
 struct AttachmentFailure: Equatable, Sendable {
     let contentId: String
     let reason: AttachmentFailureReason
+    let disposition: AttachmentLoadDisposition
 }
 
 struct LoadedAttachment: Sendable {
@@ -32,6 +42,7 @@ struct LoadedAttachment: Sendable {
 struct AttachmentLoadReport: Sendable {
     let attachments: [String: LoadedAttachment]
     let failures: [AttachmentFailure]
+    let dispositions: [String: AttachmentLoadDisposition]
     let uniqueBytesLoaded: Int
 }
 
@@ -60,14 +71,23 @@ struct AttachmentLoader {
         relativeTo documentURL: URL
     ) -> AttachmentLoadReport {
         guard !Thread.isMainThread else {
+            let boundedDescriptors = descriptors.prefix(
+                QuickLookLimits.maximumAttachmentCount
+            )
+            var dispositions: [String: AttachmentLoadDisposition] = [:]
+            for descriptor in boundedDescriptors {
+                dispositions[descriptor.contentId] = .rejected
+            }
             return AttachmentLoadReport(
                 attachments: [:],
-                failures: descriptors.map {
+                failures: boundedDescriptors.map {
                     AttachmentFailure(
                         contentId: $0.contentId,
-                        reason: .mainThreadIORejected
+                        reason: .mainThreadIORejected,
+                        disposition: .rejected
                     )
                 },
+                dispositions: dispositions,
                 uniqueBytesLoaded: 0
             )
         }
@@ -78,20 +98,25 @@ struct AttachmentLoader {
         var cache: [AttachmentFileIdentity: CachedImage] = [:]
         var attachments: [String: LoadedAttachment] = [:]
         var failures: [AttachmentFailure] = []
+        var dispositions: [String: AttachmentLoadDisposition] = [:]
 
         if descriptors.count > QuickLookLimits.maximumAttachmentCount {
-            failures.append(contentsOf: descriptors.dropFirst(
-                QuickLookLimits.maximumAttachmentCount
-            ).map {
+            appendFailure(
                 AttachmentFailure(
-                    contentId: $0.contentId,
-                    reason: .attachmentCountExceeded
-                )
-            })
+                    contentId: descriptors[QuickLookLimits.maximumAttachmentCount].contentId,
+                    reason: .attachmentCountExceeded,
+                    disposition: .rejected
+                ),
+                failures: &failures,
+                dispositions: &dispositions
+            )
         }
 
         for descriptor in boundedDescriptors {
             do {
+                if destinationHasUnsupportedExtension(descriptor.destination) {
+                    throw AttachmentFailureReasonError(.unsupportedImageType)
+                }
                 let resolved = try resolver.resolve(descriptor, relativeTo: documentURL)
                 let cached: CachedImage
                 if let existing = cache[resolved.identity] {
@@ -99,11 +124,14 @@ struct AttachmentLoader {
                 } else {
                     cached = try loadOne(resolved, resolver: resolver)
                     guard budget.reserve(cached.data.count) else {
-                        failures.append(
+                        appendFailure(
                             AttachmentFailure(
                                 contentId: descriptor.contentId,
-                                reason: .totalBytesExceeded
-                            )
+                                reason: .totalBytesExceeded,
+                                disposition: .rejected
+                            ),
+                            failures: &failures,
+                            dispositions: &dispositions
                         )
                         continue
                     }
@@ -114,20 +142,37 @@ struct AttachmentLoader {
                     data: cached.data,
                     contentType: cached.contentType
                 )
+                dispositions[descriptor.contentId] = .loaded
             } catch let error as AttachmentResolutionError {
-                failures.append(
+                let reason = failureReason(for: error)
+                appendFailure(
                     AttachmentFailure(
                         contentId: descriptor.contentId,
-                        reason: failureReason(for: error)
-                    )
+                        reason: reason,
+                        disposition: disposition(for: reason)
+                    ),
+                    failures: &failures,
+                    dispositions: &dispositions
                 )
             } catch let reason as AttachmentFailureReasonError {
-                failures.append(
-                    AttachmentFailure(contentId: descriptor.contentId, reason: reason.reason)
+                appendFailure(
+                    AttachmentFailure(
+                        contentId: descriptor.contentId,
+                        reason: reason.reason,
+                        disposition: disposition(for: reason.reason)
+                    ),
+                    failures: &failures,
+                    dispositions: &dispositions
                 )
             } catch {
-                failures.append(
-                    AttachmentFailure(contentId: descriptor.contentId, reason: .unreadableImage)
+                appendFailure(
+                    AttachmentFailure(
+                        contentId: descriptor.contentId,
+                        reason: .unreadableImage,
+                        disposition: .rejected
+                    ),
+                    failures: &failures,
+                    dispositions: &dispositions
                 )
             }
         }
@@ -135,6 +180,7 @@ struct AttachmentLoader {
         return AttachmentLoadReport(
             attachments: attachments,
             failures: failures,
+            dispositions: dispositions,
             uniqueBytesLoaded: budget.used
         )
     }
@@ -151,6 +197,9 @@ struct AttachmentLoader {
         do {
             data = try Data(contentsOf: resolved.fileURL, options: [.mappedIfSafe])
         } catch {
+            if Self.isFinderSandboxDenial(error) {
+                throw AttachmentFailureReasonError(.unavailableInFinderSandbox)
+            }
             throw AttachmentFailureReasonError(.unreadableImage)
         }
         guard data.count == resolved.identity.size,
@@ -199,17 +248,83 @@ struct AttachmentLoader {
         contentType == .png || contentType == .jpeg || contentType == .webP
     }
 
+    private func destinationHasUnsupportedExtension(_ destination: String) -> Bool {
+        let pathExtension = (destination as NSString).pathExtension.lowercased()
+        guard !pathExtension.isEmpty else {
+            return false
+        }
+        return !["png", "jpg", "jpeg", "webp"].contains(pathExtension)
+    }
+
+    static func isFinderSandboxDenial(_ error: Error) -> Bool {
+        var currentError: NSError? = error as NSError
+        var inspected = 0
+        while let candidate = currentError, inspected < 4 {
+            if candidate.domain == NSCocoaErrorDomain,
+               candidate.code == CocoaError.Code.fileReadNoPermission.rawValue
+            {
+                return true
+            }
+            if candidate.domain == NSPOSIXErrorDomain,
+               candidate.code == Int(EPERM) || candidate.code == Int(EACCES)
+            {
+                return true
+            }
+            currentError = candidate.userInfo[NSUnderlyingErrorKey] as? NSError
+            inspected += 1
+        }
+        return false
+    }
+
     private func failureReason(for error: AttachmentResolutionError) -> AttachmentFailureReason {
         switch error {
         case .invalidDestination:
             return .invalidPath
         case .documentDirectoryUnavailable, .missing, .notRegularFile, .invalidFileIdentity:
             return .missingOrNotRegular
+        case .permissionDenied:
+            return .unavailableInFinderSandbox
         case .symbolicLink:
             return .symbolicLink
         case .outsideDocumentDirectory:
             return .outsideDocumentDirectory
         }
+    }
+
+    private func disposition(
+        for reason: AttachmentFailureReason
+    ) -> AttachmentLoadDisposition {
+        switch reason {
+        case .unavailableInFinderSandbox:
+            return .unavailableInFinderSandbox
+        case .missingOrNotRegular:
+            return .missing
+        case .unsupportedImageType, .animatedImage:
+            return .unsupported
+        case .attachmentCountExceeded,
+             .invalidPath,
+             .symbolicLink,
+             .outsideDocumentDirectory,
+             .imageTooLarge,
+             .totalBytesExceeded,
+             .pixelLimitExceeded,
+             .fileChanged,
+             .unreadableImage,
+             .mainThreadIORejected:
+            return .rejected
+        }
+    }
+
+    private func appendFailure(
+        _ failure: AttachmentFailure,
+        failures: inout [AttachmentFailure],
+        dispositions: inout [String: AttachmentLoadDisposition]
+    ) {
+        guard failures.count < QuickLookLimits.maximumAttachmentCount else {
+            return
+        }
+        failures.append(failure)
+        dispositions[failure.contentId] = failure.disposition
     }
 }
 

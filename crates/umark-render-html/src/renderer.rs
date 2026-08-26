@@ -703,16 +703,39 @@ fn render_image(
                 Some(id),
             );
         }
-        writer.push("<span class=\"umark-image-placeholder\" role=\"img\" aria-label=\"")?;
-        writer.escaped_attribute(&alt.value)?;
-        writer.push("\">Image")?;
-        if !alt.value.is_empty() {
-            writer.push(": ")?;
-            writer.escaped_attribute(&alt.value)?;
-        }
-        writer.push("</span>")?;
+        let message = unsafe_image_placeholder_message(&image.destination);
+        render_image_placeholder(writer, &alt.value, message)?;
     }
     Ok(())
+}
+
+fn render_image_placeholder(writer: &mut HtmlWriter, alt: &str, message: &str) -> HtmlResult {
+    let visible_alt = if alt.is_empty() { "Image" } else { alt };
+    writer.push("<span class=\"umark-image-placeholder\" role=\"img\" aria-label=\"")?;
+    writer.escaped_attribute(visible_alt)?;
+    writer.push(" — ")?;
+    writer.escaped_attribute(message)?;
+    writer.push("\"><span class=\"umark-image-placeholder-icon\" aria-hidden=\"true\">▧</span><span class=\"umark-image-placeholder-copy\"><strong>")?;
+    writer.escaped_attribute(visible_alt)?;
+    writer.push("</strong><span>")?;
+    writer.escaped_attribute(message)?;
+    writer.push("</span></span></span>")
+}
+
+fn unsafe_image_placeholder_message(destination: &str) -> &'static str {
+    let lowercase = destination.to_ascii_lowercase();
+    if lowercase.starts_with("http:") || lowercase.starts_with("https:") {
+        "Remote image not loaded"
+    } else if lowercase.starts_with("umark-temp-asset:") {
+        "Temporary asset unavailable"
+    } else if destination
+        .split('/')
+        .any(|component| component == ".." || component.eq_ignore_ascii_case("%2e%2e"))
+    {
+        "Traversal image rejected"
+    } else {
+        "Image rejected by Quick Look safety policy"
+    }
 }
 
 fn finish_visible_budget(

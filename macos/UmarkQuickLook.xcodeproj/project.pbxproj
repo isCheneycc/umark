@@ -1,0 +1,524 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 77;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		010000000000000000000001 /* PreviewProvider.swift in Sources */ = {isa = PBXBuildFile; fileRef = 020000000000000000000001 /* PreviewProvider.swift */; };
+		010000000000000000000002 /* MarkdownFileReader.swift in Sources */ = {isa = PBXBuildFile; fileRef = 020000000000000000000002 /* MarkdownFileReader.swift */; };
+		010000000000000000000003 /* QuickLookDiagnostics.swift in Sources */ = {isa = PBXBuildFile; fileRef = 020000000000000000000003 /* QuickLookDiagnostics.swift */; };
+		010000000000000000000004 /* AttachmentLoader.swift in Sources */ = {isa = PBXBuildFile; fileRef = 020000000000000000000004 /* AttachmentLoader.swift */; };
+		010000000000000000000005 /* AttachmentResolver.swift in Sources */ = {isa = PBXBuildFile; fileRef = 020000000000000000000005 /* AttachmentResolver.swift */; };
+		010000000000000000000006 /* QuickLookErrorPage.swift in Sources */ = {isa = PBXBuildFile; fileRef = 020000000000000000000006 /* QuickLookErrorPage.swift */; };
+		010000000000000000000007 /* QuickLookLimits.swift in Sources */ = {isa = PBXBuildFile; fileRef = 020000000000000000000007 /* QuickLookLimits.swift */; };
+		010000000000000000000008 /* QuickLookPayload.swift in Sources */ = {isa = PBXBuildFile; fileRef = 020000000000000000000008 /* QuickLookPayload.swift */; };
+		010000000000000000000009 /* QuickLookPayloadError.swift in Sources */ = {isa = PBXBuildFile; fileRef = 020000000000000000000009 /* QuickLookPayloadError.swift */; };
+		01000000000000000000000A /* QuickLookReplyFactory.swift in Sources */ = {isa = PBXBuildFile; fileRef = 02000000000000000000000A /* QuickLookReplyFactory.swift */; };
+		01000000000000000000000B /* RustBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = 02000000000000000000000B /* RustBridge.swift */; };
+		01000000000000000000000C /* main.swift in Sources */ = {isa = PBXBuildFile; fileRef = 02000000000000000000000C /* main.swift */; };
+		01000000000000000000000D /* QuickLookExtensionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 02000000000000000000000D /* QuickLookExtensionTests.swift */; };
+		01000000000000000000000E /* UmarkQuickLook.appex in Embed App Extensions */ = {isa = PBXBuildFile; fileRef = 020000000000000000000012 /* UmarkQuickLook.appex */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
+		01000000000000000000000F /* QuickLookUI.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 020000000000000000000014 /* QuickLookUI.framework */; };
+		010000000000000000000010 /* UniformTypeIdentifiers.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 020000000000000000000015 /* UniformTypeIdentifiers.framework */; };
+		010000000000000000000011 /* ImageIO.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 020000000000000000000016 /* ImageIO.framework */; };
+		010000000000000000000012 /* QuickLookUI.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 020000000000000000000014 /* QuickLookUI.framework */; };
+		010000000000000000000013 /* UniformTypeIdentifiers.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 020000000000000000000015 /* UniformTypeIdentifiers.framework */; };
+		010000000000000000000014 /* ImageIO.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 020000000000000000000016 /* ImageIO.framework */; };
+		010000000000000000000015 /* XCTest.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 020000000000000000000017 /* XCTest.framework */; };
+		010000000000000000000016 /* MarkdownFileReader.swift in Sources */ = {isa = PBXBuildFile; fileRef = 020000000000000000000002 /* MarkdownFileReader.swift */; };
+		010000000000000000000017 /* AttachmentLoader.swift in Sources */ = {isa = PBXBuildFile; fileRef = 020000000000000000000004 /* AttachmentLoader.swift */; };
+		010000000000000000000018 /* AttachmentResolver.swift in Sources */ = {isa = PBXBuildFile; fileRef = 020000000000000000000005 /* AttachmentResolver.swift */; };
+		010000000000000000000019 /* QuickLookErrorPage.swift in Sources */ = {isa = PBXBuildFile; fileRef = 020000000000000000000006 /* QuickLookErrorPage.swift */; };
+		01000000000000000000001A /* QuickLookLimits.swift in Sources */ = {isa = PBXBuildFile; fileRef = 020000000000000000000007 /* QuickLookLimits.swift */; };
+		01000000000000000000001B /* QuickLookPayload.swift in Sources */ = {isa = PBXBuildFile; fileRef = 020000000000000000000008 /* QuickLookPayload.swift */; };
+		01000000000000000000001C /* QuickLookPayloadError.swift in Sources */ = {isa = PBXBuildFile; fileRef = 020000000000000000000009 /* QuickLookPayloadError.swift */; };
+		01000000000000000000001D /* QuickLookReplyFactory.swift in Sources */ = {isa = PBXBuildFile; fileRef = 02000000000000000000000A /* QuickLookReplyFactory.swift */; };
+		01000000000000000000001E /* RustBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = 02000000000000000000000B /* RustBridge.swift */; };
+		01000000000000000000001F /* ordinary.png in Resources */ = {isa = PBXBuildFile; fileRef = 02000000000000000000001A /* ordinary.png */; };
+		010000000000000000000020 /* ordinary.jpg in Resources */ = {isa = PBXBuildFile; fileRef = 02000000000000000000001B /* ordinary.jpg */; };
+		010000000000000000000021 /* ordinary.webp in Resources */ = {isa = PBXBuildFile; fileRef = 02000000000000000000001C /* ordinary.webp */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		030000000000000000000001 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 080000000000000000000001 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 090000000000000000000001;
+			remoteInfo = UmarkQuickLook;
+		};
+		030000000000000000000002 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 080000000000000000000001 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 090000000000000000000001;
+			remoteInfo = UmarkQuickLook;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXCopyFilesBuildPhase section */
+		040000000000000000000001 /* Embed App Extensions */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 13;
+			files = (
+				01000000000000000000000E /* UmarkQuickLook.appex in Embed App Extensions */,
+			);
+			name = "Embed App Extensions";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
+
+/* Begin PBXFileReference section */
+		020000000000000000000001 /* PreviewProvider.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PreviewProvider.swift; sourceTree = "<group>"; };
+		020000000000000000000002 /* MarkdownFileReader.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MarkdownFileReader.swift; sourceTree = "<group>"; };
+		020000000000000000000003 /* QuickLookDiagnostics.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QuickLookDiagnostics.swift; sourceTree = "<group>"; };
+		020000000000000000000004 /* AttachmentLoader.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AttachmentLoader.swift; sourceTree = "<group>"; };
+		020000000000000000000005 /* AttachmentResolver.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AttachmentResolver.swift; sourceTree = "<group>"; };
+		020000000000000000000006 /* QuickLookErrorPage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QuickLookErrorPage.swift; sourceTree = "<group>"; };
+		020000000000000000000007 /* QuickLookLimits.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QuickLookLimits.swift; sourceTree = "<group>"; };
+		020000000000000000000008 /* QuickLookPayload.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QuickLookPayload.swift; sourceTree = "<group>"; };
+		020000000000000000000009 /* QuickLookPayloadError.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QuickLookPayloadError.swift; sourceTree = "<group>"; };
+		02000000000000000000000A /* QuickLookReplyFactory.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QuickLookReplyFactory.swift; sourceTree = "<group>"; };
+		02000000000000000000000B /* RustBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RustBridge.swift; sourceTree = "<group>"; };
+		02000000000000000000000C /* main.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = main.swift; sourceTree = "<group>"; };
+		02000000000000000000000D /* QuickLookExtensionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QuickLookExtensionTests.swift; sourceTree = "<group>"; };
+		02000000000000000000000E /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		02000000000000000000000F /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		020000000000000000000010 /* Shared.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Shared.xcconfig; sourceTree = "<group>"; };
+		020000000000000000000011 /* UmarkQuickLook.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = UmarkQuickLook.entitlements; sourceTree = "<group>"; };
+		020000000000000000000012 /* UmarkQuickLook.appex */ = {isa = PBXFileReference; explicitFileType = wrapper.app-extension; includeInIndex = 0; path = UmarkQuickLook.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		020000000000000000000013 /* UmarkQuickLookDevHost.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = UmarkQuickLookDevHost.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		020000000000000000000014 /* QuickLookUI.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = QuickLookUI.framework; path = System/Library/Frameworks/QuickLookUI.framework; sourceTree = SDKROOT; };
+		020000000000000000000015 /* UniformTypeIdentifiers.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = UniformTypeIdentifiers.framework; path = System/Library/Frameworks/UniformTypeIdentifiers.framework; sourceTree = SDKROOT; };
+		020000000000000000000016 /* ImageIO.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = ImageIO.framework; path = System/Library/Frameworks/ImageIO.framework; sourceTree = SDKROOT; };
+		020000000000000000000017 /* XCTest.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = XCTest.framework; path = Library/Frameworks/XCTest.framework; sourceTree = DEVELOPER_DIR; };
+		020000000000000000000018 /* UmarkQuickLookTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = UmarkQuickLookTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		020000000000000000000019 /* module.modulemap */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.module-map; path = module.modulemap; sourceTree = "<group>"; };
+		02000000000000000000001A /* ordinary.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; name = ordinary.png; path = ../resources/quicklook/assets/ordinary.png; sourceTree = SOURCE_ROOT; };
+		02000000000000000000001B /* ordinary.jpg */ = {isa = PBXFileReference; lastKnownFileType = image.jpeg; name = ordinary.jpg; path = ../resources/quicklook/assets/ordinary.jpg; sourceTree = SOURCE_ROOT; };
+		02000000000000000000001C /* ordinary.webp */ = {isa = PBXFileReference; lastKnownFileType = file; name = ordinary.webp; path = ../resources/quicklook/assets/ordinary.webp; sourceTree = SOURCE_ROOT; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		050000000000000000000001 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				010000000000000000000011 /* ImageIO.framework in Frameworks */,
+				01000000000000000000000F /* QuickLookUI.framework in Frameworks */,
+				010000000000000000000010 /* UniformTypeIdentifiers.framework in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		050000000000000000000002 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		050000000000000000000003 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				010000000000000000000014 /* ImageIO.framework in Frameworks */,
+				010000000000000000000012 /* QuickLookUI.framework in Frameworks */,
+				010000000000000000000013 /* UniformTypeIdentifiers.framework in Frameworks */,
+				010000000000000000000015 /* XCTest.framework in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		060000000000000000000001 = {
+			isa = PBXGroup;
+			children = (
+				060000000000000000000002 /* Config */,
+				060000000000000000000003 /* UmarkBridge */,
+				060000000000000000000004 /* UmarkQuickLook */,
+				060000000000000000000005 /* UmarkQuickLookCore */,
+				060000000000000000000006 /* UmarkQuickLookDevHost */,
+				060000000000000000000007 /* UmarkQuickLookTests */,
+				06000000000000000000000A /* QuickLookFixtures */,
+				060000000000000000000008 /* Frameworks */,
+				060000000000000000000009 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		060000000000000000000002 /* Config */ = {
+			isa = PBXGroup;
+			children = (
+				020000000000000000000010 /* Shared.xcconfig */,
+				020000000000000000000011 /* UmarkQuickLook.entitlements */,
+			);
+			path = Config;
+			sourceTree = "<group>";
+		};
+		060000000000000000000003 /* UmarkBridge */ = {
+			isa = PBXGroup;
+			children = (
+				020000000000000000000019 /* module.modulemap */,
+			);
+			path = UmarkBridge;
+			sourceTree = "<group>";
+		};
+		060000000000000000000004 /* UmarkQuickLook */ = {
+			isa = PBXGroup;
+			children = (
+				02000000000000000000000E /* Info.plist */,
+				020000000000000000000002 /* MarkdownFileReader.swift */,
+				020000000000000000000001 /* PreviewProvider.swift */,
+				020000000000000000000003 /* QuickLookDiagnostics.swift */,
+			);
+			path = UmarkQuickLook;
+			sourceTree = "<group>";
+		};
+		060000000000000000000005 /* UmarkQuickLookCore */ = {
+			isa = PBXGroup;
+			children = (
+				020000000000000000000004 /* AttachmentLoader.swift */,
+				020000000000000000000005 /* AttachmentResolver.swift */,
+				020000000000000000000006 /* QuickLookErrorPage.swift */,
+				020000000000000000000007 /* QuickLookLimits.swift */,
+				020000000000000000000008 /* QuickLookPayload.swift */,
+				020000000000000000000009 /* QuickLookPayloadError.swift */,
+				02000000000000000000000A /* QuickLookReplyFactory.swift */,
+				02000000000000000000000B /* RustBridge.swift */,
+			);
+			path = UmarkQuickLookCore;
+			sourceTree = "<group>";
+		};
+		060000000000000000000006 /* UmarkQuickLookDevHost */ = {
+			isa = PBXGroup;
+			children = (
+				02000000000000000000000F /* Info.plist */,
+				02000000000000000000000C /* main.swift */,
+			);
+			path = UmarkQuickLookDevHost;
+			sourceTree = "<group>";
+		};
+		060000000000000000000007 /* UmarkQuickLookTests */ = {
+			isa = PBXGroup;
+			children = (
+				02000000000000000000000D /* QuickLookExtensionTests.swift */,
+			);
+			path = UmarkQuickLookTests;
+			sourceTree = "<group>";
+		};
+		060000000000000000000008 /* Frameworks */ = {
+			isa = PBXGroup;
+			children = (
+				020000000000000000000016 /* ImageIO.framework */,
+				020000000000000000000014 /* QuickLookUI.framework */,
+				020000000000000000000015 /* UniformTypeIdentifiers.framework */,
+				020000000000000000000017 /* XCTest.framework */,
+			);
+			name = Frameworks;
+			sourceTree = "<group>";
+		};
+		060000000000000000000009 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				020000000000000000000012 /* UmarkQuickLook.appex */,
+				020000000000000000000013 /* UmarkQuickLookDevHost.app */,
+				020000000000000000000018 /* UmarkQuickLookTests.xctest */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		06000000000000000000000A /* QuickLookFixtures */ = {
+			isa = PBXGroup;
+			children = (
+				02000000000000000000001A /* ordinary.png */,
+				02000000000000000000001B /* ordinary.jpg */,
+				02000000000000000000001C /* ordinary.webp */,
+			);
+			name = QuickLookFixtures;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		090000000000000000000001 /* UmarkQuickLook */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 0E0000000000000000000002 /* Build configuration list for PBXNativeTarget "UmarkQuickLook" */;
+			buildPhases = (
+				0A0000000000000000000001 /* Build Rust FFI */,
+				0B0000000000000000000001 /* Sources */,
+				050000000000000000000001 /* Frameworks */,
+				0C0000000000000000000001 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = UmarkQuickLook;
+			productName = UmarkQuickLook;
+			productReference = 020000000000000000000012 /* UmarkQuickLook.appex */;
+			productType = "com.apple.product-type.app-extension";
+		};
+		090000000000000000000002 /* UmarkQuickLookDevHost */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 0E0000000000000000000003 /* Build configuration list for PBXNativeTarget "UmarkQuickLookDevHost" */;
+			buildPhases = (
+				0B0000000000000000000002 /* Sources */,
+				050000000000000000000002 /* Frameworks */,
+				0C0000000000000000000002 /* Resources */,
+				040000000000000000000001 /* Embed App Extensions */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				0D0000000000000000000001 /* PBXTargetDependency */,
+			);
+			name = UmarkQuickLookDevHost;
+			productName = UmarkQuickLookDevHost;
+			productReference = 020000000000000000000013 /* UmarkQuickLookDevHost.app */;
+			productType = "com.apple.product-type.application";
+		};
+		090000000000000000000003 /* UmarkQuickLookTests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 0E0000000000000000000004 /* Build configuration list for PBXNativeTarget "UmarkQuickLookTests" */;
+			buildPhases = (
+				0B0000000000000000000003 /* Sources */,
+				050000000000000000000003 /* Frameworks */,
+				0C0000000000000000000003 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				0D0000000000000000000002 /* PBXTargetDependency */,
+			);
+			name = UmarkQuickLookTests;
+			productName = UmarkQuickLookTests;
+			productReference = 020000000000000000000018 /* UmarkQuickLookTests.xctest */;
+			productType = "com.apple.product-type.bundle.unit-test";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		080000000000000000000001 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = 1;
+				LastSwiftUpdateCheck = 2660;
+				LastUpgradeCheck = 2660;
+				TargetAttributes = {
+					090000000000000000000001 = { CreatedOnToolsVersion = 26.6; };
+					090000000000000000000002 = { CreatedOnToolsVersion = 26.6; };
+					090000000000000000000003 = { CreatedOnToolsVersion = 26.6; TestTargetID = 090000000000000000000001; };
+				};
+			};
+			buildConfigurationList = 0E0000000000000000000001 /* Build configuration list for PBXProject "UmarkQuickLook" */;
+			compatibilityVersion = "Xcode 16.0";
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				en,
+				Base,
+			);
+			mainGroup = 060000000000000000000001;
+			minimizedProjectReferenceProxies = 1;
+			preferredProjectObjectVersion = 77;
+			productRefGroup = 060000000000000000000009 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				090000000000000000000001 /* UmarkQuickLook */,
+				090000000000000000000002 /* UmarkQuickLookDevHost */,
+				090000000000000000000003 /* UmarkQuickLookTests */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		0C0000000000000000000001 /* Resources */ = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (01000000000000000000001F /* ordinary.png in Resources */, 010000000000000000000020 /* ordinary.jpg in Resources */, 010000000000000000000021 /* ordinary.webp in Resources */, ); runOnlyForDeploymentPostprocessing = 0; };
+		0C0000000000000000000002 /* Resources */ = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+		0C0000000000000000000003 /* Resources */ = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXShellScriptBuildPhase section */
+		0A0000000000000000000001 /* Build Rust FFI */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+				"$(SRCROOT)/../Cargo.lock",
+				"$(SRCROOT)/../Cargo.toml",
+				"$(SRCROOT)/../crates/umark-ffi/include/umark_ffi.h",
+			);
+			name = "Build Rust FFI";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+				"$(SRCROOT)/../target/quicklook-rustup-1.97.1/aarch64-apple-darwin/debug/libumark_ffi.a",
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/bash;
+			shellScript = "\"$SRCROOT/../scripts/build-quicklook-rust.sh\" >/dev/null";
+		};
+/* End PBXShellScriptBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		0B0000000000000000000001 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				010000000000000000000004 /* AttachmentLoader.swift in Sources */,
+				010000000000000000000005 /* AttachmentResolver.swift in Sources */,
+				010000000000000000000002 /* MarkdownFileReader.swift in Sources */,
+				010000000000000000000001 /* PreviewProvider.swift in Sources */,
+				010000000000000000000006 /* QuickLookErrorPage.swift in Sources */,
+				010000000000000000000003 /* QuickLookDiagnostics.swift in Sources */,
+				010000000000000000000007 /* QuickLookLimits.swift in Sources */,
+				010000000000000000000008 /* QuickLookPayload.swift in Sources */,
+				010000000000000000000009 /* QuickLookPayloadError.swift in Sources */,
+				01000000000000000000000A /* QuickLookReplyFactory.swift in Sources */,
+				01000000000000000000000B /* RustBridge.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		0B0000000000000000000002 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				01000000000000000000000C /* main.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		0B0000000000000000000003 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				010000000000000000000017 /* AttachmentLoader.swift in Sources */,
+				010000000000000000000018 /* AttachmentResolver.swift in Sources */,
+				010000000000000000000016 /* MarkdownFileReader.swift in Sources */,
+				010000000000000000000019 /* QuickLookErrorPage.swift in Sources */,
+				01000000000000000000001A /* QuickLookLimits.swift in Sources */,
+				01000000000000000000001B /* QuickLookPayload.swift in Sources */,
+				01000000000000000000001C /* QuickLookPayloadError.swift in Sources */,
+				01000000000000000000001D /* QuickLookReplyFactory.swift in Sources */,
+				01000000000000000000001E /* RustBridge.swift in Sources */,
+				01000000000000000000000D /* QuickLookExtensionTests.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		0D0000000000000000000001 /* PBXTargetDependency */ = {isa = PBXTargetDependency; target = 090000000000000000000001 /* UmarkQuickLook */; targetProxy = 030000000000000000000001 /* PBXContainerItemProxy */; };
+		0D0000000000000000000002 /* PBXTargetDependency */ = {isa = PBXTargetDependency; target = 090000000000000000000001 /* UmarkQuickLook */; targetProxy = 030000000000000000000002 /* PBXContainerItemProxy */; };
+/* End PBXTargetDependency section */
+
+/* Begin XCBuildConfiguration section */
+		0F0000000000000000000001 /* Debug */ = {isa = XCBuildConfiguration; baseConfigurationReference = 020000000000000000000010 /* Shared.xcconfig */; buildSettings = {SDKROOT = macosx; }; name = Debug; };
+		0F0000000000000000000002 /* Release */ = {isa = XCBuildConfiguration; baseConfigurationReference = 020000000000000000000010 /* Shared.xcconfig */; buildSettings = {SDKROOT = macosx; }; name = Release; };
+		0F0000000000000000000003 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = 020000000000000000000010 /* Shared.xcconfig */;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_ENTITLEMENTS = Config/UmarkQuickLook.entitlements;
+				ENABLE_APP_SANDBOX = YES;
+				ENABLE_USER_SELECTED_FILES = readonly;
+				INFOPLIST_FILE = UmarkQuickLook/Info.plist;
+				LIBRARY_SEARCH_PATHS = "$(SRCROOT)/../target/quicklook-rustup-1.97.1/aarch64-apple-darwin/debug";
+				OTHER_LDFLAGS = "$(inherited) -lumark_ffi";
+				OTHER_SWIFT_FLAGS = "$(inherited) -Xcc -fmodule-map-file=$(SRCROOT)/UmarkBridge/module.modulemap";
+				PRODUCT_BUNDLE_IDENTIFIER = io.umark.quicklook.devhost.preview;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				SWIFT_INCLUDE_PATHS = "$(SRCROOT)/UmarkBridge";
+			};
+			name = Debug;
+		};
+		0F0000000000000000000004 /* Release */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = 020000000000000000000010 /* Shared.xcconfig */;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_ENTITLEMENTS = Config/UmarkQuickLook.entitlements;
+				ENABLE_APP_SANDBOX = YES;
+				ENABLE_USER_SELECTED_FILES = readonly;
+				INFOPLIST_FILE = UmarkQuickLook/Info.plist;
+				LIBRARY_SEARCH_PATHS = "$(SRCROOT)/../target/quicklook-rustup-1.97.1/aarch64-apple-darwin/debug";
+				OTHER_LDFLAGS = "$(inherited) -lumark_ffi";
+				OTHER_SWIFT_FLAGS = "$(inherited) -Xcc -fmodule-map-file=$(SRCROOT)/UmarkBridge/module.modulemap";
+				PRODUCT_BUNDLE_IDENTIFIER = io.umark.quicklook.devhost.preview;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				SWIFT_INCLUDE_PATHS = "$(SRCROOT)/UmarkBridge";
+			};
+			name = Release;
+		};
+		0F0000000000000000000005 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = 020000000000000000000010 /* Shared.xcconfig */;
+			buildSettings = {
+				INFOPLIST_FILE = UmarkQuickLookDevHost/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/../Frameworks";
+				PRODUCT_BUNDLE_IDENTIFIER = io.umark.quicklook.devhost;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+			};
+			name = Debug;
+		};
+		0F0000000000000000000006 /* Release */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = 020000000000000000000010 /* Shared.xcconfig */;
+			buildSettings = {
+				INFOPLIST_FILE = UmarkQuickLookDevHost/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/../Frameworks";
+				PRODUCT_BUNDLE_IDENTIFIER = io.umark.quicklook.devhost;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+			};
+			name = Release;
+		};
+		0F0000000000000000000007 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = 020000000000000000000010 /* Shared.xcconfig */;
+			buildSettings = {
+				GENERATE_INFOPLIST_FILE = YES;
+				LIBRARY_SEARCH_PATHS = "$(SRCROOT)/../target/quicklook-rustup-1.97.1/aarch64-apple-darwin/debug";
+				OTHER_LDFLAGS = "$(inherited) -lumark_ffi";
+				OTHER_SWIFT_FLAGS = "$(inherited) -Xcc -fmodule-map-file=$(SRCROOT)/UmarkBridge/module.modulemap";
+				PRODUCT_BUNDLE_IDENTIFIER = io.umark.quicklook.tests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_INCLUDE_PATHS = "$(SRCROOT)/UmarkBridge";
+			};
+			name = Debug;
+		};
+		0F0000000000000000000008 /* Release */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = 020000000000000000000010 /* Shared.xcconfig */;
+			buildSettings = {
+				GENERATE_INFOPLIST_FILE = YES;
+				LIBRARY_SEARCH_PATHS = "$(SRCROOT)/../target/quicklook-rustup-1.97.1/aarch64-apple-darwin/debug";
+				OTHER_LDFLAGS = "$(inherited) -lumark_ffi";
+				OTHER_SWIFT_FLAGS = "$(inherited) -Xcc -fmodule-map-file=$(SRCROOT)/UmarkBridge/module.modulemap";
+				PRODUCT_BUNDLE_IDENTIFIER = io.umark.quicklook.tests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_INCLUDE_PATHS = "$(SRCROOT)/UmarkBridge";
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		0E0000000000000000000001 /* Build configuration list for PBXProject "UmarkQuickLook" */ = {isa = XCConfigurationList; buildConfigurations = (0F0000000000000000000001 /* Debug */, 0F0000000000000000000002 /* Release */, ); defaultConfigurationIsVisible = 0; defaultConfigurationName = Debug; };
+		0E0000000000000000000002 /* Build configuration list for PBXNativeTarget "UmarkQuickLook" */ = {isa = XCConfigurationList; buildConfigurations = (0F0000000000000000000003 /* Debug */, 0F0000000000000000000004 /* Release */, ); defaultConfigurationIsVisible = 0; defaultConfigurationName = Debug; };
+		0E0000000000000000000003 /* Build configuration list for PBXNativeTarget "UmarkQuickLookDevHost" */ = {isa = XCConfigurationList; buildConfigurations = (0F0000000000000000000005 /* Debug */, 0F0000000000000000000006 /* Release */, ); defaultConfigurationIsVisible = 0; defaultConfigurationName = Debug; };
+		0E0000000000000000000004 /* Build configuration list for PBXNativeTarget "UmarkQuickLookTests" */ = {isa = XCConfigurationList; buildConfigurations = (0F0000000000000000000007 /* Debug */, 0F0000000000000000000008 /* Release */, ); defaultConfigurationIsVisible = 0; defaultConfigurationName = Debug; };
+/* End XCConfigurationList section */
+	};
+	rootObject = 080000000000000000000001 /* Project object */;
+}
