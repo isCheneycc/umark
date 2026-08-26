@@ -240,8 +240,7 @@ xcrun swiftc \
   -Xcc "-fmodule-map-file=${repo_root}/macos/UmarkBridge/module.modulemap" \
   "${repo_root}/macos/FFISpike/main.swift" \
   "${static_library}" \
-  -Xlinker -deployment_target_mismatches \
-  -Xlinker error \
+  -Xlinker -fatal_warnings \
   -o "${output_binary}"
 
 file "${output_binary}" >&2
