@@ -1,10 +1,10 @@
 //! Central shell surfaces that do not fabricate workspace data.
 
-use std::path::PathBuf;
+use std::sync::{Arc, OnceLock};
 
 use gpui::{
-    AnyElement, App, ClickEvent, IntoElement as _, ParentElement as _, SharedString, Styled as _,
-    StyledImage as _, Window, div, img, px,
+    AnyElement, App, ClickEvent, Image, ImageFormat, IntoElement as _, ParentElement as _,
+    SharedString, Styled as _, StyledImage as _, Window, div, img, px,
 };
 use gpui_component::{
     Disableable as _, StyledExt as _,
@@ -13,6 +13,16 @@ use gpui_component::{
 };
 
 use crate::theme_adapter::ShellPalette;
+
+fn embedded_app_icon() -> Arc<Image> {
+    static APP_ICON: OnceLock<Arc<Image>> = OnceLock::new();
+    Arc::clone(APP_ICON.get_or_init(|| {
+        Arc::new(Image::from_bytes(
+            ImageFormat::Png,
+            include_bytes!("../../../resources/icons/umark/umark-app-icon-1024.png").to_vec(),
+        ))
+    }))
+}
 
 /// Stable multilingual content for the formal Source Editor development page.
 pub const SOURCE_EDITOR_DEMO_TEXT: &str = r#"# Umark Source Editor
@@ -31,8 +41,6 @@ pub fn render_welcome_surface(
     on_open_editor: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     on_open_settings: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
-    let icon_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../resources/icons/umark/umark-app-icon-1024.png");
     let fallback = palette.accent;
     let fallback_foreground = palette.content_background;
 
@@ -45,7 +53,7 @@ pub fn render_welcome_surface(
         .bg(palette.content_background)
         .text_color(palette.text_primary)
         .child(
-            img(icon_path)
+            img(embedded_app_icon())
                 .size(px(64.0))
                 .rounded_lg()
                 .with_fallback(move || {
@@ -108,8 +116,6 @@ pub fn render_workspace_welcome_surface(
     on_open_editor: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     on_open_settings: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
-    let icon_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../resources/icons/umark/umark-app-icon-1024.png");
     let fallback = palette.accent;
     let fallback_foreground = palette.content_background;
 
@@ -122,7 +128,7 @@ pub fn render_workspace_welcome_surface(
         .bg(palette.content_background)
         .text_color(palette.text_primary)
         .child(
-            img(icon_path)
+            img(embedded_app_icon())
                 .size(px(56.0))
                 .rounded_lg()
                 .with_fallback(move || {

@@ -1,4 +1,5 @@
 use gpui::{App, Menu, MenuItem, OsAction};
+use std::path::PathBuf;
 use umark_ui::shell::SafeTerminationAvailability;
 use umark_ui::{
     actions::{
@@ -19,9 +20,50 @@ use umark_ui::actions::{
     RequestNativeTermination, ShowImeSpike, ShowLowLevelInputSpike, ShowPerformanceLab,
     ShowRichEditorDevelopment, ShowSourceEditorDevelopment,
 };
+use url::Url;
+
+const MAX_PENDING_OPEN_URL_BATCHES: usize = 64;
+
+fn paths_from_platform_urls(urls: Vec<String>) -> (Vec<PathBuf>, Vec<String>) {
+    let mut paths = Vec::new();
+    let mut diagnostics = Vec::new();
+    for value in urls {
+        let parsed = match Url::parse(&value) {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                diagnostics.push(format!(
+                    "macOS supplied an invalid document URL ({:?}).",
+                    error
+                ));
+                continue;
+            }
+        };
+        if parsed.scheme() != "file" {
+            diagnostics.push(format!(
+                "Umark rejected an application-open URL with the unsupported {} scheme.",
+                parsed.scheme()
+            ));
+            continue;
+        }
+        match parsed.to_file_path() {
+            Ok(path) => paths.push(path),
+            Err(()) => diagnostics.push(String::from(
+                "macOS supplied a file URL that could not be represented as a local path.",
+            )),
+        }
+    }
+    (paths, diagnostics)
+}
 
 pub fn run() {
-    gpui_platform::application().run(|cx: &mut App| {
+    let application = gpui_platform::application();
+    let (open_url_sender, open_url_receiver) = async_channel::bounded(MAX_PENDING_OPEN_URL_BATCHES);
+    application.on_open_urls(move |urls| {
+        if let Err(error) = open_url_sender.try_send(urls) {
+            eprintln!("Umark document URL delivery failed: {error}");
+        }
+    });
+    application.run(move |cx: &mut App| {
         gpui_component::init(cx);
         umark_ui::init(cx);
 
@@ -295,6 +337,30 @@ pub fn run() {
                                 }
                             }
                         }
+
+                        let open_url_root = diagnostic_root.clone();
+                        cx.spawn(async move |cx| {
+                            while let Ok(urls) = open_url_receiver.recv().await {
+                                let (paths, diagnostics) = paths_from_platform_urls(urls);
+                                let delivery = cx.update(|cx| {
+                                    window.update(cx, |_, window, cx| {
+                                        open_url_root.update(cx, |root, cx| {
+                                            for diagnostic in diagnostics {
+                                                root.report_application_diagnostic(diagnostic, cx);
+                                            }
+                                            root.open_external_document_paths(paths, window, cx);
+                                        });
+                                    })
+                                });
+                                if let Err(error) = delivery {
+                                    eprintln!(
+                                        "Umark document URL delivery could not reach its window: {error}"
+                                    );
+                                    break;
+                                }
+                            }
+                        })
+                        .detach();
                     });
                 }
                 Err(error) => {
@@ -310,4 +376,38 @@ pub fn run() {
         })
         .detach();
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::paths_from_platform_urls;
+    use std::path::PathBuf;
+
+    #[test]
+    fn platform_file_urls_preserve_unicode_spaces_and_order() {
+        let (paths, diagnostics) = paths_from_platform_urls(vec![
+            String::from("file:///tmp/%E4%B8%AD%E6%96%87%20%E2%9C%A8.md"),
+            String::from("file:///tmp/second.markdown"),
+        ]);
+        assert!(diagnostics.is_empty());
+        assert_eq!(
+            paths,
+            vec![
+                PathBuf::from("/tmp/中文 ✨.md"),
+                PathBuf::from("/tmp/second.markdown")
+            ]
+        );
+    }
+
+    #[test]
+    fn platform_open_rejects_non_file_and_malformed_urls_without_paths() {
+        let (paths, diagnostics) = paths_from_platform_urls(vec![
+            String::from("https://example.com/document.md"),
+            String::from("not a url"),
+        ]);
+        assert!(paths.is_empty());
+        assert_eq!(diagnostics.len(), 2);
+        assert!(diagnostics[0].contains("unsupported https scheme"));
+        assert!(diagnostics[1].contains("invalid document URL"));
+    }
 }

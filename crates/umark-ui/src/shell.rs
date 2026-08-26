@@ -5592,6 +5592,20 @@ impl UmarkRoot {
         .detach();
     }
 
+    /// Opens Markdown paths delivered by the platform application delegate.
+    ///
+    /// The caller is responsible only for decoding platform file URLs. The same
+    /// regular-file, symlink, extension, generation, and background preparation
+    /// checks used by the native Open panel remain authoritative here.
+    pub fn open_external_document_paths(
+        &mut self,
+        paths: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.prepare_document_paths(paths, window, cx);
+    }
+
     fn accept_prepared_documents(
         &mut self,
         intent_generation: u64,

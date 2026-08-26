@@ -25,6 +25,7 @@ rust-version = "1.97.1"
 
 [workspace.dependencies]
 anyhow = "1"
+async-channel = "=2.5.0"
 comrak = { version = "=0.54.0", default-features = false }
 criterion = { version = "=0.8.2", default-features = false, features = ["cargo_bench_support"] }
 dispatch2 = { version = "=0.3.1", default-features = false, features = ["std"] }
@@ -48,6 +49,7 @@ thiserror = "=2.0.20"
 unicode-segmentation = "=1.12.0"
 tree-sitter = { version = "=0.26.9", default-features = false }
 tree-sitter-md = { version = "=0.5.3", default-features = false, features = ["parser"] }
+url = "=2.5.8"
 umark-assets = { path = "crates/umark-assets" }
 umark-document = { path = "crates/umark-document" }
 umark-ffi = { path = "crates/umark-ffi" }

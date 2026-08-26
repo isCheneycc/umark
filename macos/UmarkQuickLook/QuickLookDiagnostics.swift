@@ -2,8 +2,15 @@ import Foundation
 import OSLog
 
 enum QuickLookDiagnostics {
+    private static let subsystem: String = {
+        guard let bundleIdentifier = Bundle.main.bundleIdentifier else {
+            preconditionFailure("Quick Look diagnostics require a Bundle Identifier")
+        }
+        return bundleIdentifier
+    }()
+
     private static let logger = Logger(
-        subsystem: "io.umark.quicklook.devhost.preview",
+        subsystem: subsystem,
         category: "PreviewLifecycle"
     )
 

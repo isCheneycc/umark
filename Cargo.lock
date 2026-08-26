@@ -7397,11 +7397,13 @@ name = "umark-app"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-channel",
  "gpui",
  "gpui-component",
  "gpui_platform",
  "umark-macos",
  "umark-ui",
+ "url",
 ]
 
 [[package]]

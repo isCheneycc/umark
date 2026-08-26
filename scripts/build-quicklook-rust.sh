@@ -8,7 +8,12 @@ target_triple="aarch64-apple-darwin"
 deployment_target="14.0"
 rustup_binary="${HOME}/.cargo/bin/rustup"
 target_dir="${repo_root}/target/quicklook-rustup-${toolchain}"
-static_library="${target_dir}/${target_triple}/debug/libumark_ffi.a"
+profile="${UMARK_QUICKLOOK_RUST_PROFILE:-debug}"
+if [[ "${profile}" != "debug" && "${profile}" != "release" ]]; then
+  echo "Quick Look Rust profile must be debug or release, found ${profile}." >&2
+  exit 1
+fi
+static_library="${target_dir}/${target_triple}/${profile}/libumark_ffi.a"
 canonical_header="${repo_root}/crates/umark-ffi/include/umark_ffi.h"
 module_map="${repo_root}/macos/UmarkBridge/module.modulemap"
 
@@ -45,6 +50,10 @@ if [[ -n "${RUSTC_BOOTSTRAP:-}" ]]; then
   echo "Quick Look Rust build forbids RUSTC_BOOTSTRAP." >&2
   exit 1
 fi
+if [[ -n "${RUSTFLAGS:-}" || -n "${CARGO_ENCODED_RUSTFLAGS:-}" ]]; then
+  echo "Quick Look Rust build rejects caller-provided Rust flags." >&2
+  exit 1
+fi
 if [[ "${MACOSX_DEPLOYMENT_TARGET:-}" != "${deployment_target}" ]]; then
   echo "Quick Look Rust build requires MACOSX_DEPLOYMENT_TARGET=${deployment_target}." >&2
   exit 1
@@ -74,14 +83,27 @@ if [[ "${rust_release}" != "${toolchain}" || "${rust_host}" != "${target_triple}
 fi
 
 export CARGO_TARGET_DIR="${target_dir}"
-RUSTC="${actual_rustc}" \
-RUSTC_WRAPPER="" \
-RUSTC_WORKSPACE_WRAPPER="" \
-"${rustup_binary}" run "${toolchain}" cargo build \
-  --manifest-path "${repo_root}/Cargo.toml" \
-  -p umark-ffi \
-  --target "${target_triple}" \
-  --locked >&2
+export RUSTFLAGS="--remap-path-prefix=${repo_root}=."
+if [[ "${profile}" == "release" ]]; then
+  RUSTC="${actual_rustc}" \
+  RUSTC_WRAPPER="" \
+  RUSTC_WORKSPACE_WRAPPER="" \
+  "${rustup_binary}" run "${toolchain}" cargo build \
+    --manifest-path "${repo_root}/Cargo.toml" \
+    -p umark-ffi \
+    --target "${target_triple}" \
+    --release \
+    --locked >&2
+else
+  RUSTC="${actual_rustc}" \
+  RUSTC_WRAPPER="" \
+  RUSTC_WORKSPACE_WRAPPER="" \
+  "${rustup_binary}" run "${toolchain}" cargo build \
+    --manifest-path "${repo_root}/Cargo.toml" \
+    -p umark-ffi \
+    --target "${target_triple}" \
+    --locked >&2
+fi
 
 if [[ ! -f "${static_library}" ]]; then
   echo "Quick Look Rust build did not produce ${static_library}." >&2

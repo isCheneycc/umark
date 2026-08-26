@@ -6,11 +6,13 @@ rust-version.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+async-channel.workspace = true
 gpui.workspace = true
 gpui-component.workspace = true
 gpui_platform.workspace = true
 umark-macos.workspace = true
 umark-ui.workspace = true
+url.workspace = true
 
 [lints]
 workspace = true
