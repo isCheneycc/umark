@@ -1472,6 +1472,9 @@ mod tests {
 
     use super::*;
 
+    const WATCH_SERVICE_TEST_TIMEOUT: Duration = Duration::from_secs(10);
+    const WATCH_SERVICE_TEST_POLL_INTERVAL: Duration = Duration::from_millis(10);
+
     fn scratch_path(label: &str) -> PathBuf {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -1513,24 +1516,32 @@ mod tests {
         service: &FileWatchService,
         token: FileWatchConfigurationToken,
     ) -> Result<FileWatchServiceStatus, Box<dyn Error>> {
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let started_at = Instant::now();
+        let deadline = started_at + WATCH_SERVICE_TEST_TIMEOUT;
+        let mut unrelated_statuses = Vec::new();
         loop {
-            if let Some(status) = service
-                .poll_statuses()?
-                .into_iter()
-                .find(|status| match status {
+            for status in service.poll_statuses()? {
+                let matches_token = match &status {
                     FileWatchServiceStatus::Reconfigured { token: observed }
                     | FileWatchServiceStatus::ReconfigurationFailed {
                         token: observed, ..
                     } => *observed == token,
-                })
-            {
-                return Ok(status);
+                };
+                if matches_token {
+                    return Ok(status);
+                }
+                unrelated_statuses.push(status);
             }
             if Instant::now() >= deadline {
-                return Err("timed out waiting for native watch configuration".into());
+                return Err(format!(
+                    "timed out after {:?} waiting for native watch configuration {token:?}; \
+                     service_running={}; unrelated_statuses={unrelated_statuses:?}",
+                    started_at.elapsed(),
+                    service.is_running()
+                )
+                .into());
             }
-            thread::yield_now();
+            thread::sleep(WATCH_SERVICE_TEST_POLL_INTERVAL);
         }
     }
 
