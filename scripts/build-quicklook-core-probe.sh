@@ -34,8 +34,7 @@ xcrun swiftc \
   "${repo_root}/macos/UmarkQuickLookCore/"*.swift \
   "${repo_root}/macos/QuickLookCoreProbe/main.swift" \
   "${static_library}" \
-  -Xlinker -deployment_target_mismatches \
-  -Xlinker error \
+  -Xlinker -fatal_warnings \
   -o "${output_binary}"
 
 architecture="$(xcrun lipo -archs "${output_binary}")"

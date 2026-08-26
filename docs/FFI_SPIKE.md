@@ -181,10 +181,12 @@ errors and:
 ```
 
 `-fatal_warnings` is supported by both the Hosted Xcode 16.4 linker and the
-current local linker. It promotes deployment-target mismatch warnings to link
+current local linker. The FFI, Quick Look payload, and Quick Look core Swift
+Probes all use it. It promotes deployment-target mismatch warnings to link
 errors and also fails on every other linker warning. The newer
-`-deployment_target_mismatches error` spelling is intentionally not used
-because the pinned Hosted linker rejects that option before linking.
+`-deployment_target_mismatches error` spelling is intentionally not used by
+these Probes because the pinned Hosted linker rejects that option before
+linking.
 
 The final `/tmp/umark-ffi-spike` is arm64, platform macOS, and minos 14.0.
 The build does not create or require a second GPUI source, an Xcode project,
