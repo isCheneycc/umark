@@ -40,6 +40,7 @@ jobs:
             --component rustfmt,clippy \
             --target aarch64-apple-darwin
           rustup run 1.97.1 rustc --version --verbose
+          printf '%s\n' "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
       - name: Verify locked dependency policy
         shell: bash
