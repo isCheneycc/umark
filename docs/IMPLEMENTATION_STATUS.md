@@ -2,20 +2,21 @@
 
 ## Current milestone
 
-M0 — Step 13B: Quick Look Rust FFI Payload — **implemented and accepted by the
+M0 — Step 13C: Swift Quick Look Core — **implemented and accepted by the
 locked automated gate; independent local commit is this change**
 
 ## Outcome
 
-> **Step 13B extends the stable ABI-v1 boundary with a production Quick Look
-> render call and independent schema-version function. Strict bounded Markdown
-> bytes flow through `DocumentBuffer`, a committed snapshot, the existing
-> Markdown parser, Render Model, and Step 13A HTML renderer into one camelCase
-> JSON payload. Raw non-UTF8 path bytes provide only a bounded filename title;
-> Rust never reads the path or attachments. Existing status values, Rust-owned
-> buffers, repeat-free behavior, alias rejection, panic containment, and the
-> exact F1 Probe remain unchanged. The new arm64/macOS-14 Payload Probe verifies
-> JSON/schema/HTML/CID agreement and emits `QLPayloadF1`.**
+> **Step 13C adds the reusable Swift Quick Look Core without Finder
+> registration. It verifies ABI/schema identity, owns every Rust buffer, decodes
+> bounded payloads, proves lexical and canonical attachment containment, checks
+> regular-file identity before/after read, and accepts only bounded static PNG,
+> JPEG, or WebP through ImageIO. Per-CID failure isolation preserves safe HTML
+> and alt placeholders. Public QuickLookUI constructs UTF-8 data replies and
+> CID attachments from already prepared values; no reply closure reads disk.
+> The fixed error page escapes file names and category messages without
+> revealing full paths or Rust details. The background Core Probe covers the
+> complete fixture and malicious-input matrix and emits only `QLCoreF1`.**
 
 Step 13A remains accepted at independent commit `e2aa6fa`; its gate passed 18
 focused renderer tests and 1,158 complete Workspace tests, warning-denied
@@ -26,6 +27,13 @@ tests, warning-denied Workspace Clippy, exact dependency/GPUI guards, the
 existing exact `F1` Probe, and the new `QLPayloadF1` Probe. The static library
 exports all five required symbols and both linked Probe executables are arm64,
 platform macOS, with minos 14.0.
+
+Step 13B is accepted at independent commit `5ba6f86`.
+
+Step 13C passes the locked dependency and policy gates, warning-denied Swift
+compile, 1,170 complete Workspace tests, the exact existing `F1` Probe, the
+existing `QLPayloadF1` Probe, and the new bounded `QLCoreF1` Probe. The Core
+Probe executable is arm64, platform macOS, with minos 14.0.
 
 Steps 12A–12C are accepted as three independent commits. They provide the
 renderer-neutral attachment core, Finder/clipboard/editor image insertion,
@@ -238,6 +246,8 @@ verification** per the handoff.
 
 ## Baseline and locked environment
 
+- Step 13C baseline: `5ba6f865de1aaa2095e879875024aec0bff57ee7`.
+- Baseline subject: `feat(ffi): add Quick Look rendering payload`.
 - Step 13B baseline: `e2aa6fad8850cdcaa0ea0e6e62f86523607acf78`.
 - Baseline subject: `feat(render-html): add safe Quick Look HTML renderer`.
 - Step 13A baseline: `4e024c7507adff52de8fca54f12ba25a03bab30c`.
@@ -1454,6 +1464,10 @@ Step 10C commit is checked out.
 
 ## Documentation
 
+- Swift Quick Look Core contract: `docs/QUICK_LOOK_SWIFT_CORE.md`.
+- Quick Look attachment loading architecture decision:
+  `docs/adr/038-quicklook-attachment-loading.md`.
+- Step 13C handoff: `docs/STEP_13C_HANDOFF.md`.
 - Quick Look FFI payload contract: `docs/QUICK_LOOK_FFI.md`.
 - Quick Look FFI architecture decision:
   `docs/adr/037-quicklook-ffi-payload.md`.
@@ -1563,10 +1577,10 @@ Step 10C commit is checked out.
 
 ## Remaining scope boundary
 
-Step 13B exposes the formal Quick Look JSON FFI payload but does not decode it
-in a reusable Swift core, resolve image bytes, create an Extension/Host,
-register with Finder, sign a bundle, notarize, package, or benchmark. Those
-boundaries remain Steps 13C–13D and later work. Step 14 has not been executed.
+Step 13C provides the reusable Swift payload/attachment/reply Core but does not
+create an Extension/Host, register with Finder, sign a bundle, notarize,
+package, or benchmark. Those boundaries remain Step 13D and later work. Step
+14 has not been executed.
 
 Workspace Restore V1 intentionally rejects non-UTF-8 paths during JSON
 serialization rather than writing lossy identity. Literal Dock-menu and full
@@ -1576,6 +1590,6 @@ Step 10C native watcher/conflict flows retain their recorded manual status.
 Earlier editor, parser, document, and disk limitations remain as recorded in
 their handoffs.
 
-**Steps 10A–10E, 11A–11D, 12A–12C, and 13A have accepted independent commits.
-Step 13B implementation and its locked gate are complete pending this
-independent commit. Steps 13C–13D and Step 14 have not started.**
+**Steps 10A–10E, 11A–11D, 12A–12C, and 13A–13B have accepted independent
+commits. Step 13C implementation and its locked gate are complete pending this
+independent commit. Step 13D and Step 14 have not started.**
