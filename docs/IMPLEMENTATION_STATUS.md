@@ -2,10 +2,26 @@
 
 ## Current milestone
 
-M0 — Step 15B: ad-hoc signing and installation verification — **implemented as an
-independent local candidate**
+M0 — Step 15C: unnotarized DMG packaging and installation-media verification —
+**implemented as an independent local candidate**
 
 ## Outcome
+
+> **Step 15C packages the exact ad-hoc-signed production App in a compressed,
+> read-only UDZO HFS+ image whose root contains only Umark.app and an
+> Applications link. The deterministic artifact names cover the DMG, its
+> fixed-basename SHA-256 record, and a path-free JSON manifest bound to the
+> source commit. Read-only mount verification rechecks nested signatures,
+> arm64/minos-14 identities, production Bundle IDs, Markdown UTI, and absence
+> of source or Development Host content. Existing artifacts require explicit
+> `--force`. A temporary quarantine smoke test proves propagation while
+> preserving the expected Gatekeeper rejection; it does not launch or bypass
+> the App. Visual installation and first-launch QA remain manual, and CI,
+> tags, publication, Developer ID, and notarization have not started.**
+
+The DMG contract, artifact identity, and independent gate are recorded in
+`docs/DMG_PACKAGING.md`, `docs/RELEASE_ARTIFACTS.md`, and
+`docs/STEP_15C_HANDOFF.md`.
 
 > **Step 15B signs the production Quick Look Extension nested-first with its
 > exact two read-only Sandbox entitlements, then signs the entitlement-free
@@ -1676,10 +1692,11 @@ Step 10C commit is checked out.
 
 Steps 14A–14C provide the reproducible 72-scenario baseline, evidence-driven
 large-document hardening, deterministic release soak, and final performance
-gate. Steps 15A–15B provide the formal Bundle, ad-hoc integrity seal, and
-disposable installation verification. They do not create a DMG, publish a
-release, notarize, or use Developer ID. Those boundaries remain Steps 15C–15D
-and later work.
+gate. Steps 15A–15C provide the formal Bundle, ad-hoc integrity seal,
+disposable installation verification, and an unnotarized DMG with checksum
+and manifest. They do not publish a release, notarize, or use Developer ID.
+CI and the local release dry run remain Step 15D; physical installation and
+release approval remain later work.
 
 Workspace Restore V1 intentionally rejects non-UTF-8 paths during JSON
 serialization rather than writing lossy identity. Literal Dock-menu and full
@@ -1689,6 +1706,6 @@ Step 10C native watcher/conflict flows retain their recorded manual status.
 Earlier editor, parser, document, and disk limitations remain as recorded in
 their handoffs.
 
-**Steps 10A–10E, 11A–11D, 12A–12C, 13A–13D, 14A–14C, and 15A have accepted
-independent commits. Step 15B implementation and its locked gate are complete
-in this independent commit. Steps 15C–15D have not started.**
+**Steps 10A–10E, 11A–11D, 12A–12C, 13A–13D, 14A–14C, and 15A–15B have accepted
+independent commits. Step 15C implementation and its locked gate are complete
+in this independent commit. Step 15D has not started.**

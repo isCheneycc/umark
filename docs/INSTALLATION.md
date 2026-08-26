@@ -40,8 +40,12 @@ the disposable production Umark.app, never the Development Host.
 
 ## User installation
 
-After verifying the DMG checksum, drag Umark.app to the DMG's Applications
-alias. Umark declares `net.daringfireball.markdown` for `.md`, `.markdown`,
+Verify `Umark-v0.1.0-arm64-unnotarized.dmg` against the adjacent fixed-name
+`.dmg.sha256` file before opening it. Mount the DMG, then drag Umark.app to the
+DMG's Applications alias. The image is deliberately unnotarized; a checksum
+match proves byte identity, not Apple trust or notarization.
+
+Umark declares `net.daringfireball.markdown` for `.md`, `.markdown`,
 `.mdown`, `.mkd`, and `.mkdn` as an Alternate Editor. It does not claim all
 text files and does not silently become the default application.
 

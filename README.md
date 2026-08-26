@@ -44,9 +44,14 @@ make app
 make inspect-app
 make sign-app
 make verify-app
+make dmg
+make verify-dmg
 ```
 
 The current 0.1 artifact is ad-hoc signed and **not notarized**. Gatekeeper
 rejection is expected. Read [`docs/INSTALLATION.md`](docs/INSTALLATION.md) and
 [`docs/UNNOTARIZED_DISTRIBUTION.md`](docs/UNNOTARIZED_DISTRIBUTION.md) before
 testing a downloaded build. The scripts do not install to `/Applications`.
+The local DMG, fixed SHA-256 record, and release manifest contracts are in
+[`docs/DMG_PACKAGING.md`](docs/DMG_PACKAGING.md) and
+[`docs/RELEASE_ARTIFACTS.md`](docs/RELEASE_ARTIFACTS.md).

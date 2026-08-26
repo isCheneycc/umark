@@ -16,8 +16,9 @@ Rust Release + Quick Look Release
 `make app` and `make inspect-app` implement the first boundary. `make sign-app`
 and `make verify-app` rebuild, sign nested-first, verify exact permissions,
 record expected Gatekeeper rejection, and simulate quarantine on a separate
-copy. Later targets remain reserved for DMG construction, DMG verification,
-and release dry run.
+copy. `make dmg` and `make verify-dmg` create and mount-verify the fixed-name
+UDZO HFS+ image, checksum, and manifest. Release dry run remains a later
+boundary.
 
 The formal product identifiers are:
 
@@ -33,6 +34,13 @@ without writing `/Applications`. It does not create a DMG or tag, publish a
 GitHub Release, use Developer ID, enable hardened runtime, or invoke
 notarization tools. Signing remains an explicit step, not a side effect of
 Bundle assembly.
+
+Step 15C copies that exact signed App into an installation image containing
+only `Umark.app` and `Applications -> /Applications`. It creates a fixed
+SHA-256 record and path-free JSON manifest, refuses replacement without an
+explicit `--force`, and verifies quarantine propagation plus expected
+Gatekeeper rejection on temporary copies. It still does not tag, publish,
+notarize, staple, or bypass Gatekeeper.
 
 All destructive staging operations are limited to the exact
 `target/distribution/Umark.app` identity. Packaging scripts do not write to
