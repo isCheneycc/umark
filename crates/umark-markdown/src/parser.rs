@@ -9,7 +9,10 @@ use comrak::nodes::{
 };
 use comrak::{Arena, Options, parse_document};
 use thiserror::Error;
-use umark_document::{DocumentError, DocumentSnapshot, LineIndex, SourceSpan, Utf8Offset};
+use umark_document::{
+    DocumentBuffer, DocumentError, DocumentSnapshot, LineIndex, SourceSpan, TransactionError,
+    Utf8Offset,
+};
 use umark_render_model::{
     BlockQuoteBlock, BreakText, CodeBlock, HeadingBlock, HeadingLevel, ImageInline, LinkInline,
     ListBlock, ListItem, ListKind, ParagraphBlock, PlainTextOptions, RawBlock, RawBlockKind,
@@ -29,6 +32,34 @@ use crate::parsed_document::{
 use crate::raw_block::{UnsupportedFencedLanguage, classify_unsupported_fenced_language};
 use crate::source_map::{SourceMapBuildError, SourceMapBuilder};
 use crate::to_render_model::{AnchorError, Anchorizer};
+
+/// Creates a committed in-memory document and parses its immutable snapshot.
+///
+/// This is the narrow adapter for byte-oriented process boundaries that
+/// already own validated UTF-8 text, including the Quick Look FFI. It keeps
+/// `DocumentBuffer` construction inside the Markdown crate so consumers do not
+/// need a second dependency edge to the document model.
+pub fn parse_text(
+    text: &str,
+    options: &MarkdownOptions,
+) -> Result<ParsedDocument, MarkdownTextError> {
+    let document = DocumentBuffer::from_text(text);
+    let snapshot = document
+        .committed_snapshot()
+        .map_err(MarkdownTextError::Snapshot)?;
+    parse_snapshot(&snapshot, options).map_err(MarkdownTextError::Parse)
+}
+
+/// Failure at the text-to-committed-snapshot adapter boundary.
+#[derive(Clone, Debug, Eq, Error, PartialEq)]
+pub enum MarkdownTextError {
+    /// A committed in-memory snapshot could not be created.
+    #[error("document snapshot transaction failed: {0}")]
+    Snapshot(TransactionError),
+    /// The committed snapshot could not be parsed safely.
+    #[error(transparent)]
+    Parse(MarkdownError),
+}
 
 /// Parses one immutable committed snapshot into a completely owned result.
 ///

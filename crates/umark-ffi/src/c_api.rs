@@ -3,6 +3,8 @@ use std::{ptr, slice, str};
 
 use crate::buffer::UmarkBuffer;
 use crate::error::{FfiError, UmarkFfiStatus};
+use crate::quicklook_payload::{UMARK_QUICKLOOK_SCHEMA_VERSION, render_payload};
+use umark_render_html::quicklook::MAX_QUICKLOOK_MARKDOWN_BYTES;
 
 pub const UMARK_FFI_VERSION: u32 = 1;
 
@@ -10,6 +12,12 @@ pub const UMARK_FFI_VERSION: u32 = 1;
 #[unsafe(no_mangle)]
 pub extern "C" fn umark_ffi_version() -> u32 {
     catch_unwind(|| UMARK_FFI_VERSION).map_or(0, std::convert::identity)
+}
+
+/// Return the schema version emitted by [`umark_render_quicklook`].
+#[unsafe(no_mangle)]
+pub extern "C" fn umark_quicklook_schema_version() -> u32 {
+    catch_unwind(|| UMARK_QUICKLOOK_SCHEMA_VERSION).map_or(0, std::convert::identity)
 }
 
 /// Validate UTF-8 input and return an exact owned copy of its bytes.
@@ -33,6 +41,40 @@ pub unsafe extern "C" fn umark_ffi_probe_roundtrip(
 ) -> i32 {
     run_ffi_boundary(out_payload, out_error, || unsafe {
         probe_roundtrip_impl(input_ptr, input_len, out_payload, out_error)
+    })
+}
+
+/// Parse Markdown and return a versioned Quick Look JSON payload.
+///
+/// The document path is used only to derive a bounded display title when the
+/// Markdown has no heading. This function never opens that path or reads image
+/// attachments.
+///
+/// # Safety
+///
+/// Pointer/length pairs must describe readable storage for the duration of the
+/// call. `markdown_ptr` may be null only when `markdown_len` is zero;
+/// `document_path_ptr` must be non-null and `document_path_len` non-zero.
+/// Neither byte range may overlap either output object. Both output objects
+/// must be distinct, writable, and initialized to [`UmarkBuffer::empty`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn umark_render_quicklook(
+    markdown_ptr: *const u8,
+    markdown_len: usize,
+    document_path_ptr: *const u8,
+    document_path_len: usize,
+    out_payload: *mut UmarkBuffer,
+    out_error: *mut UmarkBuffer,
+) -> i32 {
+    run_ffi_boundary(out_payload, out_error, || unsafe {
+        render_quicklook_impl(
+            markdown_ptr,
+            markdown_len,
+            document_path_ptr,
+            document_path_len,
+            out_payload,
+            out_error,
+        )
     })
 }
 
@@ -85,30 +127,8 @@ unsafe fn probe_roundtrip_impl(
     out_payload: *mut UmarkBuffer,
     out_error: *mut UmarkBuffer,
 ) -> i32 {
-    if out_payload.is_null() {
-        if !out_error.is_null() {
-            unsafe {
-                require_empty_output(out_error);
-                write_error(out_error, FfiError::null_out_payload());
-            }
-        }
-        return UmarkFfiStatus::NullOutPayload.code();
-    }
-
-    unsafe {
-        require_empty_output(out_payload);
-    }
-
-    if out_error.is_null() {
-        return UmarkFfiStatus::NullOutError.code();
-    }
-
-    if ptr::eq(out_payload, out_error) {
-        return unsafe { write_error(out_error, FfiError::aliased_outputs()) };
-    }
-
-    unsafe {
-        require_empty_output(out_error);
+    if let Err(status) = unsafe { prepare_outputs(out_payload, out_error) } {
+        return status;
     }
 
     let input = match unsafe { validated_input(input_ptr, input_len) } {
@@ -120,6 +140,73 @@ unsafe fn probe_roundtrip_impl(
         out_payload.write(UmarkBuffer::from_vec(input.to_vec()));
     }
     UmarkFfiStatus::Ok.code()
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the C ABI supplies two pointer/length pairs and two owned outputs"
+)]
+unsafe fn render_quicklook_impl(
+    markdown_ptr: *const u8,
+    markdown_len: usize,
+    document_path_ptr: *const u8,
+    document_path_len: usize,
+    out_payload: *mut UmarkBuffer,
+    out_error: *mut UmarkBuffer,
+) -> i32 {
+    if let Err(status) = unsafe { prepare_outputs(out_payload, out_error) } {
+        return status;
+    }
+
+    let markdown = match unsafe { validated_quicklook_markdown(markdown_ptr, markdown_len) } {
+        Ok(markdown) => markdown,
+        Err(error) => return unsafe { write_error(out_error, error) },
+    };
+    let document_path =
+        match unsafe { validated_document_path(document_path_ptr, document_path_len) } {
+            Ok(document_path) => document_path,
+            Err(error) => return unsafe { write_error(out_error, error) },
+        };
+
+    let payload = match render_payload(markdown, document_path) {
+        Ok(payload) => payload,
+        Err(error) => return unsafe { write_error(out_error, error) },
+    };
+    unsafe {
+        out_payload.write(UmarkBuffer::from_vec(payload));
+    }
+    UmarkFfiStatus::Ok.code()
+}
+
+unsafe fn prepare_outputs(
+    out_payload: *mut UmarkBuffer,
+    out_error: *mut UmarkBuffer,
+) -> Result<(), i32> {
+    if out_payload.is_null() {
+        if !out_error.is_null() {
+            unsafe {
+                require_empty_output(out_error);
+                write_error(out_error, FfiError::null_out_payload());
+            }
+        }
+        return Err(UmarkFfiStatus::NullOutPayload.code());
+    }
+
+    unsafe {
+        require_empty_output(out_payload);
+    }
+
+    if out_error.is_null() {
+        return Err(UmarkFfiStatus::NullOutError.code());
+    }
+    if ptr::eq(out_payload, out_error) {
+        return Err(unsafe { write_error(out_error, FfiError::aliased_outputs()) });
+    }
+
+    unsafe {
+        require_empty_output(out_error);
+    }
+    Ok(())
 }
 
 unsafe fn require_empty_output(output: *const UmarkBuffer) {
@@ -148,6 +235,57 @@ unsafe fn validated_input<'a>(
         return Err(FfiError::invalid_utf8(error));
     }
     Ok(input)
+}
+
+unsafe fn validated_quicklook_markdown<'a>(
+    markdown_ptr: *const u8,
+    markdown_len: usize,
+) -> Result<&'a str, FfiError> {
+    if markdown_len != 0 && markdown_ptr.is_null() {
+        return Err(FfiError::null_input());
+    }
+    if markdown_len > MAX_QUICKLOOK_MARKDOWN_BYTES {
+        return Err(FfiError::quicklook_input_too_large(
+            markdown_len,
+            MAX_QUICKLOOK_MARKDOWN_BYTES,
+        ));
+    }
+    if markdown_len == 0 {
+        return Ok("");
+    }
+    if markdown_len > isize::MAX as usize {
+        return Err(FfiError::invalid_length(markdown_len));
+    }
+
+    let markdown = unsafe { slice::from_raw_parts(markdown_ptr, markdown_len) };
+    str::from_utf8(markdown).map_err(FfiError::invalid_utf8)
+}
+
+unsafe fn validated_document_path<'a>(
+    document_path_ptr: *const u8,
+    document_path_len: usize,
+) -> Result<&'a [u8], FfiError> {
+    if document_path_len == 0 {
+        return Err(FfiError::invalid_document_path(
+            "document path must not be empty",
+        ));
+    }
+    if document_path_ptr.is_null() {
+        return Err(FfiError::invalid_document_path(
+            "document_path_ptr must not be null",
+        ));
+    }
+    if document_path_len > isize::MAX as usize {
+        return Err(FfiError::invalid_length(document_path_len));
+    }
+
+    let document_path = unsafe { slice::from_raw_parts(document_path_ptr, document_path_len) };
+    if document_path.contains(&0) {
+        return Err(FfiError::invalid_document_path(
+            "document path must not contain NUL bytes",
+        ));
+    }
+    Ok(document_path)
 }
 
 unsafe fn write_error(out_error: *mut UmarkBuffer, error: FfiError) -> i32 {

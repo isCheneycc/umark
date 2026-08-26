@@ -143,6 +143,22 @@ pub fn render_quicklook(
     })
 }
 
+/// Renders with Umark's fixed light/dark Quick Look theme pair.
+///
+/// Platform bridges use this entry point when they do not expose theme
+/// selection across their ABI. The semantic renderer and all limits remain
+/// identical to [`render_quicklook`].
+pub fn render_quicklook_default(
+    document: &RenderDocument,
+) -> Result<QuickLookHtmlDocument, QuickLookRenderError> {
+    let light_theme = umark_theme::umark_light::theme();
+    render_quicklook(
+        document,
+        &light_theme.quicklook,
+        &QuickLookRenderOptions::default(),
+    )
+}
+
 struct RenderContext<'a> {
     options: &'a QuickLookRenderOptions,
     attachments: AttachmentManifest,

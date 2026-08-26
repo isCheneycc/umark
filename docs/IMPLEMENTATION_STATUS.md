@@ -2,26 +2,30 @@
 
 ## Current milestone
 
-M0 — Step 13A: Safe Quick Look HTML Renderer — **implemented and accepted by
-the locked automated gate; independent local commit is this change**
+M0 — Step 13B: Quick Look Rust FFI Payload — **implemented and accepted by the
+locked automated gate; independent local commit is this change**
 
 ## Outcome
 
-> **Step 13A activates the renderer-neutral `umark-render-html` boundary over
-> `RenderDocument` and semantic Quick Look theme/typography values. It emits a
-> complete bounded HTML5 document, strict no-script/no-network CSP, controlled
-> Light/Dark CSS, inert Raw HTML/front matter/diagram handling, safe link
-> classification, and unique renderer-generated CID attachment requests
-> without parsing Markdown or reading files. Atomic block publication and
-> explicit paragraph/code/table/list/attachment/nesting/diagnostic ceilings
-> keep dynamic 10 MiB input inside a 16 MiB valid UTF-8 HTML envelope with one
-> visible truncation notice. The crate retains only `umark-render-model` and
-> `umark-theme` dependencies and adds no third-party package.**
+> **Step 13B extends the stable ABI-v1 boundary with a production Quick Look
+> render call and independent schema-version function. Strict bounded Markdown
+> bytes flow through `DocumentBuffer`, a committed snapshot, the existing
+> Markdown parser, Render Model, and Step 13A HTML renderer into one camelCase
+> JSON payload. Raw non-UTF8 path bytes provide only a bounded filename title;
+> Rust never reads the path or attachments. Existing status values, Rust-owned
+> buffers, repeat-free behavior, alias rejection, panic containment, and the
+> exact F1 Probe remain unchanged. The new arm64/macOS-14 Payload Probe verifies
+> JSON/schema/HTML/CID agreement and emits `QLPayloadF1`.**
 
-The Step 13A gate passes 18 focused renderer tests and 1,158 complete
-Workspace tests, warning-denied Workspace Clippy and renderer Rustdoc, exact
-dependency/GPUI guards, and the existing FFI `F1` arm64/macOS-minos-14.0
-probe.
+Step 13A remains accepted at independent commit `e2aa6fa`; its gate passed 18
+focused renderer tests and 1,158 complete Workspace tests, warning-denied
+checks, dependency/GPUI guards, and FFI F1.
+
+The Step 13B gate passes 29 focused FFI tests and 1,170 complete Workspace
+tests, warning-denied Workspace Clippy, exact dependency/GPUI guards, the
+existing exact `F1` Probe, and the new `QLPayloadF1` Probe. The static library
+exports all five required symbols and both linked Probe executables are arm64,
+platform macOS, with minos 14.0.
 
 Steps 12A–12C are accepted as three independent commits. They provide the
 renderer-neutral attachment core, Finder/clipboard/editor image insertion,
@@ -234,6 +238,11 @@ verification** per the handoff.
 
 ## Baseline and locked environment
 
+- Step 13B baseline: `e2aa6fad8850cdcaa0ea0e6e62f86523607acf78`.
+- Baseline subject: `feat(render-html): add safe Quick Look HTML renderer`.
+- Step 13A baseline: `4e024c7507adff52de8fca54f12ba25a03bab30c`.
+- Baseline subject:
+  `feat(assets): add temporary attachments and first-save migration`.
 - Step 11D baseline: `4853e87977bfdf750e7b9c1509640b5a1288f063`.
 - Baseline subject: `feat(rich-editor): add block markdown editing and fallbacks`.
 - Step 11C baseline: `c7150ded526887fb54aebed6bb4e03767d18c09a`.
@@ -1445,6 +1454,14 @@ Step 10C commit is checked out.
 
 ## Documentation
 
+- Quick Look FFI payload contract: `docs/QUICK_LOOK_FFI.md`.
+- Quick Look FFI architecture decision:
+  `docs/adr/037-quicklook-ffi-payload.md`.
+- Step 13B handoff: `docs/STEP_13B_HANDOFF.md`.
+- Safe Quick Look HTML contract: `docs/QUICK_LOOK_HTML.md`.
+- Safe Quick Look HTML architecture decision:
+  `docs/adr/036-safe-quicklook-html-renderer.md`.
+- Step 13A handoff: `docs/STEP_13A_HANDOFF.md`.
 - Final Rich product integration: `docs/RICH_EDITOR_INTEGRATION.md`.
 - Edit / Preview / Split contract: `docs/EDIT_PREVIEW_SPLIT_MODES.md`.
 - Final editor-mode integration architecture decision:
@@ -1546,10 +1563,10 @@ Step 10C commit is checked out.
 
 ## Remaining scope boundary
 
-Step 13A is a pure HTML renderer. It does not expose the formal Quick Look FFI
-payload, decode JSON in Swift, resolve image bytes, create an Extension/Host,
+Step 13B exposes the formal Quick Look JSON FFI payload but does not decode it
+in a reusable Swift core, resolve image bytes, create an Extension/Host,
 register with Finder, sign a bundle, notarize, package, or benchmark. Those
-boundaries remain Steps 13B–13D and later work. Step 14 has not been executed.
+boundaries remain Steps 13C–13D and later work. Step 14 has not been executed.
 
 Workspace Restore V1 intentionally rejects non-UTF-8 paths during JSON
 serialization rather than writing lossy identity. Literal Dock-menu and full
@@ -1559,6 +1576,6 @@ Step 10C native watcher/conflict flows retain their recorded manual status.
 Earlier editor, parser, document, and disk limitations remain as recorded in
 their handoffs.
 
-**Steps 10A–10E, 11A–11D, and 12A–12C have accepted independent commits. Step
-13A implementation and its locked gate are complete pending the independent
-commit. Step 13B–13D and Step 14 have not started.**
+**Steps 10A–10E, 11A–11D, 12A–12C, and 13A have accepted independent commits.
+Step 13B implementation and its locked gate are complete pending this
+independent commit. Steps 13C–13D and Step 14 have not started.**

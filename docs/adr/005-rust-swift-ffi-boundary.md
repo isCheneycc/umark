@@ -2,7 +2,8 @@
 
 ## Status
 
-Accepted on 2026-08-21 by the Step 3D F1 Probe.
+Accepted on 2026-08-21 by the Step 3D F1 Probe; extended without an ABI-version
+change by ADR 037 on 2026-08-26.
 
 The accepted build uses official rustup-managed Rust 1.97.1, an isolated
 target directory, and a strict arm64 macOS 14 Swift link. The original
@@ -34,15 +35,16 @@ Swift-owned input bytes
   -> umark_buffer_free clears and releases the Rust allocation
 ```
 
-The v1 boundary exports only:
+The original v1 boundary exports:
 
 - `umark_ffi_version`;
 - `umark_ffi_probe_roundtrip`; and
 - `umark_buffer_free`.
 
-The production Quick Look render function will be added only after the
-renderer-neutral Markdown and HTML layers exist. It must reuse the same buffer,
-status, validation, ownership, and panic-boundary rules.
+ADR 037 adds the production `umark_render_quicklook` operation and independent
+`umark_quicklook_schema_version` after the renderer-neutral Markdown and HTML
+layers. They reuse the same buffer, status, validation, ownership, and
+panic-boundary rules; existing ABI values and functions are unchanged.
 
 Release-sensitive artifacts use official rustup-managed Rust 1.97.1. They set
 `MACOSX_DEPLOYMENT_TARGET=14.0`, use a clean toolchain-specific Cargo target

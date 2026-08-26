@@ -24,6 +24,11 @@ They implement ignore-aware sequential scanning, versioned restore values,
 bounded JSON, and typed errors without adding GPUI, AppKit, Tokio, or a file
 watcher to the Workspace Core.
 
+Step 13B reuses the exact locked `serde` 1.0.229 (`derive`) and `serde_json`
+1.0.151 packages as direct production dependencies of `umark-ffi` for the
+private version-one Quick Look payload DTO and UTF-8 JSON serialization. This
+adds no package identity, feature, filesystem access, or network client.
+
 Step 8B adds `dirs` 6.0.0 as a direct production dependency of
 `umark-macos`. It is used only to resolve the native per-user Application
 Support directory for `Umark/state.json`. Step 8B reuses the existing exact

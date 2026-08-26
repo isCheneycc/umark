@@ -11,6 +11,11 @@ pub enum UmarkFfiStatus {
     NullOutPayload = 4,
     NullOutError = 5,
     AliasedOutputs = 6,
+    InvalidArgument = 7,
+    QuickLookInputTooLarge = 8,
+    QuickLookParseError = 9,
+    QuickLookRenderError = 10,
+    QuickLookSerializationError = 11,
     Panic = 255,
 }
 
@@ -56,6 +61,17 @@ impl FfiError {
         )
     }
 
+    pub(crate) fn quicklook_input_too_large(length: usize, maximum: usize) -> Self {
+        Self::new(
+            UmarkFfiStatus::QuickLookInputTooLarge,
+            format!("markdown_len {length} exceeds the Quick Look input limit of {maximum} bytes"),
+        )
+    }
+
+    pub(crate) fn invalid_document_path(message: &'static str) -> Self {
+        Self::new(UmarkFfiStatus::InvalidArgument, message)
+    }
+
     pub(crate) fn null_out_payload() -> Self {
         Self::new(
             UmarkFfiStatus::NullOutPayload,
@@ -70,7 +86,7 @@ impl FfiError {
         )
     }
 
-    fn new(status: UmarkFfiStatus, message: impl Into<String>) -> Self {
+    pub(crate) fn new(status: UmarkFfiStatus, message: impl Into<String>) -> Self {
         Self {
             status,
             message: message.into(),

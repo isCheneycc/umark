@@ -26,5 +26,5 @@ pub use outline::{Outline, OutlineItem};
 pub use parsed_document::{
     MarkdownDiagnostic, MarkdownDiagnosticCode, MarkdownDiagnosticSeverity, ParsedDocument,
 };
-pub use parser::{MarkdownError, parse_snapshot};
+pub use parser::{MarkdownError, MarkdownTextError, parse_snapshot, parse_text};
 pub use source_map::{SourceMap, SourceMapEntry};

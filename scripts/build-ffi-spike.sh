@@ -18,7 +18,14 @@ archive_nm_out="${diagnostics_dir}/archive-nm-native.out"
 archive_nm_err="${diagnostics_dir}/archive-nm-native.err"
 binary_nm_out="${diagnostics_dir}/probe-nm.out"
 binary_nm_err="${diagnostics_dir}/probe-nm.err"
-required_symbols=(
+archive_required_symbols=(
+  _umark_ffi_version
+  _umark_ffi_probe_roundtrip
+  _umark_quicklook_schema_version
+  _umark_render_quicklook
+  _umark_buffer_free
+)
+probe_required_symbols=(
   _umark_ffi_version
   _umark_ffi_probe_roundtrip
   _umark_buffer_free
@@ -157,7 +164,7 @@ set -e
 
 awk '{ print $NF }' "${raw_archive_nm_out}" | sort -u \
   >"${diagnostics_dir}/archive-symbols-default.txt"
-for symbol in "${required_symbols[@]}"; do
+for symbol in "${archive_required_symbols[@]}"; do
   if ! grep -Fxq "${symbol}" "${diagnostics_dir}/archive-symbols-default.txt"; then
     cat "${raw_archive_nm_err}" >&2
     echo "Default nm output is missing required FFI symbol: ${symbol}" >&2
@@ -215,7 +222,7 @@ if [[ "${archive_nm_status}" -ne 0 || -s "${archive_nm_err}" ]]; then
 fi
 
 awk '{ print $NF }' "${archive_nm_out}" | sort -u >"${diagnostics_dir}/archive-symbols.txt"
-for symbol in "${required_symbols[@]}"; do
+for symbol in "${archive_required_symbols[@]}"; do
   if ! grep -Fxq "${symbol}" "${diagnostics_dir}/archive-symbols.txt"; then
     echo "Missing required FFI symbol in static archive: ${symbol}" >&2
     exit 1
@@ -276,7 +283,7 @@ if [[ "${binary_nm_status}" -ne 0 || -s "${binary_nm_err}" ]]; then
 fi
 
 awk '{ print $NF }' "${binary_nm_out}" | sort -u >"${diagnostics_dir}/probe-symbols.txt"
-for symbol in "${required_symbols[@]}"; do
+for symbol in "${probe_required_symbols[@]}"; do
   if ! grep -Fxq "${symbol}" "${diagnostics_dir}/probe-symbols.txt"; then
     echo "Missing linked FFI symbol in Swift Probe: ${symbol}" >&2
     exit 1

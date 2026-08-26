@@ -14,7 +14,7 @@ pub use quicklook::{
     QuickLookDiagnostic, QuickLookDiagnosticCode, QuickLookHtmlDocument, QuickLookRenderError,
     QuickLookRenderLimits, QuickLookRenderOptions,
 };
-pub use renderer::render_quicklook;
+pub use renderer::{render_quicklook, render_quicklook_default};
 
 #[cfg(test)]
 mod tests;

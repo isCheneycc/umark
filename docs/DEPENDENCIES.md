@@ -277,6 +277,27 @@ document and renderer-neutral model are the stable crate boundary.
 7. Update ADR 011, this document, `Cargo.lock`, and third-party notices in the
    same commit.
 
+## Quick Look FFI Dependencies
+
+Step 13B reuses the already locked Serde packages as direct production
+dependencies of `umark-ffi` for its versioned JSON payload:
+
+```text
+umark-ffi
+├── serde = 1.0.229 (derive)
+├── serde_json = 1.0.151
+├── umark-markdown
+└── umark-render-html
+```
+
+No new third-party package identity or feature is selected. Serde derives only
+private camelCase payload DTOs; serde_json produces one owned UTF-8 byte vector
+after parsing and bounded HTML rendering succeed. Neither package receives
+filesystem, network, GPUI, AppKit, Workspace, or UI authority. The exact
+internal graph remains unchanged: document construction stays behind the
+existing `umark-markdown -> umark-document` edge, and `umark-ffi` retains only
+its direct Markdown and HTML renderer edges.
+
 ## Attachment Core Dependencies
 
 Step 12A activates `umark-assets` without adding an internal Umark edge:
