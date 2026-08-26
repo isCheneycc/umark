@@ -2,10 +2,27 @@
 
 ## Current milestone
 
-M0 — Step 15A: formal Umark application bundle — **implemented as an
+M0 — Step 15B: ad-hoc signing and installation verification — **implemented as an
 independent local candidate**
 
 ## Outcome
+
+> **Step 15B signs the production Quick Look Extension nested-first with its
+> exact two read-only Sandbox entitlements, then signs the entitlement-free
+> main App ad hoc. Strict deep verification passes; neither product has a Team
+> Identifier, Authority, hardened runtime, Developer ID, or notarization.
+> Gatekeeper rejects both ordinary and quarantined copies as expected. A
+> disposable, Bundle-ID-addressable App passes LaunchServices and production
+> PluginKit registration, cold/warm Unicode Markdown opening, same-file tab
+> deduplication, single-instance behavior, isolated Application Support,
+> Recovery readiness, and guarded native termination. Visual and physical
+> macOS 14 QA remain manual; DMG and publication have not started.**
+
+The signing, unnotarized-distribution, installation, architecture, and gate
+contracts are recorded in `docs/ADHOC_SIGNING.md`,
+`docs/UNNOTARIZED_DISTRIBUTION.md`, `docs/INSTALLATION.md`,
+`docs/adr/043-adhoc-unnotarized-distribution.md`, and
+`docs/STEP_15B_HANDOFF.md`.
 
 > **Step 15A builds the Rust GPUI executable directly into a standard unsigned
 > arm64/minos-14 `Umark.app`, embeds the existing data-based Quick Look
@@ -1659,9 +1676,10 @@ Step 10C commit is checked out.
 
 Steps 14A–14C provide the reproducible 72-scenario baseline, evidence-driven
 large-document hardening, deterministic release soak, and final performance
-gate. Step 15A provides the unsigned formal application Bundle. It does not
-ad-hoc sign or install the App, create a DMG, publish a release, notarize, or
-use Developer ID. Those boundaries remain Steps 15B–15D and later work.
+gate. Steps 15A–15B provide the formal Bundle, ad-hoc integrity seal, and
+disposable installation verification. They do not create a DMG, publish a
+release, notarize, or use Developer ID. Those boundaries remain Steps 15C–15D
+and later work.
 
 Workspace Restore V1 intentionally rejects non-UTF-8 paths during JSON
 serialization rather than writing lossy identity. Literal Dock-menu and full
@@ -1671,6 +1689,6 @@ Step 10C native watcher/conflict flows retain their recorded manual status.
 Earlier editor, parser, document, and disk limitations remain as recorded in
 their handoffs.
 
-**Steps 10A–10E, 11A–11D, 12A–12C, 13A–13D, and 14A–14C have accepted
-independent commits. Step 15A implementation and its locked gate are complete
-in this independent commit. Steps 15B–15D have not started.**
+**Steps 10A–10E, 11A–11D, 12A–12C, 13A–13D, 14A–14C, and 15A have accepted
+independent commits. Step 15B implementation and its locked gate are complete
+in this independent commit. Steps 15C–15D have not started.**

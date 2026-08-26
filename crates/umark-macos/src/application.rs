@@ -5,19 +5,23 @@
 //! coordinator so blocking operations stay off the UI thread.
 
 use std::error::Error;
+use std::ffi::OsString;
 use std::fmt::{self, Display, Formatter};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 const APPLICATION_DIRECTORY_NAME: &str = "Umark";
 const APPLICATION_STATE_FILE_NAME: &str = "state.json";
 const RECOVERY_DIRECTORY_NAME: &str = "Recovery";
 const TEMPORARY_ATTACHMENTS_DIRECTORY_NAME: &str = "TemporaryAttachments";
+const APPLICATION_SUPPORT_OVERRIDE: &str = "UMARK_APPLICATION_SUPPORT_DIRECTORY";
 
 /// Failure to resolve a stable per-user application data directory.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ApplicationPathError {
     /// The operating-system directory provider did not expose a data path.
     DataDirectoryUnavailable,
+    /// The explicit packaging-test storage override was not absolute.
+    ApplicationSupportOverrideNotAbsolute,
 }
 
 impl Display for ApplicationPathError {
@@ -25,6 +29,9 @@ impl Display for ApplicationPathError {
         match self {
             Self::DataDirectoryUnavailable => {
                 formatter.write_str("the per-user application data directory is unavailable")
+            }
+            Self::ApplicationSupportOverrideNotAbsolute => {
+                formatter.write_str("UMARK_APPLICATION_SUPPORT_DIRECTORY must be an absolute path")
             }
         }
     }
@@ -39,8 +46,26 @@ impl Error for ApplicationPathError {}
 /// `~/Library/Application Support/Umark` without relying on a Homebrew- or
 /// shell-specific home-directory expansion.
 pub fn application_support_directory() -> Result<PathBuf, ApplicationPathError> {
+    if let Some(directory) =
+        application_support_override(std::env::var_os(APPLICATION_SUPPORT_OVERRIDE))?
+    {
+        return Ok(directory);
+    }
     let data_directory = dirs::data_dir().ok_or(ApplicationPathError::DataDirectoryUnavailable)?;
     Ok(data_directory.join(APPLICATION_DIRECTORY_NAME))
+}
+
+fn application_support_override(
+    configured: Option<OsString>,
+) -> Result<Option<PathBuf>, ApplicationPathError> {
+    let Some(configured) = configured else {
+        return Ok(None);
+    };
+    let path = Path::new(&configured);
+    if !path.is_absolute() {
+        return Err(ApplicationPathError::ApplicationSupportOverrideNotAbsolute);
+    }
+    Ok(Some(path.to_path_buf()))
 }
 
 /// Returns the versioned application-state file location.
@@ -73,7 +98,7 @@ pub fn application_temporary_attachments_directory() -> Result<PathBuf, Applicat
 mod tests {
     use super::{
         application_recovery_directory, application_state_path, application_support_directory,
-        application_temporary_attachments_directory,
+        application_support_override, application_temporary_attachments_directory,
     };
 
     #[test]
@@ -116,5 +141,22 @@ mod tests {
         assert_ne!(temporary, application_recovery_directory()?);
         assert_ne!(temporary, application_state_path()?);
         Ok(())
+    }
+
+    #[test]
+    fn packaging_test_support_override_is_explicit_and_absolute() {
+        assert_eq!(application_support_override(None), Ok(None));
+        assert_eq!(
+            application_support_override(Some(std::ffi::OsString::from(
+                "/tmp/umark-packaging-support"
+            ))),
+            Ok(Some(std::path::PathBuf::from(
+                "/tmp/umark-packaging-support"
+            )))
+        );
+        assert_eq!(
+            application_support_override(Some(std::ffi::OsString::from("relative/support"))),
+            Err(super::ApplicationPathError::ApplicationSupportOverrideNotAbsolute)
+        );
     }
 }

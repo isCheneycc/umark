@@ -34,3 +34,19 @@ export SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
 The complete toolchain policy and verification commands are in
 [`docs/TOOLCHAIN.md`](docs/TOOLCHAIN.md). Locked GPUI revisions and their
 upgrade rules are in [`docs/DEPENDENCIES.md`](docs/DEPENDENCIES.md).
+
+## Local application bundle
+
+Build and inspect the formal arm64/macOS-14 application with:
+
+```bash
+make app
+make inspect-app
+make sign-app
+make verify-app
+```
+
+The current 0.1 artifact is ad-hoc signed and **not notarized**. Gatekeeper
+rejection is expected. Read [`docs/INSTALLATION.md`](docs/INSTALLATION.md) and
+[`docs/UNNOTARIZED_DISTRIBUTION.md`](docs/UNNOTARIZED_DISTRIBUTION.md) before
+testing a downloaded build. The scripts do not install to `/Applications`.

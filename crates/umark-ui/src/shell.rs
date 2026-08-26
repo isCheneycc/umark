@@ -5613,18 +5613,35 @@ impl UmarkRoot {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let attempted = prepared.len();
+        let mut accepted = 0usize;
         let mut failures = Vec::new();
         for result in prepared {
             match result {
-                Ok(document) => self.open_prepared_document(
-                    document,
-                    DocumentOpenIntent::User(intent_generation),
-                    window,
-                    cx,
-                ),
+                Ok(document) => {
+                    let canonical_path = document.canonical_path.clone();
+                    self.open_prepared_document(
+                        document,
+                        DocumentOpenIntent::User(intent_generation),
+                        window,
+                        cx,
+                    );
+                    if self
+                        .tabs
+                        .descriptor_for_canonical_path(&canonical_path)
+                        .is_some()
+                    {
+                        accepted = accepted.saturating_add(1);
+                    }
+                }
                 Err(error) => failures.push(error.to_string()),
             }
         }
+        eprintln!(
+            "Umark document open: attempted={attempted} accepted={accepted} rejected={} tabs={}",
+            failures.len(),
+            self.tabs.len()
+        );
         if failures.is_empty() {
             self.clear_shell_error();
             cx.notify();
