@@ -13,15 +13,17 @@ Ownership remains split across stable boundaries:
 ```text
 apps/umark-app
   application bootstrap, native menus, window lifecycle,
-  persistence scheduling and atomic state storage
+  persistence scheduling and atomic state storage,
+  application-scoped manual update coordination
 
 umark-macos
-  macOS Application Support path resolution
+  macOS Application Support/Caches path resolution,
+  public NSURLSession and NSWorkspace update boundaries
 
 umark-ui
   AppShellState, responsive chrome, WorkspaceUiModel,
   tabs and persistent GPUI document sessions, Rich/Preview/Outline integration,
-  settings and theme adapter
+  settings, theme adapter, and update-dialog presentation
 
 umark-workspace
   renderer/executor-neutral root, tree, scan, tab, restore,
@@ -238,6 +240,14 @@ Shell actions remain registered once. Step 8B enables:
 Cmd-S, Cmd-Shift-S, and document creation/file operations use the accepted
 Step 10 lifecycle. Edit/Preview/Split switching is scoped to the current Ready
 tab and never rebuilds its document or renderer entities.
+
+Step 15E adds `Umark → Check for Updates…` as an application-scoped manual
+action. Checking and Downloading disable duplicate checks. The renderer only
+projects coordinator states and inert Release-note text; fixed GitHub policy,
+semantic versions, exact asset validation, download integrity, cache identity,
+and lifecycle remain in `umark-app`, while Objective-C networking/open/reveal
+operations remain in `umark-macos`. Closing the dialog does not cancel a
+download, and no update state enters normal application persistence.
 
 The native Edit menu routes through a Shell-owned focus adapter: Rich receives
 mutation actions in Edit, focused Source receives them in Split, and Preview

@@ -11,6 +11,8 @@ pub mod save_panel;
 #[cfg(target_os = "macos")]
 pub mod termination;
 pub mod trash;
+#[cfg(target_os = "macos")]
+pub mod update;
 pub mod workspace;
 
 pub use application::{

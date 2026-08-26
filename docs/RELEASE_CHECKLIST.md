@@ -16,6 +16,10 @@
 - [x] Quarantine propagates and Gatekeeper rejection is expected.
 - [x] Workflow YAML parses and Actions use approved full SHA pins.
 - [x] Local release dry run does not change tags or call GitHub.
+- [x] Manual update fixture validates canonical SemVer, exact three assets,
+      strict manifest/SHA/DMG agreement, bounded download, cancel, and stale
+      rejection without calling GitHub.
+- [x] Quick Look remains network-disabled after adding the main-App updater.
 
 ## Still required before publication
 
@@ -28,5 +32,6 @@
 - [ ] Explicitly approve public GitHub Release creation.
 
 Step 15 does not perform any unchecked item. Notarization, Developer ID,
-stapling, automatic updates, and public release publication are outside this
-candidate boundary.
+stapling, automatic install/restart, and public release publication are
+outside this candidate boundary. Manual update checking/download does not
+change the trust state.

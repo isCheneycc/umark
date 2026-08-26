@@ -33,3 +33,12 @@ intentionally changes both the build number/commit identity and the DMG hash.
 
 These are local candidate artifacts only. Step 15C does not create a Git tag,
 upload a Workflow Artifact, publish a GitHub Release, notarize, or staple.
+
+## Update checker contract
+
+Step 15E selects exactly the three published DMG/SHA/JSON basenames above for
+the accepted Release version. Missing, duplicate, non-uploaded, differently
+named, non-arm64, or oversized assets fail closed. The manifest SHA, strict
+single-line SHA asset, and actual DMG bytes must agree before the no-overwrite
+cache publication. This is integrity verification, not an independent
+publisher signature, Developer ID, or notarization.

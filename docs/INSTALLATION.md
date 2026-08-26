@@ -59,3 +59,12 @@ Because this build is unnotarized, follow the visible first-launch process in
 Workflow Artifacts use the same three DMG/SHA/manifest names as local builds.
 A successful Workflow Artifact is still ad-hoc signed and unnotarized; it does
 not replace checksum verification or the manual first-launch instructions.
+
+## Downloading through Umark
+
+**Umark → Check for Updates…** is manual only. When an accepted newer Release
+exists, Download Update writes a bounded, three-way SHA-256-verified DMG below
+`~/Library/Caches/Umark/Updates/<version>/`. Open DMG delegates the explicit
+action to NSWorkspace. Umark does not install or replace the current App,
+restart, write `/Applications`, mount and copy, use `sudo`, or clear
+quarantine. The same unnotarized first-launch instructions still apply.

@@ -39,3 +39,10 @@ token. Release permissions are `contents: write`; CI remains `contents: read`.
 Step 15D validates syntax, command construction, tag/version logic, and the
 complete local release dry run. It does not call the GitHub API, create a tag,
 or publish a Release.
+
+Step 15E adds `UpdateFixtureF1` to CI and the local dry run. The gate verifies
+the checker uses the exact three Release assets, fixed API/header policy,
+three-way integrity contract, and unchanged network-disabled Quick Look
+entitlement. Fixture tests are local and do not call GitHub. Release
+publication still requires a non-empty checked-in Release-notes body and the
+three exact assets; `publish=false` remains the default and no tag is created.

@@ -2,10 +2,19 @@
 
 ## Current milestone
 
-M0 — Step 15D hosted-CI compatibility correction — **implemented locally as
-an independent follow-up; hosted rerun pending an authorized push**
+M0 — Step 15E manual GitHub Release update checking — **implemented locally;
+final release gates and hosted rerun pending**
 
 ## Outcome
+
+> **Step 15E adds a manual-only, application-scoped update coordinator using
+> one fixed GitHub endpoint and public NSURLSession. Canonical semantic
+> versions, exact arm64-unnotarized assets, strict known manifest fields, and
+> manifest/SHA/actual-DMG agreement gate a no-overwrite 500 MiB cache
+> publication. GitHub 404 is a distinct NoPublishedRelease state. The UI
+> never executes Release notes or downloaded bytes and does not install,
+> replace, restart, clear quarantine, send document data, or add Quick Look
+> network access. Local Debug fixtures cover pre-release product states.**
 
 > **Step 15D adds arm64 `macos-15` CI and release workflows using only current
 > official Node-24 GitHub Actions pinned to audited full SHAs. Read-only CI
@@ -1600,6 +1609,11 @@ Step 10C commit is checked out.
 
 ## Documentation
 
+- Manual update product contract: `docs/UPDATE_CHECKING.md`.
+- Update threat and trust model: `docs/UPDATE_SECURITY_MODEL.md`.
+- GitHub Release update architecture decision:
+  `docs/adr/045-github-release-update-checking.md`.
+- Step 15E handoff: `docs/STEP_15E_HANDOFF.md`.
 - Finder Quick Look product contract: `docs/QUICK_LOOK.md`.
 - Finder Extension contract: `docs/QUICK_LOOK_EXTENSION.md`.
 - Finder Extension testing: `docs/QUICK_LOOK_TESTING.md`.
@@ -1722,10 +1736,11 @@ Step 10C commit is checked out.
 
 Steps 14A–14C provide the reproducible 72-scenario baseline, evidence-driven
 large-document hardening, deterministic release soak, and final performance
-gate. Steps 15A–15D provide the formal Bundle, ad-hoc integrity seal,
+gate. Steps 15A–15E provide the formal Bundle, ad-hoc integrity seal,
 disposable installation verification, unnotarized DMG/checksum/manifest,
-GitHub workflow definitions, and local release dry run. They do not push,
-create a version tag, publish a Release, notarize, or use Developer ID.
+GitHub workflow definitions, local release dry run, and manual update
+checking/download. They do not push, create a version tag, publish a Release,
+notarize, use Developer ID, or automatically install/restart.
 Physical installation and release approval remain later work.
 
 Workspace Restore V1 intentionally rejects non-UTF-8 paths during JSON
@@ -1736,6 +1751,6 @@ Step 10C native watcher/conflict flows retain their recorded manual status.
 Earlier editor, parser, document, and disk limitations remain as recorded in
 their handoffs.
 
-**Steps 10A–10E, 11A–11D, 12A–12C, 13A–13D, 14A–14C, and 15A–15C have accepted
-independent commits. Step 15D implementation and its locked local gate are
-complete in this independent commit. Step 16 has not started.**
+**Steps 10A–10E, 11A–11D, 12A–12C, 13A–13D, 14A–14C, and 15A–15D have accepted
+independent commits. Step 15E is the current independent implementation.
+Step 16 has not started.**

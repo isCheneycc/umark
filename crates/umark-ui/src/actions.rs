@@ -19,6 +19,18 @@ actions!(
         CloseSettings,
         /// Opens Settings with the About information visible.
         OpenAbout,
+        /// Opens the application-scoped manual update checker.
+        CheckForUpdates,
+        /// Explicitly cancels the active update download.
+        CancelUpdateDownload,
+        /// Opens the checked release page in the system browser.
+        ViewUpdateRelease,
+        /// Downloads the currently checked compatible release.
+        DownloadUpdate,
+        /// Opens a downloaded and verified DMG through NSWorkspace.
+        OpenDownloadedDmg,
+        /// Reveals a downloaded and verified DMG in Finder.
+        RevealDownloadedDmg,
         /// Returns to the Welcome surface.
         ShowWelcome,
         /// Opens the formal Source Editor development surface.
@@ -86,6 +98,16 @@ actions!(
         CancelRichLinkEdit,
         /// Requests the same native AppKit termination path used by Dock Quit.
         RequestNativeTermination,
+        /// Shows the no-published-release update fixture.
+        UpdateFixtureNoPublishedRelease,
+        /// Shows the up-to-date update fixture.
+        UpdateFixtureUpToDate,
+        /// Shows the update-available update fixture.
+        UpdateFixtureAvailable,
+        /// Shows the checksum-mismatch update fixture.
+        UpdateFixtureChecksumMismatch,
+        /// Shows the incompatible-macOS update fixture.
+        UpdateFixtureIncompatible,
     ]
 );
 

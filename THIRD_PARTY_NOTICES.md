@@ -70,6 +70,14 @@ framework, or license obligation. Its release gates and deterministic soak
 reuse only the locked Step 14A benchmark/test graph and platform tools already
 documented here.
 
+Step 15E adds exact `semver` 1.0.28 as a direct production dependency of
+`umark-app`, with default features disabled and only `std` enabled. It parses
+and orders canonical stable release versions. The macOS adapter also makes the
+already locked `block2` 0.6.2 package a direct target-scoped dependency so its
+public NSURLSession completion blocks have an explicit dependency edge. No new
+TLS, HTTP-client, async-runtime, WebView, or Quick Look network dependency is
+introduced.
+
 Step 4D adds `sha2` 0.10.9 as a production dependency of `umark-document` for
 SHA-256 file revisions and Recovery integrity checks. Optional assembly is not
 enabled.
@@ -82,6 +90,31 @@ license expressions are recorded below.
 The separately resolved `ropey` 2.0.0-beta.1 package is an existing upstream
 GPUI dependency. Step 4B does not select it for Umark's document model and
 does not change its version or source.
+
+## semver 1.0.28
+
+- Package: `semver`
+- Version: `1.0.28`
+- Role: production canonical release-version parsing and ordering
+- Default features: disabled
+- Enabled feature: `std`
+- Source: `https://crates.io/crates/semver/1.0.28`
+- Repository: `https://github.com/dtolnay/semver`
+- SPDX license expression: `MIT OR Apache-2.0`
+- Selected license: `MIT`
+- Cargo checksum: `8a7852d02fc848982e0c167ef163aaff9cd91dc640ba85e263cb1ce46fae51cd`
+
+## block2 0.6.2
+
+- Package: `block2`
+- Version: `0.6.2`
+- Role: direct macOS-only public NSURLSession completion-block boundary
+- Package identity: already present in the locked GPUI macOS graph
+- Source: `https://crates.io/crates/block2/0.6.2`
+- Repository: `https://github.com/madsmtm/objc2`
+- SPDX license expression: `MIT`
+- Selected license: `MIT`
+- Cargo checksum: `cdeb9d870516001442e364c5220d3574d2da8dc765554b4a617230d33fa58ef5`
 
 ## criterion 0.8.2
 

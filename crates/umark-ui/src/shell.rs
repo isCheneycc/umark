@@ -68,13 +68,14 @@ use umark_workspace::{
 
 use crate::{
     actions::{
-        CloseCurrentTab, CloseOtherTabs, CloseSettings, CloseTabsToRight, CycleTheme,
-        MoveActiveDocumentToTrash, MoveWorkspaceEntry, MoveWorkspaceEntryToTrash, NewDocument,
-        NewWorkspaceFolder, NewWorkspaceMarkdownFile, NextTab, OpenAbout, OpenFile, OpenFolder,
+        CancelUpdateDownload, CheckForUpdates, CloseCurrentTab, CloseOtherTabs, CloseSettings,
+        CloseTabsToRight, CycleTheme, DownloadUpdate, MoveActiveDocumentToTrash,
+        MoveWorkspaceEntry, MoveWorkspaceEntryToTrash, NewDocument, NewWorkspaceFolder,
+        NewWorkspaceMarkdownFile, NextTab, OpenAbout, OpenDownloadedDmg, OpenFile, OpenFolder,
         OpenSelectedWorkspaceEntry, OpenSettings, PreviousTab, QuitUmark, RefreshWorkspace,
-        RenameWorkspaceEntry, RevealInFinder, RevealWorkspaceEntryInFinder, SHELL_KEY_CONTEXT,
-        SaveDocument, SaveDocumentAs, ShowSourceEditorDevelopment, ShowWelcome, ToggleFileSidebar,
-        ToggleOutlineSidebar, WORKSPACE_TREE_KEY_CONTEXT,
+        RenameWorkspaceEntry, RevealDownloadedDmg, RevealInFinder, RevealWorkspaceEntryInFinder,
+        SHELL_KEY_CONTEXT, SaveDocument, SaveDocumentAs, ShowSourceEditorDevelopment, ShowWelcome,
+        ToggleFileSidebar, ToggleOutlineSidebar, ViewUpdateRelease, WORKSPACE_TREE_KEY_CONTEXT,
     },
     application_state::{
         MAX_APPLICATION_RESTORE_TABS, MAX_PERSISTED_DOCUMENT_VIEWS, PersistedAnchorBias,
@@ -127,6 +128,7 @@ use crate::{
     },
     theme_adapter::{ShellPalette, ShellTypography, sync_component_theme},
     title_bar::{TitleBarHandlers, render_workspace_title_bar},
+    update_dialog::{UpdateUiHandlers, UpdateUiState, render_update_dialog_content},
     workspace_ui::WorkspaceUiModel,
 };
 
@@ -139,12 +141,14 @@ pub use crate::autosave_recovery::{
 use crate::{
     actions::{
         RequestNativeTermination, ShowImeSpike, ShowLowLevelInputSpike, ShowPerformanceLab,
-        ShowRichEditorDevelopment,
+        ShowRichEditorDevelopment, UpdateFixtureAvailable, UpdateFixtureChecksumMismatch,
+        UpdateFixtureIncompatible, UpdateFixtureNoPublishedRelease, UpdateFixtureUpToDate,
     },
     ime_spike_page::ImeSpikePage,
     performance_lab::PerformanceLab,
     rich_editor_demo::{RICH_EDITOR_DEMO_TEXT, RichEditorDemo},
     spike_page::SpikePage,
+    update_dialog::UpdateFixtureKind,
 };
 
 gpui::actions!(
@@ -1163,6 +1167,9 @@ pub struct UmarkRoot {
     file_operation_generation: u64,
     file_operation_active: bool,
     file_operation_sessions: HashSet<DocumentSessionId>,
+    update_ui_state: UpdateUiState,
+    update_ui_handlers: Option<UpdateUiHandlers>,
+    update_dialog_open: bool,
     #[cfg(debug_assertions)]
     developer_surface: Option<DeveloperSurface>,
     #[cfg(debug_assertions)]
@@ -1378,6 +1385,9 @@ impl UmarkRoot {
             file_operation_generation: 0,
             file_operation_active: false,
             file_operation_sessions: HashSet::new(),
+            update_ui_state: UpdateUiState::Idle,
+            update_ui_handlers: None,
+            update_dialog_open: false,
             #[cfg(debug_assertions)]
             developer_surface: None,
             #[cfg(debug_assertions)]
@@ -1397,6 +1407,34 @@ impl UmarkRoot {
     #[must_use]
     pub const fn state(&self) -> &AppShellState {
         &self.state
+    }
+
+    /// Installs application-level update callbacks without moving policy into
+    /// the renderer. Replacing an installed handler set is rejected.
+    pub fn install_update_ui(
+        &mut self,
+        handlers: UpdateUiHandlers,
+        cx: &mut Context<Self>,
+    ) -> Result<(), &'static str> {
+        if self.update_ui_handlers.is_some() {
+            return Err("update UI handlers are already installed");
+        }
+        self.update_ui_handlers = Some(handlers);
+        cx.notify();
+        Ok(())
+    }
+
+    /// Applies a coordinator projection. The state is intentionally transient
+    /// and is not included in application-state persistence.
+    pub fn set_update_ui_state(&mut self, state: UpdateUiState, cx: &mut Context<Self>) {
+        self.update_ui_state = state;
+        cx.notify();
+    }
+
+    /// Returns the current transient update presentation.
+    #[must_use]
+    pub const fn update_ui_state(&self) -> &UpdateUiState {
+        &self.update_ui_state
     }
 
     /// Returns the shell-owned Source Editor demo document.
@@ -3775,6 +3813,207 @@ impl UmarkRoot {
 
     fn open_about_action(&mut self, _: &OpenAbout, window: &mut Window, cx: &mut Context<Self>) {
         self.open_settings(window, cx);
+    }
+
+    fn check_for_updates_action(
+        &mut self,
+        _: &CheckForUpdates,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(handlers) = self.update_ui_handlers.clone() else {
+            self.record_shell_error(String::from("The update checker is unavailable."), cx);
+            return;
+        };
+        self.open_update_dialog(window, cx);
+        (handlers.check)(window, cx);
+    }
+
+    fn cancel_update_download_action(
+        &mut self,
+        _: &CancelUpdateDownload,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(handlers) = self.update_ui_handlers.clone() {
+            (handlers.cancel_download)(window, cx);
+        }
+    }
+
+    fn view_update_release_action(
+        &mut self,
+        _: &ViewUpdateRelease,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(handlers) = self.update_ui_handlers.clone() {
+            (handlers.view_release)(window, cx);
+        }
+    }
+
+    fn download_update_action(
+        &mut self,
+        _: &DownloadUpdate,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(handlers) = self.update_ui_handlers.clone() {
+            (handlers.download)(window, cx);
+        }
+    }
+
+    fn open_downloaded_dmg_action(
+        &mut self,
+        _: &OpenDownloadedDmg,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(handlers) = self.update_ui_handlers.clone() {
+            (handlers.open_dmg)(window, cx);
+        }
+    }
+
+    fn reveal_downloaded_dmg_action(
+        &mut self,
+        _: &RevealDownloadedDmg,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(handlers) = self.update_ui_handlers.clone() {
+            (handlers.reveal_dmg)(window, cx);
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    fn update_fixture_action(
+        &mut self,
+        fixture: UpdateFixtureKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(handlers) = self.update_ui_handlers.clone() else {
+            self.record_shell_error(String::from("The update fixtures are unavailable."), cx);
+            return;
+        };
+        self.open_update_dialog(window, cx);
+        (handlers.fixture)(fixture, window, cx);
+    }
+
+    #[cfg(debug_assertions)]
+    fn update_fixture_no_release_action(
+        &mut self,
+        _: &UpdateFixtureNoPublishedRelease,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.update_fixture_action(UpdateFixtureKind::NoPublishedRelease, window, cx);
+    }
+
+    #[cfg(debug_assertions)]
+    fn update_fixture_up_to_date_action(
+        &mut self,
+        _: &UpdateFixtureUpToDate,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.update_fixture_action(UpdateFixtureKind::UpToDate, window, cx);
+    }
+
+    #[cfg(debug_assertions)]
+    fn update_fixture_available_action(
+        &mut self,
+        _: &UpdateFixtureAvailable,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.update_fixture_action(UpdateFixtureKind::Available, window, cx);
+    }
+
+    #[cfg(debug_assertions)]
+    fn update_fixture_checksum_action(
+        &mut self,
+        _: &UpdateFixtureChecksumMismatch,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.update_fixture_action(UpdateFixtureKind::ChecksumMismatch, window, cx);
+    }
+
+    #[cfg(debug_assertions)]
+    fn update_fixture_incompatible_action(
+        &mut self,
+        _: &UpdateFixtureIncompatible,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.update_fixture_action(UpdateFixtureKind::Incompatible, window, cx);
+    }
+
+    fn open_update_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.update_dialog_open {
+            return;
+        }
+        if window.has_active_dialog(cx) {
+            self.record_shell_notice(
+                String::from("Close the current dialog before opening Software Update."),
+                cx,
+            );
+            return;
+        }
+        let Some(_) = self.update_ui_handlers else {
+            self.record_shell_error(String::from("The update checker is unavailable."), cx);
+            return;
+        };
+        self.update_dialog_open = true;
+        let shell = cx.weak_entity();
+        let close_shell = shell.clone();
+        window.open_dialog(cx, move |dialog, _, _| {
+            let content_shell = shell.clone();
+            dialog
+                .title("Software Update")
+                .width(px(500.0))
+                .max_w(px(560.0))
+                .overlay(true)
+                .overlay_closable(true)
+                .keyboard(true)
+                .on_close({
+                    let close_shell = close_shell.clone();
+                    move |_, _, cx| {
+                        if let Some(shell) = close_shell.upgrade() {
+                            shell.update(cx, |this, cx| {
+                                this.update_dialog_open = false;
+                                cx.notify();
+                            });
+                        }
+                    }
+                })
+                .content(move |content, _, cx| {
+                    let presentation = content_shell.read_with(cx, |this, _| {
+                        (
+                            this.update_ui_state.clone(),
+                            this.update_ui_handlers.clone(),
+                            ShellPalette::from_theme(&this.state.resolved_theme),
+                        )
+                    });
+                    match presentation {
+                        Ok((state, Some(handlers), palette)) => {
+                            content.child(render_update_dialog_content(state, &palette, handlers))
+                        }
+                        Ok((_, None, palette)) => content.child(
+                            div()
+                                .text_sm()
+                                .text_color(palette.destructive)
+                                .child("The update checker is unavailable."),
+                        ),
+                        Err(error) => content.child(
+                            div()
+                                .text_sm()
+                                .child(format!("Update state unavailable: {error}")),
+                        ),
+                    }
+                })
+        });
+        cx.notify();
     }
 
     fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -15496,6 +15735,12 @@ impl Render for UmarkRoot {
             .on_action(cx.listener(Self::open_settings_action))
             .on_action(cx.listener(Self::close_settings_action))
             .on_action(cx.listener(Self::open_about_action))
+            .on_action(cx.listener(Self::check_for_updates_action))
+            .on_action(cx.listener(Self::cancel_update_download_action))
+            .on_action(cx.listener(Self::view_update_release_action))
+            .on_action(cx.listener(Self::download_update_action))
+            .on_action(cx.listener(Self::open_downloaded_dmg_action))
+            .on_action(cx.listener(Self::reveal_downloaded_dmg_action))
             .on_action(cx.listener(Self::show_welcome_action))
             .on_action(cx.listener(Self::show_source_editor_action))
             .on_action(cx.listener(Self::cycle_theme_action))
@@ -15524,6 +15769,11 @@ impl Render for UmarkRoot {
                 #[cfg(debug_assertions)]
                 {
                     root.on_action(cx.listener(Self::request_native_termination_action))
+                        .on_action(cx.listener(Self::update_fixture_no_release_action))
+                        .on_action(cx.listener(Self::update_fixture_up_to_date_action))
+                        .on_action(cx.listener(Self::update_fixture_available_action))
+                        .on_action(cx.listener(Self::update_fixture_checksum_action))
+                        .on_action(cx.listener(Self::update_fixture_incompatible_action))
                 }
                 #[cfg(not(debug_assertions))]
                 {

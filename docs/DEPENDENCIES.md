@@ -61,7 +61,12 @@ Umark directly requests:
 - `gpui-component`: default features only.
 - `gpui-base`: default features only, resolved transitively through gpui-component; Umark does not directly depend on it from a member crate in this step.
 
-The selected longbridge workspace also enables `runtime_shaders`, `x11`, and `wayland` on its shared `gpui_platform` dependency. Cargo unifies those feature names, while the `aarch64-apple-darwin` target builds the macOS platform implementation. Umark does not enable gpui-component's Tree-sitter or inspector features and does not add WebView, `gpui-wry`, or a network client.
+The selected longbridge workspace also enables `runtime_shaders`, `x11`, and
+`wayland` on its shared `gpui_platform` dependency. Cargo unifies those
+feature names, while the `aarch64-apple-darwin` target builds the macOS
+platform implementation. Umark does not enable gpui-component's Tree-sitter
+or inspector features and does not add WebView or `gpui-wry`. Step 15E's
+network boundary is the separate public NSURLSession adapter described below.
 
 ## Performance Benchmark Dependency
 
@@ -87,6 +92,49 @@ new Cargo package, feature, normal/build edge, Workspace member, Swift
 framework, or production binary dependency. Criterion remains confined to the
 same seven development-only benchmark targets, and the locked GPUI, Comrak,
 Tree-sitter, Rust, target, and deployment versions are unchanged.
+
+## Manual Update Dependencies
+
+Step 15E pins one new package identity only in `umark-app`:
+
+```toml
+semver = { version = "=1.0.28", default-features = false, features = ["std"] }
+```
+
+It provides canonical stable version parsing and numeric ordering. No semver
+type crosses an Umark crate boundary. The updater reuses exact locked
+`serde` 1.0.229, `serde_json` 1.0.151, `sha2` 0.10.9, and `dirs` 6.0.0. It adds
+no reqwest, Tokio, async-std, ureq, curl subprocess, OpenSSL, or custom TLS.
+
+The macOS-only adapter reuses `objc2` 0.6.4, `objc2-app-kit` 0.3.2,
+`objc2-foundation` 0.3.2, and `block2` 0.6.2 already present in the locked
+GPUI graph. `block2` becomes a direct target-scoped edge of `umark-macos`; no
+new package identity is resolved. Foundation keeps default features disabled
+and enables exactly:
+
+```text
+NSArray, NSBundle, NSData, NSDate, NSError, NSFileManager, NSProcessInfo,
+NSString, NSURL, NSURLRequest, NSURLResponse, NSURLSession, block2, std
+```
+
+`NSArray` and `NSFileManager` preserve the existing Finder/Trash boundary;
+the remaining additions expose bundle/OS identity and public ephemeral
+NSURLSession data/download tasks. Objective-C unsafe stays in `umark-macos`.
+The Quick Look Extension neither links this adapter nor receives a network
+entitlement.
+
+### Update dependency upgrade procedure
+
+1. Audit semver syntax/ordering changes, MSRV, license, and default-feature
+   behavior; preserve canonical `vX.Y.Z` rejection tests.
+2. Keep objc2/Foundation/AppKit/block2 aligned with the locked GPUI binding
+   family and enable no broad Foundation feature set.
+3. Re-run exact Release URL/assets, manifest/SHA/DMG, cancellation, timeout,
+   stale generation, cache identity, and 500 MiB tests.
+4. Re-run the crate graph, Workspace Debug/Release, FFI, Quick Look,
+   performance, soak, Bundle, DMG, and release dry-run gates.
+5. Confirm Quick Look remains network-disabled and update these documents and
+   notices in the same commit.
 
 ## Source Editor Dependencies
 

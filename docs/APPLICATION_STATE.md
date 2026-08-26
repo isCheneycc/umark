@@ -102,6 +102,13 @@ clipboard, syntax tree, search results, parsed Markdown, or renderer entity.
 Settings-open state, focus, responsive auto-collapse, and the editable
 development document are also transient.
 
+The Step 15E manual update coordinator is likewise application-scoped but
+entirely transient. Check/download generations, Release metadata and notes,
+rate-limit state, progress, errors, and verified-DMG paths are not written to
+`state.json`, Autosave, or Recovery. A normal restart may rediscover a verified
+same-version cache only by refreshing Manifest/SHA identity and re-hashing the
+DMG; it does not restore a previously displayed update dialog.
+
 The format is strict: unknown fields, unknown outer/workspace versions,
 invalid sidebar widths, Autosave delay, non-finite presentation coordinates,
 duplicate view identities, file identities outside the open-tab set,

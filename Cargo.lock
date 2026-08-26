@@ -7401,6 +7401,10 @@ dependencies = [
  "gpui",
  "gpui-component",
  "gpui_platform",
+ "semver",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
  "umark-macos",
  "umark-ui",
  "url",
@@ -7441,6 +7445,7 @@ dependencies = [
 name = "umark-macos"
 version = "0.1.0"
 dependencies = [
+ "block2 0.6.2",
  "dirs",
  "dispatch2",
  "objc2 0.6.4",

@@ -34,6 +34,7 @@ rustup run 1.97.1 cargo clippy --workspace --all-targets --locked -- -D warnings
 rustup run 1.97.1 cargo test --workspace --locked
 rustup run 1.97.1 cargo test --workspace --release --locked
 
+"${script_dir}/test-update-fixture.sh" --contract-only
 "${script_dir}/test-ffi-spike.sh"
 "${script_dir}/test-quicklook-payload.sh"
 "${script_dir}/test-quicklook-core-probe.sh"

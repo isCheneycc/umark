@@ -37,6 +37,7 @@ pub mod split_layout;
 pub mod tab_bar;
 pub mod theme_adapter;
 pub mod title_bar;
+pub mod update_dialog;
 pub mod workspace_ui;
 
 /// Process-local identity used by public shell/session coordination types.

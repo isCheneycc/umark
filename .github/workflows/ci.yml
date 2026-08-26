@@ -74,6 +74,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          ./scripts/test-update-fixture.sh
           ./scripts/test-ffi-spike.sh
           ./scripts/test-quicklook-payload.sh
           ./scripts/test-quicklook-core-probe.sh
