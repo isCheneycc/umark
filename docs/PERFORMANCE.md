@@ -84,3 +84,19 @@ absolute release limit without multi-machine evidence. Structural entry,
 source-byte, pixel, block, and concurrency ceilings are enforced now. `vmmap`
 and `leaks` remain manual tools because attaching them reliably requires a
 long-lived native process; no result is inferred when they were not run.
+
+## Final Regression Policy
+
+Step 14C's release performance gate compares eight high-impact Criterion
+estimates with the accepted Step 14A baseline. A change within ±2% is treated
+as timing noise. Timing fails only when the candidate is more than 15% slower
+and its lower mean confidence bound is above the baseline upper bound; an
+initial timing failure is repeated before rejection. Structural-budget tests
+remain deterministic and fail immediately.
+
+The deterministic soak uses checked, per-coordinator ticket identities for
+Parse, Highlight, Search, image, Save, watcher, and attachment lanes. Search
+also keeps its generation high-water across clear. Obsolete, duplicate,
+foreign, and closed-session completions cannot become current merely because
+their generation/revision numbers match. See `docs/STABILITY_AND_SOAK.md` for
+the fixed seed, scenario counts, and release entry points.

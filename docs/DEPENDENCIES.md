@@ -82,6 +82,12 @@ Extension. The benchmark scripts run locked and offline in an isolated target
 directory; updating Criterion requires regenerating the complete baseline and
 auditing the development-only Cargo subtree.
 
+Step 14C adds only release-gate scripts and test/soak code. It introduces no
+new Cargo package, feature, normal/build edge, Workspace member, Swift
+framework, or production binary dependency. Criterion remains confined to the
+same seven development-only benchmark targets, and the locked GPUI, Comrak,
+Tree-sitter, Rust, target, and deployment versions are unchanged.
+
 ## Source Editor Dependencies
 
 Steps 6C and 6D give `umark-source-editor` three direct production

@@ -24496,4 +24496,71 @@ mod tests {
         std::fs::remove_dir_all(root)?;
         Ok(())
     }
+
+    #[test]
+    #[ignore = "run through scripts/run-stability-soak.sh"]
+    fn mode_tab_and_outline_session_soak() -> Result<(), Box<dyn std::error::Error>> {
+        let seed = std::env::var("UMARK_SOAK_SEED")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(0x554d_4152_4b14_0003);
+        let root = scratch_directory("session-soak");
+        std::fs::create_dir_all(&root)?;
+        let mut tabs = TabModel::new();
+        for index in 0..8 {
+            let path = root.join(format!("tab-{index}.md"));
+            std::fs::write(&path, format!("# tab {index}\n"))?;
+            let canonical = std::fs::canonicalize(&path)?;
+            let _ = tabs.open_or_focus(path, canonical)?;
+        }
+        for index in 0..1_000 {
+            let active = if (seed.wrapping_add(index)) % 2 == 0 {
+                tabs.activate_next()
+            } else {
+                tabs.activate_previous()
+            };
+            assert!(active.is_some());
+        }
+
+        let descriptor = tabs
+            .tabs()
+            .first()
+            .cloned()
+            .ok_or("session soak needs one tab")?;
+        let canonical = descriptor
+            .canonical_path()
+            .ok_or("file-backed descriptor needs canonical path")?
+            .to_path_buf();
+        let mut loads = DocumentLoadCoordinator::new()?;
+        let ticket = match loads.prepare(descriptor.id, canonical)? {
+            DocumentLoadPreparation::Spawn(ticket) => ticket,
+            DocumentLoadPreparation::Coalesced(_) => {
+                return Err("first session load unexpectedly coalesced".into());
+            }
+        };
+        let mut session = UiDocumentSession::loading(descriptor, ticket)?;
+        let modes = [
+            DocumentViewMode::Edit,
+            DocumentViewMode::Preview,
+            DocumentViewMode::Split,
+        ];
+        let mut transitions = 0usize;
+        for index in 0..1_000 {
+            let mode = modes[(index + 1) % modes.len()];
+            transitions += usize::from(session.set_view_mode(mode));
+            assert_eq!(session.view_mode(), mode);
+        }
+        assert_eq!(transitions, 1_000);
+
+        for index in 0..500 {
+            let mode = modes[index % modes.len()];
+            let targets = outline_reveal_targets(mode, index % 2 == 0);
+            assert!(targets.rich || targets.source || targets.preview);
+            assert_eq!(targets.focus_rich, mode == DocumentViewMode::Edit);
+            assert_eq!(targets.focus_source, mode == DocumentViewMode::Split);
+        }
+        std::fs::remove_dir_all(&root)?;
+        eprintln!("SessionNavigationSoakF1 seed={seed} modes=1000 tabs=1000 outline=500");
+        Ok(())
+    }
 }

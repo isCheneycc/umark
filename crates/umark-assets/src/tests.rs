@@ -196,6 +196,56 @@ fn unicode_space_emoji_name_and_alt_survive_with_lowercase_ascii_extension() {
 }
 
 #[test]
+#[ignore = "run through scripts/run-stability-soak.sh"]
+fn attachment_import_soak_is_bounded_and_collision_free() {
+    let seed = std::env::var("UMARK_SOAK_SEED")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(0x554d_4152_4b14_0003);
+    let scratch = ScratchDirectory::new("import-soak");
+    let document = scratch.path().join("document.md");
+    let incoming = scratch.path().join("incoming");
+    fs::create_dir(&incoming).unwrap_or_else(|error| panic!("create incoming: {error}"));
+    fs::write(&document, "# soak\n").unwrap_or_else(|error| panic!("write document: {error}"));
+
+    for cycle in 0..100 {
+        let source = incoming.join(format!("image-{cycle}-中文-😀.PNG"));
+        let payload = format!("seed={seed} cycle={cycle}");
+        fs::write(&source, payload.as_bytes())
+            .unwrap_or_else(|error| panic!("write source {cycle}: {error}"));
+        let mode = match cycle % 3 {
+            0 => AttachmentMode::Copy,
+            1 => AttachmentMode::Move,
+            _ => AttachmentMode::Reference,
+        };
+        let mut outcome = import(
+            source.clone(),
+            document.clone(),
+            AttachmentPolicy {
+                mode,
+                ..AttachmentPolicy::default()
+            },
+        )
+        .unwrap_or_else(|error| panic!("seed={seed} cycle={cycle}: {error}"));
+        assert!(outcome.markdown().contains("中文-😀"));
+        outcome
+            .finalize_after_markdown_commit_blocking()
+            .unwrap_or_else(|error| panic!("seed={seed} finalize={cycle}: {error}"));
+        assert!(outcome.target_path().is_file());
+        let published_bytes = outcome
+            .target_path()
+            .metadata()
+            .unwrap_or_else(|error| panic!("inspect published {cycle}: {error}"))
+            .len();
+        assert_eq!(published_bytes, payload.len() as u64);
+        if mode == AttachmentMode::Move {
+            assert!(!source.exists());
+        }
+    }
+    eprintln!("AttachmentSoakF1 seed={seed} imports=100 modes=copy-move-reference");
+}
+
+#[test]
 fn exact_ten_mib_is_accepted_and_one_byte_more_is_rejected() {
     let scratch = ScratchDirectory::new("size-limit");
     let (document, source) = prepare_document_and_source(&scratch, "large.png", b"");

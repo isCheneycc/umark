@@ -1632,6 +1632,101 @@ fn empty_query_and_close_clear_results() {
 }
 
 #[test]
+fn search_rejects_foreign_and_pre_clear_completions() {
+    use crate::search::{
+        SearchAcceptance, SearchCoordinator, SearchOptions, SearchPreparation, SearchQuery,
+    };
+    let buffer = DocumentBuffer::from_text("alpha beta alpha");
+    let doc = snapshot(&buffer);
+    let query = SearchQuery::new("alpha");
+    let options = SearchOptions::default();
+    let mut first = SearchCoordinator::new();
+    let old = match must(first.prepare(&doc, &query, &options), "first prepare") {
+        SearchPreparation::Job(job) => job.run(),
+        SearchPreparation::Coalesced(_) => panic!("first request must run"),
+    };
+
+    let mut foreign = SearchCoordinator::new();
+    let foreign_current = match must(foreign.prepare(&doc, &query, &options), "foreign prepare") {
+        SearchPreparation::Job(job) => job.run(),
+        SearchPreparation::Coalesced(_) => panic!("foreign request must run"),
+    };
+    assert_eq!(
+        first.accept(&foreign_current),
+        SearchAcceptance::ForeignCoordinator
+    );
+
+    first.clear();
+    let fresh = match must(first.prepare(&doc, &query, &options), "post-clear prepare") {
+        SearchPreparation::Job(job) => job.run(),
+        SearchPreparation::Coalesced(_) => panic!("post-clear request must run"),
+    };
+    assert_ne!(old.ticket().generation, fresh.ticket().generation);
+    assert_eq!(first.accept(&old), SearchAcceptance::StaleGeneration);
+    assert_eq!(first.accept(&fresh), SearchAcceptance::Accepted);
+}
+
+#[test]
+#[ignore = "run through scripts/run-stability-soak.sh"]
+fn find_navigation_and_generation_soak() {
+    use crate::search::{
+        SearchAcceptance, SearchCoordinator, SearchDisposition, SearchOptions, SearchPreparation,
+        SearchQuery,
+    };
+    let seed = std::env::var("UMARK_SOAK_SEED")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(0x554d_4152_4b14_0003);
+    let document = DocumentBuffer::from_text(&"needle 中文 😀 tail\n".repeat(2_000));
+    let snapshot = snapshot(&document);
+    let options = SearchOptions::default();
+    let mut coordinator = SearchCoordinator::new();
+    let mut jobs = Vec::with_capacity(500);
+    for index in 0..500 {
+        let query = SearchQuery::new(if (seed.wrapping_add(index)) % 2 == 0 {
+            "needle"
+        } else {
+            "中文"
+        });
+        match must(
+            coordinator.prepare(&snapshot, &query, &options),
+            "soak prepare",
+        ) {
+            SearchPreparation::Job(job) => jobs.push(job),
+            SearchPreparation::Coalesced(_) => panic!("alternating query must advance generation"),
+        }
+    }
+    let latest = jobs
+        .pop()
+        .unwrap_or_else(|| panic!("soak must create jobs"));
+    for obsolete in jobs.into_iter().rev() {
+        let completion = obsolete.run();
+        assert_eq!(
+            completion.disposition(),
+            SearchDisposition::ObsoleteBeforeRun
+        );
+        assert_eq!(
+            coordinator.accept(&completion),
+            SearchAcceptance::StaleGeneration
+        );
+    }
+    let completion = latest.run();
+    assert_eq!(completion.disposition(), SearchDisposition::Completed);
+    assert_eq!(coordinator.accept(&completion), SearchAcceptance::Accepted);
+    assert_eq!(coordinator.accept(&completion), SearchAcceptance::Duplicate);
+    let result = some(coordinator.result_mut(), "soak results");
+    for index in 0..500 {
+        let match_ = if index % 2 == 0 {
+            result.advance()
+        } else {
+            result.retreat()
+        };
+        assert!(match_.is_some());
+    }
+    eprintln!("SearchSoakF1 seed={seed} generations=500 navigation=500 latest=only");
+}
+
+#[test]
 fn stale_search_results_are_rejected() {
     use crate::search::{SearchCoordinator, SearchOptions, SearchQuery};
     let mut buffer = DocumentBuffer::from_text("one two");

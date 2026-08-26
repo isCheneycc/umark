@@ -29,6 +29,8 @@ use tree_sitter::{Query, QueryCursor, StreamingIterator as _, Tree};
 
 use umark_document::{DocumentBuffer, DocumentIdentity, DocumentRevision, DocumentSnapshot};
 
+static NEXT_SYNTAX_COORDINATOR_ID: AtomicU64 = AtomicU64::new(1);
+
 /// Full Tree-sitter source highlighting is intentionally bounded. Larger
 /// documents remain fully editable and use plain source presentation while
 /// Comrak analysis continues on its independent background lane.
@@ -184,6 +186,7 @@ impl SyntaxGeneration {
 /// The request identity handed to the caller.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SyntaxTicket {
+    coordinator_id: u64,
     /// Request generation.
     pub generation: SyntaxGeneration,
     /// Requested document revision.
@@ -365,6 +368,7 @@ pub enum SyntaxAcceptance {
 /// Holds no document buffer and no text — only identities, the latest
 /// request, and the accepted spans.
 pub struct SyntaxCoordinator {
+    coordinator_id: u64,
     identity: Option<DocumentIdentity>,
     latest: Option<SyntaxTicket>,
     accepted: Option<(SyntaxTicket, Arc<[HighlightSpan]>, SyntaxDisposition)>,
@@ -376,7 +380,13 @@ impl SyntaxCoordinator {
     /// Creates an unbound coordinator.
     #[must_use]
     pub fn new() -> Self {
+        let coordinator_id = NEXT_SYNTAX_COORDINATOR_ID
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                current.checked_add(1)
+            })
+            .unwrap_or_else(|_| panic!("syntax coordinator identity exhausted"));
         Self {
+            coordinator_id,
             identity: None,
             latest: None,
             accepted: None,
@@ -423,6 +433,7 @@ impl SyntaxCoordinator {
                 .ok_or_else(|| SyntaxError::Parser(String::from("generation exhausted")))?,
         };
         let ticket = SyntaxTicket {
+            coordinator_id: self.coordinator_id,
             generation,
             revision: snapshot.revision(),
         };
@@ -440,6 +451,9 @@ impl SyntaxCoordinator {
     /// Classifies one completion and stores it when current.
     pub fn accept(&mut self, completion: &SyntaxCompletion) -> SyntaxAcceptance {
         let ticket = completion.ticket();
+        if ticket.coordinator_id != self.coordinator_id {
+            return SyntaxAcceptance::ForeignCoordinator;
+        }
         let Some(latest) = self.latest else {
             return SyntaxAcceptance::StaleGeneration;
         };
@@ -973,6 +987,16 @@ mod tests {
         assert_eq!(coordinator.accept(&completion), SyntaxAcceptance::Accepted);
         assert_eq!(coordinator.accept(&completion), SyntaxAcceptance::Duplicate);
 
+        let mut foreign = SyntaxCoordinator::new();
+        let foreign_job = match must(foreign.prepare(&snapshot_of(&buffer)), "foreign prepare") {
+            super::SyntaxPreparation::Job(job) => job,
+            super::SyntaxPreparation::Coalesced(_) => panic!("foreign first request must run"),
+        };
+        assert_eq!(
+            coordinator.accept(&foreign_job.run()),
+            SyntaxAcceptance::ForeignCoordinator
+        );
+
         // A second revision creates a new generation; the old ticket is stale.
         let mut buffer = buffer;
         apply_edit(&mut buffer);
@@ -1085,6 +1109,45 @@ mod tests {
         let fresh = fresh_job.run();
         assert_eq!(fresh.disposition(), &SyntaxDisposition::Highlighted);
         assert_eq!(coordinator.accept(&fresh), SyntaxAcceptance::Accepted);
+    }
+
+    #[test]
+    #[ignore = "run through scripts/run-stability-soak.sh"]
+    fn highlight_generation_soak_accepts_only_latest() {
+        let seed = std::env::var("UMARK_SOAK_SEED")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(0x554d_4152_4b14_0003);
+        let mut buffer = umark_document::DocumentBuffer::from_text("# seed\n");
+        let mut coordinator = SyntaxCoordinator::new();
+        let mut jobs = Vec::with_capacity(500);
+        for _ in 0..500 {
+            let job = match must(coordinator.prepare(&snapshot_of(&buffer)), "soak prepare") {
+                super::SyntaxPreparation::Job(job) => job,
+                super::SyntaxPreparation::Coalesced(_) => panic!("new revision must run"),
+            };
+            jobs.push(job);
+            apply_edit(&mut buffer);
+        }
+        let latest = jobs
+            .pop()
+            .unwrap_or_else(|| panic!("soak must create jobs"));
+        for obsolete in jobs.into_iter().rev() {
+            let completion = obsolete.run();
+            assert_eq!(
+                completion.disposition(),
+                &SyntaxDisposition::ObsoleteBeforeRun
+            );
+            assert_eq!(
+                coordinator.accept(&completion),
+                SyntaxAcceptance::StaleGeneration
+            );
+        }
+        let completion = latest.run();
+        assert_eq!(completion.disposition(), &SyntaxDisposition::Highlighted);
+        assert_eq!(coordinator.accept(&completion), SyntaxAcceptance::Accepted);
+        assert_eq!(coordinator.accept(&completion), SyntaxAcceptance::Duplicate);
+        eprintln!("HighlightSoakF1 seed={seed} generations=500 latest=only");
     }
 
     #[test]

@@ -1861,6 +1861,57 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "run through scripts/run-stability-soak.sh"]
+    fn watcher_generation_soak_is_latest_only_and_queue_bounded() -> Result<(), Box<dyn Error>> {
+        let seed = std::env::var("UMARK_SOAK_SEED")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(0x554d_4152_4b14_0003);
+        let root = scratch_path("generation-soak");
+        let file = root.join("note.md");
+        let mut coordinator = FileWatchCoordinator::new()?;
+        let mut configurations = Vec::with_capacity(500);
+        for _ in 0..500 {
+            let configuration =
+                coordinator.prepare_targets([FileWatchTarget::workspace_root(root.clone())])?;
+            assert_eq!(
+                coordinator.activate_configuration(&configuration),
+                FileWatchActivation::Activated
+            );
+            assert_eq!(coordinator.drain_ready(Instant::now()).len(), 1);
+            configurations.push(configuration);
+        }
+        let latest = configurations
+            .pop()
+            .ok_or("watcher soak needs configurations")?;
+        let now = Instant::now();
+        for stale in configurations.into_iter().rev() {
+            assert_eq!(
+                coordinator.accept(stale.event(FileWatchEventKind::Modify, [file.clone()]), now,),
+                FileWatchAcceptance::StaleGeneration
+            );
+        }
+        for _ in 0..1_000 {
+            assert!(matches!(
+                coordinator.accept(
+                    latest.event(FileWatchEventKind::Modify, [file.clone()]),
+                    now,
+                ),
+                FileWatchAcceptance::Queued | FileWatchAcceptance::Coalesced
+            ));
+        }
+        let ready = coordinator.drain_ready(now + DEFAULT_FILE_WATCH_DEBOUNCE);
+        assert_eq!(ready.len(), 1, "duplicate modifies must stay coalesced");
+        coordinator.close();
+        assert_eq!(
+            coordinator.accept(latest.event(FileWatchEventKind::Modify, [file]), now),
+            FileWatchAcceptance::Closed
+        );
+        eprintln!("WatcherSoakF1 seed={seed} generations=500 events=1000 pendingMax=1");
+        Ok(())
+    }
+
+    #[test]
     fn loose_parent_registration_is_deduplicated() -> Result<(), Box<dyn Error>> {
         let parent = scratch_path("loose-parent");
         let mut coordinator = FileWatchCoordinator::new()?;

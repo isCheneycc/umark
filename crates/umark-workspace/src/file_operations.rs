@@ -2750,6 +2750,38 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "run through scripts/run-stability-soak.sh"]
+    fn rename_and_move_temporary_file_soak() -> Result<(), Box<dyn Error>> {
+        let seed = std::env::var("UMARK_SOAK_SEED")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(0x554d_4152_4b14_0003);
+        let scratch = ScratchWorkspace::create("rename-move-soak")?;
+        let root = scratch.root()?;
+        let destination = scratch.path.join("destination");
+        fs::create_dir(&destination)?;
+        for cycle in 0..100 {
+            let source = scratch.path.join(format!("source-{cycle}.md"));
+            let renamed_name = format!("renamed-{cycle}-中文-😀.md");
+            let payload = format!("seed={seed} cycle={cycle}\r\n");
+            fs::write(&source, &payload)?;
+            let renamed = run_rename(&root, &source, &renamed_name)?;
+            assert_eq!(
+                renamed.commit_state(),
+                WorkspaceFileOperationCommitState::PathVerified
+            );
+            let moved = run_move(&root, renamed.destination(), &destination)?;
+            assert_eq!(
+                moved.commit_state(),
+                WorkspaceFileOperationCommitState::PathVerified
+            );
+            assert_eq!(fs::read_to_string(moved.destination())?, payload);
+        }
+        eprintln!("FileOperationSoakF1 seed={seed} rename=100 move=100");
+        Ok(())
+    }
+
+    #[test]
     fn jobs_are_send_and_static() {
         fn assert_send_static<T: Send + 'static>() {}
         assert_send_static::<WorkspaceDirectoryPreflightJob>();

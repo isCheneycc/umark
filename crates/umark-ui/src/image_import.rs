@@ -736,6 +736,68 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "run through scripts/run-stability-soak.sh"]
+    fn image_ticket_generation_soak_accepts_only_latest() {
+        let seed = std::env::var("UMARK_SOAK_SEED")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(0x554d_4152_4b14_0003);
+        let path = PathBuf::from("/tmp/umark-image-ticket-soak.md");
+        let document = DocumentBuffer::from_text("text");
+        let snapshot = document.snapshot();
+        let selection = Selection::collapsed_at(Utf8Offset::new(0), AnchorBias::After);
+        let mut coordinator = ImageImportCoordinator::new()
+            .unwrap_or_else(|error| panic!("coordinator failed: {error:?}"));
+        let mut tickets = Vec::with_capacity(500);
+        for index in 0..500 {
+            tickets.push(
+                coordinator
+                    .prepare(
+                        session_id(),
+                        1,
+                        path.clone(),
+                        snapshot.document_identity().clone(),
+                        snapshot.revision(),
+                        selection,
+                        if (seed.wrapping_add(index)) % 2 == 0 {
+                            ImageInsertionLane::Rich
+                        } else {
+                            ImageInsertionLane::Source
+                        },
+                        ImageImportOrigin::ClipboardBitmap,
+                        1,
+                    )
+                    .unwrap_or_else(|error| panic!("prepare {index}: {error:?}")),
+            );
+        }
+        let latest = tickets.pop().unwrap_or_else(|| panic!("tickets missing"));
+        for ticket in tickets.into_iter().rev() {
+            assert_eq!(
+                coordinator.accept(&ticket, None),
+                ImageImportAcceptance::StaleGeneration
+            );
+        }
+        let observed = ImageImportObservedState {
+            ready_generation: 1,
+            canonical_path: path,
+            document_identity: snapshot.document_identity().clone(),
+            document_revision: snapshot.revision(),
+            selection,
+            lane: latest.lane(),
+            eligible: true,
+        };
+        assert_eq!(
+            coordinator.accept(&latest, Some(&observed)),
+            ImageImportAcceptance::Accepted
+        );
+        assert_eq!(
+            coordinator.accept(&latest, Some(&observed)),
+            ImageImportAcceptance::StaleGeneration
+        );
+        eprintln!("ImageTicketSoakF1 seed={seed} generations=500 latest=only");
+    }
+
+    #[test]
     fn untitled_clipboard_bitmap_and_file_share_one_recovery_bound_transaction() {
         let root = scratch("untitled-batch");
         let temporary_root = root.join("TemporaryAttachments");

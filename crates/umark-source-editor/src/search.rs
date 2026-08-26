@@ -19,6 +19,8 @@ use umark_document::{
 
 use crate::buffer_bridge::BridgeOutcome;
 
+static NEXT_SEARCH_COORDINATOR_ID: AtomicU64 = AtomicU64::new(1);
+
 /// A validated search needle.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SearchQuery {
@@ -216,6 +218,7 @@ impl SearchGeneration {
 /// The request identity handed back to the caller.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SearchTicket {
+    coordinator_id: u64,
     /// Request generation.
     pub generation: SearchGeneration,
     /// Requested revision.
@@ -362,6 +365,8 @@ pub enum SearchAcceptance {
 
 /// One document session's search coordinator.
 pub struct SearchCoordinator {
+    coordinator_id: u64,
+    generation_high_water: Option<SearchGeneration>,
     identity: Option<DocumentIdentity>,
     latest: Option<(SearchTicket, SearchQuery, SearchOptions)>,
     result: Option<SearchResultSet>,
@@ -373,7 +378,14 @@ impl SearchCoordinator {
     /// Creates an unbound coordinator.
     #[must_use]
     pub fn new() -> Self {
+        let coordinator_id = NEXT_SEARCH_COORDINATOR_ID
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                current.checked_add(1)
+            })
+            .unwrap_or_else(|_| panic!("search coordinator identity exhausted"));
         Self {
+            coordinator_id,
+            generation_high_water: None,
             identity: None,
             latest: None,
             result: None,
@@ -418,14 +430,15 @@ impl SearchCoordinator {
         {
             return Ok(SearchPreparation::Coalesced(*latest));
         }
-        let generation = match &self.latest {
+        let generation = match self.generation_high_water {
             None => SearchGeneration::INITIAL,
-            Some((latest, _, _)) => latest
-                .generation
+            Some(latest) => latest
                 .checked_next()
                 .ok_or(SearchCoordinatorError::GenerationExhausted)?,
         };
+        self.generation_high_water = Some(generation);
         let ticket = SearchTicket {
+            coordinator_id: self.coordinator_id,
             generation,
             revision: snapshot.revision(),
         };
@@ -450,6 +463,9 @@ impl SearchCoordinator {
 
     /// Classifies one completion; only the newest becomes live.
     pub fn accept(&mut self, completion: &SearchCompletion) -> SearchAcceptance {
+        if completion.ticket.coordinator_id != self.coordinator_id {
+            return SearchAcceptance::ForeignCoordinator;
+        }
         let Some((latest, query, options)) = &self.latest else {
             return SearchAcceptance::StaleGeneration;
         };

@@ -80,8 +80,40 @@ cache ceilings are listed in `docs/PERFORMANCE.md`.
 3. Normal 10 MiB Comrak parse/render model: about 470 ms baseline.
 4. Normal 10 MiB Rich accepted-parse projection/reconciliation: about 289 ms.
 5. 10 MiB Preview/Rich retained parsed model RSS is the largest editor-mode
-   structural memory contributor in the current probes.
+structural memory contributor in the current probes.
 
 These remaining paths are honest background or conservative reconciliation
 costs. No unreliable partial parser, cross-revision NodeId cache, or unbounded
 projection history was introduced.
+
+## Step 14C Final Gate
+
+The eight-key release candidate gate on 2026-08-26 passed without a repeated
+confirmation run:
+
+| Path | Step 14A estimate | Step 14C estimate | Change |
+|---|---:|---:|---:|
+| Document middle insert, 10 MiB | 250.839 µs | 245.464 µs | -2.14% |
+| Markdown parse, 10 MiB | 470.215 ms | 366.153 ms | -22.13% |
+| Source Map queries | 253.925 ms | 242.692 µs | -99.90% |
+| Source search, 10 MiB | 21.716 ms | 15.124 ms | -30.36% |
+| Source highlight, 10 MiB | 20.997 s | 52.396 ns | bounded fallback |
+| Rich projection, 10 MiB | 289.968 ms | 278.798 ms | -3.85% |
+| Preview visible-block plan | 38.056 ns | 35.677 ns | -6.25% |
+| Quick Look payload, 10 MiB | 31.065 ms | 30.986 ms | -0.26%, noise |
+
+No candidate was more than 15% slower with a confirmed non-overlapping
+regression confidence interval. Source, Rich, and Preview structural-budget
+tests also passed. Timing remains machine-specific.
+
+The fixed-seed full stability run passed 10,000 edits over 1 MiB, 2,000 edits
+over 10 MiB, all session/persistence/background scenarios, and ten complete
+FFI/Quick Look repetitions. One optimized Rust FFI soak test process peaked at
+153,649,152 bytes during 103 payload renders with every owned buffer freed.
+This is test-process evidence, not live Finder Extension RSS.
+
+Final classification is **P1 on the current development machine**. Automated
+correctness, structural budgets, latency targets, performance regression,
+soak, and bridge gates pass. Manual Performance Lab interaction, live AppKit
+and Extension memory tools, and physical macOS 14 validation remain pending
+and are not inferred.

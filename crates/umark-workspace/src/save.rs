@@ -1281,7 +1281,7 @@ mod tests {
     use std::error::Error;
     use std::fs;
     use std::io;
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
     use umark_document::{
         AnchorBias, DocumentBuffer, EditKind, EditTransaction, FileContentHash, Selection,
@@ -2286,6 +2286,166 @@ mod tests {
         assert!(completion.result().is_ok());
         assert_eq!(fs::metadata(&path)?.len(), 10 * 1024 * 1024);
         fs::remove_file(path)?;
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "run through scripts/run-stability-soak.sh"]
+    fn persistence_session_soak_uses_only_temporary_files() -> Result<(), Box<dyn Error>> {
+        use crate::{SelfSaveClassification, SelfSaveRegistry};
+
+        let seed = std::env::var("UMARK_SOAK_SEED")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(0x554d_4152_4b14_0003);
+        let directory = scratch_path("persistence-soak");
+        fs::create_dir_all(&directory)?;
+        let path = directory.join("session.md");
+        fs::write(&path, "initial")?;
+        let loaded = load_utf8_file_blocking(&path)?;
+        let (mut buffer, opened_revision) = loaded.into_parts();
+        let mut session = DocumentPersistenceSession::for_loaded_file(
+            session_id(10_000)?,
+            path.clone(),
+            opened_revision,
+        )?;
+        let mut self_saves = SelfSaveRegistry::default();
+
+        for cycle in 0..200 {
+            let text = format!("cycle={cycle} seed={seed} 中文 😀\r\n");
+            replace_all(&mut buffer, &text)?;
+            session.set_document_dirty(buffer.is_dirty());
+            let (snapshot, point) = save_pair(&mut buffer)?;
+            let job = spawned(session.prepare_save(snapshot, point)?)?;
+            let generation = job.ticket().generation();
+            let (completion, follow_up) = accepted(session.accept(job.run()))?;
+            assert!(follow_up.is_none());
+            let committed = completion
+                .committed_revision()
+                .ok_or("successful save did not report a revision")?;
+            buffer.acknowledge_saved(completion.save_point())?;
+            session.set_document_dirty(buffer.is_dirty());
+            assert!(!buffer.is_dirty());
+            assert_eq!(fs::read_to_string(&path)?, text);
+            if cycle < 100 {
+                let now = Instant::now();
+                self_saves.record_successful_save(&path, committed, generation, now)?;
+                assert!(matches!(
+                    self_saves.classify(&path, Some(committed), now)?,
+                    SelfSaveClassification::SelfSave { save_generation }
+                        if save_generation == generation.get()
+                ));
+            }
+        }
+
+        for cycle in 0..100 {
+            let external = format!("external={cycle} seed={seed}\n");
+            fs::write(&path, &external)?;
+            let loaded = load_utf8_file_blocking(&path)?;
+            let revision = loaded.file_revision();
+            session.mark_external_state(ExternalFileState::ChangedOnDisk { revision })?;
+            let _outcome =
+                session.reload_external_document(&mut buffer, loaded, collapsed(usize::MAX))?;
+            assert_eq!(buffer.materialize_text(), external);
+            assert!(!buffer.is_dirty());
+        }
+
+        let current = read_file_revision_blocking(&path)?;
+        for cycle in 0..100u64 {
+            let mut dirty = DocumentPersistenceSession::for_loaded_file(
+                session_id(20_000 + cycle)?,
+                path.clone(),
+                current,
+            )?;
+            dirty.set_document_dirty(true);
+            let changed = FileRevision::new(
+                FileContentHash::from_bytes([u8::try_from(cycle % 251)?; 32]),
+                cycle + 1,
+            );
+            dirty.mark_external_state(ExternalFileState::ChangedOnDisk { revision: changed })?;
+            assert!(matches!(
+                dirty.state(),
+                DocumentPersistenceState::Conflict {
+                    disk_revision: Some(observed)
+                } if *observed == changed
+            ));
+        }
+
+        fs::remove_dir_all(&directory)?;
+        eprintln!(
+            "PersistenceSoakF1 seed={seed} save=100 autosave=100 selfSave=100 reload=100 conflict=100"
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "run through scripts/run-stability-soak.sh"]
+    fn save_generation_soak_retains_only_active_and_latest() -> Result<(), Box<dyn Error>> {
+        let seed = std::env::var("UMARK_SOAK_SEED")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(0x554d_4152_4b14_0003);
+        let directory = scratch_path("save-generation-soak");
+        fs::create_dir_all(&directory)?;
+        let path = directory.join("coalesced.md");
+        let mut buffer = DocumentBuffer::from_text("initial");
+        let mut coordinator = SaveCoordinator::new(session_id(30_000)?)?;
+        let (snapshot, point) = save_pair(&mut buffer)?;
+        let active = spawned(coordinator.prepare(
+            snapshot,
+            point,
+            path.clone(),
+            SavePrecondition::Missing,
+        )?)?;
+        let active_ticket = active.ticket().clone();
+
+        for generation in 1..500 {
+            replace_all(
+                &mut buffer,
+                &format!("seed={seed} generation={generation} 中文 😀\n"),
+            )?;
+            let (snapshot, point) = save_pair(&mut buffer)?;
+            assert!(matches!(
+                coordinator.prepare(snapshot, point, path.clone(), SavePrecondition::Missing,)?,
+                SavePreparation::PendingLatest { .. }
+            ));
+            assert!(coordinator.has_in_flight_job());
+            assert!(coordinator.has_pending_latest());
+        }
+
+        let (first_completion, follow_up) = accepted(coordinator.accept(active.run()))?;
+        assert!(first_completion.result().is_ok());
+        assert!(matches!(
+            coordinator.accept(synthetic_completion(active_ticket)),
+            SaveAcceptance::Duplicate
+        ));
+        let latest = follow_up.ok_or("latest save candidate was not promoted")?;
+        assert!(!coordinator.has_pending_latest());
+        let latest_point = latest.save_point().clone();
+        let (latest_completion, no_more) = accepted(coordinator.accept(latest.run()))?;
+        assert!(no_more.is_none());
+        assert!(latest_completion.result().is_ok());
+        assert_eq!(latest_completion.save_point(), &latest_point);
+        buffer.acknowledge_saved(latest_completion.save_point())?;
+        assert_eq!(fs::read_to_string(&path)?, buffer.materialize_text());
+        assert!(!buffer.is_dirty());
+        assert!(!coordinator.has_in_flight_job());
+        assert!(!coordinator.has_pending_latest());
+        let closed_path = directory.join("closed.md");
+        let (snapshot, point) = save_pair(&mut buffer)?;
+        let late = spawned(coordinator.prepare(
+            snapshot,
+            point,
+            closed_path,
+            SavePrecondition::Missing,
+        )?)?;
+        coordinator.close();
+        assert!(matches!(
+            coordinator.accept(late.run()),
+            SaveAcceptance::Closed
+        ));
+        fs::remove_dir_all(&directory)?;
+        eprintln!("SaveGenerationSoakF1 seed={seed} intents=500 runnable=2 closed=rejected");
         Ok(())
     }
 

@@ -65,6 +65,11 @@ integrations remain disabled. Criterion and its benchmark-support subtree are
 not shipped in Umark, linked into the FFI static library, or included in the
 Quick Look Extension.
 
+Step 14C adds no third-party software, package identity, Cargo feature, Swift
+framework, or license obligation. Its release gates and deterministic soak
+reuse only the locked Step 14A benchmark/test graph and platform tools already
+documented here.
+
 Step 4D adds `sha2` 0.10.9 as a production dependency of `umark-document` for
 SHA-256 file revisions and Recovery integrity checks. Optional assembly is not
 enabled.

@@ -274,6 +274,56 @@ fn attachment_limit_is_visible_and_content_ids_remain_unique() {
 }
 
 #[test]
+#[ignore = "run through scripts/run-stability-soak.sh"]
+fn quicklook_ffi_soak_releases_every_buffer() {
+    let seed = std::env::var("UMARK_SOAK_SEED")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(0x554d_4152_4b14_0003);
+    let image_set = (1..=MAX_QUICKLOOK_ATTACHMENTS)
+        .map(|index| format!("![alt {index}](./assets/image-{index}.png)"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    for iteration in 0..100 {
+        let markdown = match iteration % 4 {
+            0 => format!("# seed {seed} iteration {iteration}\n\n正文 😀"),
+            1 => String::from("<script>alert(1)</script> [x](javascript:alert(2))"),
+            2 => image_set.clone(),
+            _ => String::new(),
+        };
+        let (status, mut payload, mut error) = render(markdown.as_bytes(), b"/tmp/soak.md");
+        assert_eq!(status, UmarkFfiStatus::Ok.code());
+        let value = parse_payload(&payload);
+        let html = value["html"].as_str().unwrap_or_default();
+        assert!(html.contains("connect-src &#39;none&#39;") || html.contains("connect-src 'none'"));
+        assert!(!html.contains("<script>alert"));
+        assert!(buffer_bytes(&error).is_empty());
+        free(&mut payload);
+        free(&mut error);
+        assert!(payload.ptr.is_null() && payload.len == 0);
+        assert!(error.ptr.is_null() && error.len == 0);
+    }
+
+    let exact = vec![b'a'; MAX_QUICKLOOK_MARKDOWN_BYTES];
+    let (status, mut payload, mut error) = render(&exact, b"/tmp/exact.md");
+    assert_eq!(status, UmarkFfiStatus::Ok.code());
+    free(&mut payload);
+    free(&mut error);
+    let over = vec![b'a'; MAX_QUICKLOOK_MARKDOWN_BYTES + 1];
+    let (status, mut payload, mut error) = render(&over, b"/tmp/over.md");
+    assert_eq!(status, UmarkFfiStatus::QuickLookInputTooLarge.code());
+    free(&mut payload);
+    free(&mut error);
+    let (status, mut payload, mut error) = render(&[0xff], b"/tmp/invalid.md");
+    assert_eq!(status, UmarkFfiStatus::InvalidUtf8.code());
+    free(&mut payload);
+    free(&mut error);
+    eprintln!(
+        "QuickLookFfiSoakF1 seed={seed} renders=103 exact10MiB=passed overLimit=rejected buffers=freed"
+    );
+}
+
+#[test]
 fn output_alias_is_rejected_and_repeated_free_remains_safe() {
     let markdown = b"body";
     let path = b"/tmp/body.md";

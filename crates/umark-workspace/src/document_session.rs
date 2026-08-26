@@ -1028,6 +1028,52 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "run through scripts/run-stability-soak.sh"]
+    fn parse_generation_soak_accepts_only_latest_and_rejects_after_close() {
+        let seed = std::env::var("UMARK_SOAK_SEED")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(0x554d_4152_4b14_0003);
+        let mut document = DocumentBuffer::from_text("# soak\n");
+        let mut analysis = session(70_000);
+        let mut jobs = Vec::with_capacity(500);
+        for index in 0..500 {
+            jobs.push(prepare(&mut analysis, &document));
+            must_ok(append(
+                &mut document,
+                &format!("\n- seed {seed} generation {index} 中文 😀"),
+            ));
+        }
+        let latest = jobs.pop().unwrap_or_else(|| panic!("soak jobs missing"));
+        for obsolete in jobs.into_iter().rev() {
+            assert!(matches!(
+                analysis.accept_classified(obsolete.run()),
+                super::AnalysisCompletionAcceptance::StaleGeneration
+                    | super::AnalysisCompletionAcceptance::StaleRevision
+            ));
+        }
+        let current_revision = latest.revision();
+        let completion = latest.run();
+        assert_eq!(
+            analysis.accept_classified(completion.clone()),
+            super::AnalysisCompletionAcceptance::Accepted
+        );
+        assert_eq!(analysis.current_revision(), Some(current_revision));
+        assert_eq!(
+            analysis.accept_classified(completion),
+            super::AnalysisCompletionAcceptance::Duplicate
+        );
+
+        let pending = prepare(&mut analysis, &document);
+        let _ = analysis.close();
+        assert_eq!(
+            analysis.accept_classified(pending.run()),
+            super::AnalysisCompletionAcceptance::StaleGeneration
+        );
+        eprintln!("ParseSoakF1 seed={seed} generations=501 latest=only closed=rejected");
+    }
+
+    #[test]
     fn newer_debounce_intent_rejects_old_completion_before_timer_fires() {
         let mut document = DocumentBuffer::from_text("# old\n");
         let mut analysis = session(1);

@@ -99,6 +99,16 @@ private func run() throws {
     )
     try require(payload.diagnostics.isEmpty, "probe produced unexpected diagnostics")
     try require(!payload.truncated, "probe payload was unexpectedly truncated")
+
+    for iteration in 0..<100 {
+        let repeated = try render(
+            markdown: Data("# Repeat \(iteration)\n\n中文 😀".utf8),
+            documentPath: path
+        )
+        try require(repeated.schemaVersion == schemaVersion, "repeated schema mismatch")
+        try require(repeated.title == "Repeat \(iteration)", "repeated title mismatch")
+        try require(repeated.attachments.isEmpty, "repeated payload leaked attachments")
+    }
     print("QLPayloadF1")
 }
 

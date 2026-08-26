@@ -52,3 +52,5 @@ pub use undo::{DocumentSavePoint, UndoHistory};
 
 #[cfg(test)]
 mod property_tests;
+#[cfg(test)]
+mod stability_soak;

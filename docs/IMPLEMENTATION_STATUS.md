@@ -2,10 +2,27 @@
 
 ## Current milestone
 
-M0 — Step 14B: targeted performance hardening — **implemented as an
-independent local candidate after the accepted 72-benchmark Step 14A baseline**
+M0 — Step 14C: release stability and final performance gate — **P1 on the
+current development machine; implemented as an independent local candidate**
 
 ## Outcome
+
+> **Step 14C adds fixed-seed release soak for byte-exact edit history, session
+> navigation, persistence, file operations, attachments, hostile background
+> completion ordering, and repeated Quick Look/FFI resource release. The full
+> run passes 10,000 operations over 1 MiB, 2,000 over 10 MiB, every specified
+> 100/500/1,000-cycle session lane, and 10/10 bridge repetitions. Search now
+> preserves generation high-water across clear and Search/Syntax tickets carry
+> checked coordinator identity, closing equal-number foreign/stale aliasing
+> without relaxing any revision or session guard. Eight key Criterion paths
+> show no practical regression, release Workspace tests and every benchmark
+> target compile, and FFI/QLPayload/QLCore/QLFinderAuto remain F1. Manual
+> Performance Lab, live AppKit/Extension memory tools, and physical macOS 14
+> QA remain pending; Step 15 and publication were not executed.**
+
+Step 14C's reproducible commands, fixed seed, exact scenario counts,
+performance comparison, release gate, and stop boundary are recorded in
+`docs/STABILITY_AND_SOAK.md` and `docs/STEP_14C_HANDOFF.md`.
 
 > **Step 14B replaces the measured 20.997-second 10 MiB Tree-sitter path with
 > an explicit 2 MiB plain-source fallback, makes queued obsolete highlight and
@@ -1625,12 +1642,11 @@ Step 10C commit is checked out.
 
 ## Remaining scope boundary
 
-Step 13D provides the data-based Extension, Development Host, Finder
-registration, bounded local-image placeholders, and ad-hoc development
-signing. It does not notarize, use Developer ID, create a DMG, publish a
-release, integrate the final Umark application bundle, or benchmark. Those
-boundaries remain Step 14, Step 15, and later work. Step 14 has not been
-executed.
+Steps 14A–14C provide the reproducible 72-scenario baseline, evidence-driven
+large-document hardening, deterministic release soak, and final performance
+gate. They do not notarize, use Developer ID, create a DMG, publish a release,
+or integrate the final Umark application bundle. Those boundaries remain Step
+15 and later work.
 
 Workspace Restore V1 intentionally rejects non-UTF-8 paths during JSON
 serialization rather than writing lossy identity. Literal Dock-menu and full
@@ -1640,6 +1656,6 @@ Step 10C native watcher/conflict flows retain their recorded manual status.
 Earlier editor, parser, document, and disk limitations remain as recorded in
 their handoffs.
 
-**Steps 10A–10E, 11A–11D, 12A–12C, and 13A–13C have accepted independent
-commits. Step 13D implementation and its locked gate are complete pending this
-independent commit. Step 14 has not started.**
+**Steps 10A–10E, 11A–11D, 12A–12C, 13A–13D, and 14A–14B have accepted
+independent commits. Step 14C implementation and its locked gate are complete
+in this independent commit. Step 15 has not started.**

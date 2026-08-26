@@ -1242,6 +1242,34 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "run through scripts/run-stability-soak.sh"]
+    fn recovery_write_list_remove_soak() -> Result<(), Box<dyn Error>> {
+        let seed = std::env::var("UMARK_SOAK_SEED")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(0x554d_4152_4b14_0003);
+        let store = scratch_store("soak");
+        for cycle in 0..100u64 {
+            let id =
+                RecoveryId::from_stable_key(format!("recovery-soak-{seed}-{cycle}").as_bytes());
+            let document = changed_document(&format!("seed={seed} cycle={cycle} 中文 😀\r\n"))?;
+            let revision = store.write_blocking(id, &document.committed_snapshot()?, None, None)?;
+            assert_eq!(store.list_blocking()?, vec![id]);
+            let recovered = store.read_blocking(id)?;
+            assert_eq!(recovered.id(), id);
+            assert_eq!(recovered.record_revision(), revision);
+            assert!(matches!(
+                store.remove_if_current_blocking(id, revision)?,
+                umark_document::RecoveryRemovalOutcome::Removed
+            ));
+            assert!(store.list_blocking()?.is_empty());
+        }
+        fs::remove_dir_all(store.root())?;
+        eprintln!("RecoverySoakF1 seed={seed} write=100 list=100 remove=100");
+        Ok(())
+    }
+
+    #[test]
     fn recovery_jobs_and_scan_results_cross_worker_boundaries() {
         fn assert_send_static<T: Send + 'static>() {}
         fn assert_send_sync<T: Send + Sync>() {}
