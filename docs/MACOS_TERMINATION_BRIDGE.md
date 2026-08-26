@@ -38,18 +38,26 @@ delegate. The bridge:
 2. resolves the delegate object's actual Objective-C class;
 3. verifies that `applicationShouldTerminate:` is not already implemented;
 4. obtains the optional instance-method description from the public
-   `NSApplicationDelegate` protocol;
-5. passes that protocol-provided encoding directly to `class_addMethod`;
+   `NSApplicationDelegate` protocol when the runtime registered that protocol;
+5. otherwise uses the explicit Apple Silicon 64-bit AppKit encoding after the
+   architecture/layout gate, then passes the selected encoding to
+   `class_addMethod`;
 6. sets the same delegate object back on `NSApplication`, allowing AppKit to
    refresh optional-method capability caching; and
 7. verifies selector response, exact method encoding, object identity, and the
    unchanged `applicationWillTerminate:` implementation.
 
-On Apple Silicon the current macOS runtime reports
-`Q24@0:8@16`. This value is recorded as evidence, not used as the installation
-source of truth. Runtime checks also require an unsigned 64-bit return,
-three Objective-C arguments (`self`, `_cmd`, and sender), and the typed
-`NSApplicationTerminateReply` layout.
+On Apple Silicon the method encoding is `Q24@0:8@16`. Newer tested runtimes
+expose that value through the protocol description. The macOS 15 hosted Runner
+does not register the `NSApplicationDelegate` protocol object even though the
+public delegate method and AppKit ABI are available. In that case the bridge
+uses the same explicit encoding only after requiring arm64, 64-bit pointers,
+and the typed `NSApplicationTerminateReply` size/alignment. Installation then
+verifies the class method through objc2's typed selector ABI check, in addition
+to the exact installed encoding, three Objective-C arguments (`self`, `_cmd`,
+and sender), delegate identity, and the unchanged GPUI termination callback.
+The installation report records which source was used; protocol absence is not
+silently swallowed.
 
 Installation is process-wide and may occur only once. A missing delegate,
 unexpected pre-existing selector, invalid protocol description, ABI mismatch,

@@ -71,11 +71,12 @@ pub fn run() {
                 Ok(runtime) => {
                     let report = runtime.installation_report();
                     eprintln!(
-                        "Umark termination: installed on {} at 0x{:x}; selector={}, encoding={}, return_size={}, pointer_width={}, willTerminate_preserved={}",
+                        "Umark termination: installed on {} at 0x{:x}; selector={}, encoding={}, encoding_source={:?}, return_size={}, pointer_width={}, willTerminate_preserved={}",
                         report.delegate_class,
                         report.delegate_identity,
                         report.selector_installed,
                         report.method_encoding,
+                        report.method_encoding_source,
                         report.return_size,
                         report.pointer_width,
                         report.application_will_terminate_preserved,

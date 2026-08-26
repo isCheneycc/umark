@@ -207,8 +207,10 @@ pub struct TerminationInstallationReport {
     pub delegate_class: String,
     /// Stable address of the delegate object before and after installation.
     pub delegate_identity: usize,
-    /// Method encoding obtained from the optional protocol method description.
+    /// Objective-C method encoding used for the installed selector.
     pub method_encoding: String,
+    /// Auditable source of the method encoding.
+    pub method_encoding_source: TerminationMethodEncodingSource,
     /// Whether the selector was absent before injection.
     pub selector_was_absent: bool,
     /// Whether the same delegate responds to the selector after injection.
@@ -219,6 +221,16 @@ pub struct TerminationInstallationReport {
     pub return_size: usize,
     /// Native pointer width verified during installation.
     pub pointer_width: u32,
+}
+
+/// Source used to obtain the `applicationShouldTerminate:` method encoding.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TerminationMethodEncodingSource {
+    /// The current runtime exposed the optional protocol method description.
+    ProtocolDescription,
+    /// The runtime omitted the protocol object, so the validated Apple Silicon
+    /// 64-bit AppKit ABI encoding was used and then verified on the class.
+    ValidatedAppleSiliconAbi,
 }
 
 /// Installation status used by the fail-closed real-file editing gate.
@@ -267,8 +279,6 @@ pub enum TerminationBridgeError {
     ApplicationDelegateMissing,
     /// The locked delegate already implemented the optional termination selector.
     SelectorAlreadyImplemented { class_name: String },
-    /// The Objective-C runtime did not expose `NSApplicationDelegate`.
-    ApplicationDelegateProtocolMissing,
     /// The protocol did not expose the optional instance method description.
     ProtocolMethodDescriptionMissing,
     /// The protocol method encoding was not valid UTF-8.
@@ -335,9 +345,6 @@ impl Display for TerminationBridgeError {
                 formatter,
                 "applicationShouldTerminate: is already implemented by {class_name}"
             ),
-            Self::ApplicationDelegateProtocolMissing => {
-                formatter.write_str("NSApplicationDelegate protocol is unavailable")
-            }
             Self::ProtocolMethodDescriptionMissing => formatter.write_str(
                 "NSApplicationDelegate has no optional applicationShouldTerminate: description",
             ),
@@ -509,7 +516,7 @@ fn install_runtime_method(
         .ok_or(TerminationBridgeError::ApplicationWillTerminateMissing)?;
     let will_terminate_imp = will_terminate.implementation() as usize;
     let delegate_identity = delegate_object as *const AnyObject as usize;
-    let protocol_encoding = application_should_terminate_protocol_encoding(selector)?;
+    let method_encoding = application_should_terminate_method_encoding(selector)?;
 
     TERMINATION_HANDLER.with(|slot| {
         let mut slot = slot
@@ -532,7 +539,7 @@ fn install_runtime_method(
             delegate_class as *const AnyClass as *mut AnyClass,
             selector,
             implementation,
-            protocol_encoding.as_ptr(),
+            method_encoding.encoding.as_ptr(),
         )
         .as_bool()
     };
@@ -566,7 +573,7 @@ fn install_runtime_method(
     // SAFETY: The pointer was checked for null and Objective-C runtime method
     // encodings are NUL-terminated strings owned by the runtime.
     let installed_encoding = unsafe { CStr::from_ptr(installed_encoding_ptr) };
-    if installed_encoding.to_bytes() != protocol_encoding.to_bytes() {
+    if installed_encoding.to_bytes() != method_encoding.encoding.to_bytes() {
         return Err(TerminationBridgeError::InstalledMethodEncodingMismatch);
     }
     delegate_class
@@ -582,14 +589,16 @@ fn install_runtime_method(
         return Err(TerminationBridgeError::ApplicationWillTerminateChanged);
     }
 
-    let method_encoding = protocol_encoding
+    let method_encoding_string = method_encoding
+        .encoding
         .to_str()
         .map_err(|_| TerminationBridgeError::InvalidProtocolMethodEncoding)?
         .to_owned();
     Ok(TerminationInstallationReport {
         delegate_class: class_name,
         delegate_identity,
-        method_encoding,
+        method_encoding: method_encoding_string,
+        method_encoding_source: method_encoding.source,
         selector_was_absent: true,
         selector_installed: true,
         application_will_terminate_preserved: true,
@@ -598,11 +607,48 @@ fn install_runtime_method(
     })
 }
 
+struct TerminationMethodEncoding {
+    encoding: &'static CStr,
+    source: TerminationMethodEncodingSource,
+}
+
+fn application_should_terminate_method_encoding(
+    selector: Sel,
+) -> Result<TerminationMethodEncoding, TerminationBridgeError> {
+    select_application_should_terminate_method_encoding(
+        application_should_terminate_protocol_encoding(selector)?,
+    )
+}
+
+fn select_application_should_terminate_method_encoding(
+    protocol_encoding: Option<&'static CStr>,
+) -> Result<TerminationMethodEncoding, TerminationBridgeError> {
+    if let Some(encoding) = protocol_encoding {
+        return Ok(TerminationMethodEncoding {
+            encoding,
+            source: TerminationMethodEncodingSource::ProtocolDescription,
+        });
+    }
+
+    // Objective-C protocol objects are not guaranteed to be registered when
+    // they are only declared by a linked framework. AppKit's public method is
+    // `- (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)sender`.
+    // The bridge already rejects every ABI except 64-bit Apple Silicon, where
+    // NSUInteger, object pointers, and selectors are all eight bytes. The
+    // installed method is subsequently checked through objc2's typed
+    // `verify_sel`, so this explicit fallback cannot silently widen support.
+    Ok(TerminationMethodEncoding {
+        encoding: c"Q24@0:8@16",
+        source: TerminationMethodEncodingSource::ValidatedAppleSiliconAbi,
+    })
+}
+
 fn application_should_terminate_protocol_encoding(
     selector: Sel,
-) -> Result<&'static CStr, TerminationBridgeError> {
-    let protocol = AnyProtocol::get(c"NSApplicationDelegate")
-        .ok_or(TerminationBridgeError::ApplicationDelegateProtocolMissing)?;
+) -> Result<Option<&'static CStr>, TerminationBridgeError> {
+    let Some(protocol) = AnyProtocol::get(c"NSApplicationDelegate") else {
+        return Ok(None);
+    };
     // SAFETY: `protocol` is registered for the process lifetime, `selector`
     // is valid, and we request the optional instance-method description that
     // AppKit documents for `applicationShouldTerminate:`.
@@ -617,7 +663,7 @@ fn application_should_terminate_protocol_encoding(
     encoding
         .to_str()
         .map_err(|_| TerminationBridgeError::InvalidProtocolMethodEncoding)?;
-    Ok(encoding)
+    Ok(Some(encoding))
 }
 
 fn verify_supported_abi() -> Result<(), TerminationBridgeError> {
@@ -965,9 +1011,22 @@ fn alert_informative_text(request: &NativeTerminationAlertRequest) -> String {
 mod tests {
     use super::{
         NativeTerminationAlertRequest, NativeTerminationReply, NativeTerminationState,
-        NativeTerminationStateMachine, TerminationBridgeError, alert_informative_text,
-        request_native_application_termination,
+        NativeTerminationStateMachine, TerminationBridgeError, TerminationMethodEncodingSource,
+        alert_informative_text, request_native_application_termination,
+        select_application_should_terminate_method_encoding,
     };
+
+    #[test]
+    fn protocol_absence_uses_the_auditable_supported_abi_encoding()
+    -> Result<(), TerminationBridgeError> {
+        let selected = select_application_should_terminate_method_encoding(None)?;
+        assert_eq!(selected.encoding.to_bytes(), b"Q24@0:8@16");
+        assert_eq!(
+            selected.source,
+            TerminationMethodEncodingSource::ValidatedAppleSiliconAbi
+        );
+        Ok(())
+    }
 
     #[test]
     fn first_request_returns_later_and_schedules_once() {

@@ -49,10 +49,24 @@ Local acceptance requires:
 - verified UDZO/HFS+ DMG, SHA, manifest, and quarantine propagation; and
 - `ReleaseDryRunF1` with simulated tag, no API, and no publication.
 
-The workflows are locally verified but not yet pushed, so hosted CI and
-Release workflow status are **not run**. App installation visuals, first-launch
-confirmation, Finder Light/Dark review, and a physical macOS 14 pass remain
-manual Step 16 work.
+The workflows were subsequently pushed. Hosted run `32964671402` reached the
+Debug Workspace suite and exposed that the macOS 15 Objective-C runtime did
+not register the `NSApplicationDelegate` protocol object. The public AppKit
+method and ABI remained available. A follow-up independent correction keeps
+the runtime protocol description as the preferred source and adds an explicit
+arm64/64-bit AppKit ABI source, followed by the same typed selector, installed
+encoding, delegate identity, and preserved-method verification. Resolve that
+correction with:
+
+```text
+git log -1 --format=%H --grep='^fix(macos): support termination bridge on macOS 15$'
+```
+
+The exact Debug and Release Workspace suites that failed on the hosted Runner
+pass locally after the correction. The hosted rerun remains pending until that
+independent commit is explicitly authorized for push. App installation
+visuals, first-launch confirmation, Finder Light/Dark review, and a physical
+macOS 14 pass remain manual Step 16 work.
 
 No `v0.1.0` tag, GitHub Release, Developer ID signature, notarization, or
 stapling is created. Step 16 is not executed.

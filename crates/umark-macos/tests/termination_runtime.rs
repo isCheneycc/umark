@@ -9,8 +9,9 @@ use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{NSApplication, NSApplicationDelegate, NSApplicationTerminateReply};
 use objc2_foundation::{NSNotification, NSObject};
 use umark_macos::termination::{
-    NativeTerminationState, TerminationBridgeError, install_application_termination_bridge,
-    reply_to_application_should_terminate, termination_bridge_state,
+    NativeTerminationState, TerminationBridgeError, TerminationMethodEncodingSource,
+    install_application_termination_bridge, reply_to_application_should_terminate,
+    termination_bridge_state,
 };
 
 define_class!(
@@ -111,6 +112,11 @@ fn main() -> Result<(), Box<dyn Error>> {
     if !report.delegate_class.contains("RuntimeTestDelegate")
         || report.delegate_identity != delegate_identity
         || report.method_encoding != "Q24@0:8@16"
+        || !matches!(
+            report.method_encoding_source,
+            TerminationMethodEncodingSource::ProtocolDescription
+                | TerminationMethodEncodingSource::ValidatedAppleSiliconAbi
+        )
         || !report.selector_was_absent
         || !report.selector_installed
         || !report.application_will_terminate_preserved

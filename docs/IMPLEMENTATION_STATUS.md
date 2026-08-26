@@ -2,8 +2,8 @@
 
 ## Current milestone
 
-M0 — Step 15D: GitHub CI, guarded release workflow, and local release dry run —
-**implemented as an independent unpushed candidate**
+M0 — Step 15D hosted-CI compatibility correction — **implemented locally as
+an independent follow-up; hosted rerun pending an authorized push**
 
 ## Outcome
 
@@ -16,9 +16,20 @@ M0 — Step 15D: GitHub CI, guarded release workflow, and local release dry run 
 > and `gh release create --verify-tag`. It cannot create or push a tag and has
 > no Apple secret, Developer ID, notarization, stapling, third-party Action,
 > or `pull_request_target` surface. The local dry run repeats every
-> release-sensitive gate without changing refs or calling GitHub. Hosted
-> workflow status remains not run until an authorized push; physical macOS 14
-> and installation QA remain Step 16 work.**
+> release-sensitive gate without changing refs or calling GitHub. The first
+> hosted run reached the Workspace tests and exposed the compatibility issue
+> documented below; physical macOS 14 and installation QA remain Step 16
+> work.**
+
+The first hosted run (`32964671402`) exposed one macOS 15 runtime difference:
+`NSApplicationDelegate` was not present in the Objective-C registered-protocol
+table even though AppKit and the typed delegate method were available. The
+independent compatibility correction records the method-encoding source,
+prefers the runtime protocol description, and otherwise uses the explicitly
+gated arm64/64-bit AppKit encoding before repeating typed selector, installed
+encoding, delegate identity, and preserved GPUI method verification. Focused
+macOS tests plus complete Debug and Release Workspace tests pass locally. The
+hosted rerun is not yet claimed because this follow-up has not been pushed.
 
 The workflow policy, guarded publication model, release checklist, decision,
 notes, and independent handoff are recorded in `docs/GITHUB_ACTIONS.md`,
