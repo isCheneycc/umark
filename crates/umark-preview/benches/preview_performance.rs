@@ -13,6 +13,10 @@ use umark_test_support::performance::{
     MIB, giant_paragraph, giant_table, giant_unclosed_code, heading_heavy, normal_markdown,
 };
 
+const VISIBLE_RANGE_BATCH_SIZE: usize = 1_024;
+const VIEWPORT_ANCHORS: [f32; 5] = [0.0, 0.25, 0.5, 0.75, 1.0];
+const VIEWPORT_HEIGHTS: [f32; 5] = [240.0, 480.0, 760.0, 1_024.0, 1_440.0];
+
 fn must<T, E: Debug>(result: Result<T, E>) -> T {
     match result {
         Ok(value) => value,
@@ -34,6 +38,19 @@ fn estimates(parsed: &ParsedDocument) -> Vec<PreviewBlockEstimate> {
         .blocks
         .iter()
         .map(|block| PreviewBlockEstimate::new(block.id, 28.0))
+        .collect()
+}
+
+fn visible_range_queries(total_height: f32) -> Vec<PreviewViewport> {
+    (0..VISIBLE_RANGE_BATCH_SIZE)
+        .map(|index| {
+            let anchor = VIEWPORT_ANCHORS[index % VIEWPORT_ANCHORS.len()];
+            let height =
+                VIEWPORT_HEIGHTS[(index / VIEWPORT_ANCHORS.len()) % VIEWPORT_HEIGHTS.len()];
+            let offset_step = (index / (VIEWPORT_ANCHORS.len() * VIEWPORT_HEIGHTS.len())) % 41;
+            let offset = (offset_step as f32 - 20.0) * 13.0;
+            PreviewViewport::new(720.0, height, total_height.mul_add(anchor, offset))
+        })
         .collect()
 }
 
@@ -60,6 +77,22 @@ fn preview_performance(criterion: &mut Criterion) {
     assert!(!checked_visible.blocks.is_empty());
     assert!(checked_visible.blocks.end <= ten_estimates.len());
 
+    let visible_range_batch = visible_range_queries(planner.total_height());
+    assert_eq!(visible_range_batch.len(), VISIBLE_RANGE_BATCH_SIZE);
+    for viewport in &visible_range_batch {
+        let visible = planner.visible_range(*viewport);
+        assert!(visible.blocks.start <= visible.blocks.end);
+        assert!(visible.blocks.end <= ten_estimates.len());
+        assert!(visible.top_spacer.is_finite() && visible.top_spacer >= 0.0);
+        assert!(visible.bottom_spacer.is_finite() && visible.bottom_spacer >= 0.0);
+        assert!(visible.total_height.is_finite() && visible.total_height >= 0.0);
+        assert!(
+            visible
+                .first_viewport_block
+                .is_none_or(|index| index < ten_estimates.len())
+        );
+    }
+
     group.bench_function("preview_visible_blocks_10mb", |bencher| {
         bencher.iter(|| {
             black_box(planner.visible_range(PreviewViewport::new(
@@ -67,6 +100,21 @@ fn preview_performance(criterion: &mut Criterion) {
                 760.0,
                 black_box(planner.total_height() / 2.0),
             )))
+        })
+    });
+    group.bench_function("preview_visible_blocks_batch_10mb", |bencher| {
+        bencher.iter(|| {
+            let mut checksum = 0_usize;
+            for viewport in &visible_range_batch {
+                let visible = black_box(planner.visible_range(black_box(*viewport)));
+                checksum = checksum.wrapping_add(
+                    visible.blocks.start
+                        ^ visible.blocks.end
+                        ^ visible.first_viewport_block.unwrap_or_default(),
+                );
+                black_box(visible);
+            }
+            black_box(checksum)
         })
     });
     group.bench_function("preview_measurement_cache", |bencher| {

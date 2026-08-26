@@ -79,6 +79,18 @@ operation. `black_box` protects inputs and results. Assertions and fail-fast
 setup helpers preserve semantic validity. Stale-result benchmarks precompute
 the expensive completion and time only the rejection boundary.
 
+The release gate measures Preview visibility with
+`preview_visible_blocks_batch_10mb`: one Criterion iteration performs 1,024
+deterministic production `visible_range` queries across the first, quarter,
+middle, three-quarter, and last document regions, with varied viewport heights
+and scroll offsets. Every result is consumed through `black_box`, and the full
+query set is validated before timing. The original
+`preview_visible_blocks_10mb` single-query benchmark remains available as a
+nanosecond-scale diagnostic, but it is not used for release regression
+classification. The batch metric replaces that gate metric; it does not change
+the 15% practical threshold, confidence-interval requirement, or structural
+budgets.
+
 ## Sampling and Metrics
 
 Criterion 0.8.2 uses ten samples, one second of warm-up, at least two seconds

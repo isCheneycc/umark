@@ -39,7 +39,7 @@ specifications=(
   'umark-source-editor:source_editor_performance:source_search_10mb'
   'umark-source-editor:source_editor_performance:source_highlight_10mb'
   'umark-rich-editor:rich_editor_performance:rich_projection_build_10mb'
-  'umark-preview:preview_performance:preview_visible_blocks_10mb'
+  'umark-preview:preview_performance:preview_visible_blocks_batch_10mb'
   'umark-render-html:quicklook_performance:quicklook_payload_10mb'
 )
 
