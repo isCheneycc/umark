@@ -138,8 +138,9 @@ the already verified rustup compiler and disables configured wrappers.
 Release CI and future Quick Look, app, and DMG jobs must:
 
 1. install official rustup and the pinned stable toolchain;
-2. run Rust commands through `rustup run 1.97.1` or an exactly equivalent
-   pinned invocation;
+2. add `$HOME/.cargo/bin` to subsequent GitHub Actions steps through
+   `GITHUB_PATH`, then run Rust commands through `rustup run 1.97.1` or an
+   exactly equivalent pinned invocation;
 3. export `MACOSX_DEPLOYMENT_TARGET=14.0` and a real macOS `SDKROOT`;
 4. use a clean, toolchain-specific Cargo target directory;
 5. keep deployment target mismatches as linker errors; and

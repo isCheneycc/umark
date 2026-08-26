@@ -153,9 +153,10 @@ if [[ ! -s "${archive_members}" ]]; then
 fi
 
 # Preserve and classify the default reader result before selecting the native
-# Mach-O symbol tables. The accepted Xcode/Rust pair reports only the exact
-# LLVM reader incompatibility and symbol-free-member diagnostics below. Any
-# other message, status, or missing Umark export is a hard failure.
+# Mach-O symbol tables. The accepted local and Hosted CI Xcode/Rust pairs
+# report only the exact LLVM reader incompatibility and symbol-free-member
+# diagnostics below. Any other message, status, or missing Umark export is a
+# hard failure.
 set +e
 xcrun nm -gU "${static_library}" \
   >"${raw_archive_nm_out}" 2>"${raw_archive_nm_err}"
@@ -189,9 +190,9 @@ elif [[ "${raw_archive_nm_status}" -eq 1 ]]; then
     /^[[:space:]]*$/ { next }
     /: no symbols$/ { next }
     /nm: error:/ &&
-      /Unknown attribute kind \(105\)/ &&
+      /Unknown attribute kind \((102|105)\)/ &&
       /LLVM22\.1\.6-rust-1\.97\.1-stable/ &&
-      /LLVM APPLE_1_2100\.1\.1\.101_0/ { next }
+      /LLVM APPLE_1_(1700\.0\.13\.5|2100\.1\.1\.101)_0/ { next }
     { print }
   ' "${raw_archive_nm_err}")"
   if [[ -n "${unexpected_nm_diagnostics}" ]]; then
@@ -206,10 +207,10 @@ else
   exit 1
 fi
 
-# Apple LLVM 21's default bitcode reader cannot decode LLVM 22 metadata in
-# Rust 1.97.1 archive members. Disable only that reader and audit the complete
-# archive's native Mach-O globally-defined symbols. This second command must
-# complete with status 0 and empty stderr.
+# The pinned Apple LLVM 17/21 default bitcode readers cannot decode LLVM 22
+# metadata in Rust 1.97.1 archive members. Disable only that reader and audit
+# the complete archive's native Mach-O globally-defined symbols. This second
+# command must complete with status 0 and empty stderr.
 set +e
 xcrun nm --no-llvm-bc -gU "${static_library}" \
   >"${archive_nm_out}" 2>"${archive_nm_err}"

@@ -134,13 +134,16 @@ architecture, strict macOS-14 linkage, and required exports remain enforced.
 
 ## Symbol verification
 
-Apple LLVM 21's default `xcrun nm -gU` bitcode reader exits 1 when it encounters
-LLVM 22 metadata in Rust 1.97.1 members. Its `Unknown attribute kind (105)`
-diagnostic is a tool-reader incompatibility, not permission to ignore stderr.
-The build script saves the complete default stdout/stderr, requires the five
-exports in that stdout, and accepts a non-zero status only when every stderr
-line exactly matches the pinned LLVM-reader or symbol-free-member diagnostics.
-Any new diagnostic or status fails the build.
+The pinned Apple LLVM 17 and 21 default `xcrun nm -gU` bitcode readers exit 1
+when they encounter LLVM 22 metadata in Rust 1.97.1 members. Xcode 16.4 reports
+the exact reader identity `LLVM APPLE_1_1700.0.13.5_0` with attribute kinds 102
+or 105; the current local Xcode reports `LLVM APPLE_1_2100.1.1.101_0` with
+attribute kind 105. These diagnostics are a tool-reader incompatibility, not
+permission to ignore stderr. The build script saves the complete default
+stdout/stderr, requires the five exports in that stdout, and accepts a non-zero
+status only when every stderr line exactly matches one of those two pinned
+LLVM-reader identities or a symbol-free-member diagnostic. Any new diagnostic
+or status fails the build.
 
 The accepted build then runs this native archive export check:
 
