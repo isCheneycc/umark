@@ -63,6 +63,25 @@ Umark directly requests:
 
 The selected longbridge workspace also enables `runtime_shaders`, `x11`, and `wayland` on its shared `gpui_platform` dependency. Cargo unifies those feature names, while the `aarch64-apple-darwin` target builds the macOS platform implementation. Umark does not enable gpui-component's Tree-sitter or inspector features and does not add WebView, `gpui-wry`, or a network client.
 
+## Performance Benchmark Dependency
+
+Step 14A pins Criterion exactly at `0.8.2` as a Workspace development-only
+dependency:
+
+```toml
+criterion = { version = "=0.8.2", default-features = false, features = ["cargo_bench_support"] }
+```
+
+It is referenced only from the seven explicit `harness = false` benchmark
+targets in `umark-document`, `umark-markdown`, `umark-source-editor`,
+`umark-rich-editor`, `umark-preview`, `umark-workspace`, and
+`umark-render-html`. `plotters`, `rayon`, `html_reports`, `async_tokio`,
+`async_smol`, and `async_futures` are not enabled. Criterion does not enter any
+normal/build dependency edge, production binary, static library, or Quick Look
+Extension. The benchmark scripts run locked and offline in an isolated target
+directory; updating Criterion requires regenerating the complete baseline and
+auditing the development-only Cargo subtree.
+
 ## Source Editor Dependencies
 
 Steps 6C and 6D give `umark-source-editor` three direct production

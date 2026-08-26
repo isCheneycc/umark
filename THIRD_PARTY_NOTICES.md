@@ -58,6 +58,13 @@ Step 4C adds `quickcheck` 1.1.0 only as a development dependency of
 `umark-document`, with default features disabled. It is used by tests and is
 not shipped in Umark product binaries or linked through the FFI release path.
 
+Step 14A adds `criterion` 0.8.2 only as a Workspace development dependency for
+seven explicit benchmark targets. Default features are disabled and only
+`cargo_bench_support` is enabled; the Plotters, Rayon, HTML-report, and async
+integrations remain disabled. Criterion and its benchmark-support subtree are
+not shipped in Umark, linked into the FFI static library, or included in the
+Quick Look Extension.
+
 Step 4D adds `sha2` 0.10.9 as a production dependency of `umark-document` for
 SHA-256 file revisions and Recovery integrity checks. Optional assembly is not
 enabled.
@@ -70,6 +77,31 @@ license expressions are recorded below.
 The separately resolved `ropey` 2.0.0-beta.1 package is an existing upstream
 GPUI dependency. Step 4B does not select it for Umark's document model and
 does not change its version or source.
+
+## criterion 0.8.2
+
+- Package: `criterion`
+- Version: `0.8.2`
+- Role: development-only statistical benchmark harness
+- Default features: disabled
+- Enabled feature: `cargo_bench_support`
+- Source: `https://crates.io/crates/criterion/0.8.2`
+- Repository: `https://github.com/criterion-rs/criterion.rs`
+- Authors: Jorge Aparicio, Brook Heisler, and contributors
+- SPDX license expression: `Apache-2.0 OR MIT`
+- Selected license: `MIT`
+- Rust version: `1.86`
+- Cargo checksum: `950046b2aa2492f9a536f5f4f9a3de7b9e2476e575e05bd6c333371add4d98f3`
+
+Umark uses Criterion only through `cargo bench`. Raw estimates remain under
+the ignored `target/performance-results/` tree and are never production
+telemetry. Its direct support packages selected by the locked development
+graph include `anes`, `cast`, `ciborium`, `clap`, `criterion-plot`,
+`itertools`, `num-traits`, `oorandom`, `page_size`, `regex`, `serde`,
+`serde_json`, `tinytemplate`, and `walkdir`; no production dependency edge is
+created. Umark distributes Criterion under the MIT option. The complete
+standard MIT text reproduced later in this notice applies, and the upstream
+`LICENSE-MIT` and `LICENSE-APACHE` files remain authoritative.
 
 ## notify 8.2.0
 

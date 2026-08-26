@@ -10,7 +10,15 @@ umark-render-model.workspace = true
 umark-theme.workspace = true
 
 [dev-dependencies]
+criterion.workspace = true
 gpui = { workspace = true, features = ["test-support"] }
+umark-document.workspace = true
+umark-markdown.workspace = true
+umark-test-support.workspace = true
+
+[[bench]]
+name = "preview_performance"
+harness = false
 
 [lints]
 workspace = true

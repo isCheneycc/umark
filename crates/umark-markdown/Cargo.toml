@@ -10,5 +10,13 @@ thiserror.workspace = true
 umark-document.workspace = true
 umark-render-model.workspace = true
 
+[dev-dependencies]
+criterion.workspace = true
+umark-test-support.workspace = true
+
+[[bench]]
+name = "markdown_performance"
+harness = false
+
 [lints]
 workspace = true

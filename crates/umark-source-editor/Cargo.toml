@@ -13,5 +13,13 @@ unicode-segmentation.workspace = true
 umark-document.workspace = true
 umark-theme.workspace = true
 
+[dev-dependencies]
+criterion.workspace = true
+umark-test-support.workspace = true
+
+[[bench]]
+name = "source_editor_performance"
+harness = false
+
 [lints]
 workspace = true

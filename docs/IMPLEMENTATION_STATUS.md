@@ -2,11 +2,24 @@
 
 ## Current milestone
 
-M0 — Step 13D: Finder Markdown Quick Look Extension — **implemented with the
-documented local-image placeholder policy; independent local commit is this
-change**
+M0 — Step 14A: reproducible performance baseline — **implemented as an
+independent local candidate with 72 locked/offline Criterion benchmarks**
 
 ## Outcome
+
+> **Step 14A adds Criterion 0.8.2 as development-only infrastructure across
+> seven existing crates, deterministic runtime performance fixtures, isolated
+> immutable result directories, comparison tooling, and opt-in per-owner
+> diagnostics. The accepted current-machine baseline covers 72 scenarios on
+> Apple M4 Pro. Its measured top path is 10 MiB Tree-sitter highlighting at
+> about 21 seconds, followed by giant-table and heading-heavy Comrak parsing;
+> UTF-8/UTF-16 conversion is not a bottleneck. Timing is machine-specific and
+> no production dependency edge, parser, renderer, FFI, Quick Look policy,
+> or user file is changed by the harness.**
+
+The exact baseline, fixture mapping, confidence bounds, and top-five ranking
+are recorded in `docs/PERFORMANCE_BASELINE.md`. Step 14A's complete gate and
+commit are recorded in `docs/STEP_14A_HANDOFF.md`.
 
 > **Step 13D adds an arm64/macOS-14 data-based Preview Extension and an ad-hoc
 > signed Development Host for Markdown-specific Finder registration. Finder
