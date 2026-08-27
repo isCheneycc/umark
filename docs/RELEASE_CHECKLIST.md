@@ -38,8 +38,10 @@
       startup verification and the other 149 remain Pending.
 - [x] Manual startup testing is bound to the exact Hosted DMG executable UUID
       and SHA-256, rather than version and Build alone.
-- [ ] Hosted RC2 contains a private source-located dSYM with an App-matching
+- [x] Hosted RC2 contains a private source-located dSYM with an App-matching
       UUID; the dSYM is absent from the DMG and public Release asset list.
+- [x] Exact Hosted RC2 starts with real and clean state through Terminal and
+      Finder, sustains a main window, exits normally, and creates no `.ips`.
 - [x] Current-machine and macOS 14 environments are recorded without serial
       number or an inferred macOS 14 runtime pass.
 

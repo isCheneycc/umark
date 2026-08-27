@@ -2,25 +2,30 @@
 
 ## Current milestone
 
-M0 — Step 16C-R startup identity correction and private RC2 preparation —
-**exact Hosted RC1 startup passed; 149 manual items remain Pending and macOS
+M0 — Step 16C-R startup identity correction and private RC2 verification —
+**exact Hosted RC2 startup passed; 149 manual items remain Pending and macOS
 14 runtime is Blocked**
 
 ## Outcome
 
 > **Step 16C-R proves the startup abort report came from a same-version local
 > staging App rather than Hosted RC1 by comparing Mach-O UUIDs. Exact Hosted
-> RC1 then passes Finder, direct, real-state, clean-state, and normal-exit
+> RC2 then passes Finder, direct, real-state, clean-state, and normal-exit
 > checks. Manual remains Pending with item 8 Passed and exactly 149 Pending,
 > zero Failed, and zero Not Applicable items. Release infrastructure now binds
 > a manually tested App to the Hosted DMG by UUID and executable SHA-256 and
 > emits a verified private dSYM without changing product startup code. No
 > Apple Silicon macOS 14.x runtime was available, so compatibility remains
-> Blocked rather than inferred from
-> minos 14.0. A reusable checker enforces ordered IDs 1–150 and legal statuses.
+> Blocked rather than inferred from minos 14.0. A reusable checker enforces
+> ordered IDs 1–150 and legal statuses.
 > Known release blocks distinguish unexecuted manual work from expected v0.1
 > constraints. No Tag, Release, publish=true dispatch, Developer ID,
 > notarization, product feature, or real user Workspace was changed.**
+
+Hosted CI `33046106891` and build-only Release run `33047941779` passed for
+corrective commit `46ae7656cb1b8d76db266c975a84fba03a592bcf`. RC2 is Build 60 with DMG
+SHA-256 `6f4401f88a41f07ca6cf79be15159c68e0cbf0975a8adfa9876e17cace7bdde8`
+and matching App/dSYM UUID `7C945026-5A0F-35E2-8853-0F5A25D9B9F9`.
 
 The investigation, manual matrix, known issues, and handoff are recorded in
 `docs/BLOCKED_16_STARTUP.md`, `docs/STEP_16_MANUAL_QA.md`,

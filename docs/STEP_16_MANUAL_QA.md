@@ -1,4 +1,4 @@
-# Umark 0.1.0 RC1 Manual QA
+# Umark 0.1.0 RC2 Manual QA
 
 ## Gate status
 
@@ -15,7 +15,7 @@ macOS 14 runtime = Blocked
 
 This document is the publication-blocking manual gate. Each item may use only
 `Pending`, `Passed`, `Failed`, or `Not Applicable`. Codex prepared the matrix
-and has now executed only the exact Hosted RC1 startup check recorded below.
+and has now executed only the exact Hosted RC2 startup check recorded below.
 A person must record evidence for every remaining item after testing the
 private Hosted candidate.
 
@@ -23,11 +23,12 @@ private Hosted candidate.
 
 | Field | Value |
 |---|---|
-| Hosted Release run | `33035674685` (`workflow_dispatch`, `publish=false`) |
-| Hosted source commit | `f5abc789482457497fa2717a241c080b91442475` |
+| Hosted Release run | `33047941779` (`workflow_dispatch`, `publish=false`) |
+| Hosted source commit | `46ae7656cb1b8d76db266c975a84fba03a592bcf` |
 | Artifact | `Umark-v0.1.0-arm64-unnotarized` |
-| DMG SHA-256 | `5c9d2ac3e60f8c0340686017100bc1ac311e25fd1391fe868ca942d89eb93aba` |
-| App build | `57` |
+| DMG SHA-256 | `6f4401f88a41f07ca6cf79be15159c68e0cbf0975a8adfa9876e17cace7bdde8` |
+| App build | `60` |
+| App / private dSYM UUID | `7C945026-5A0F-35E2-8853-0F5A25D9B9F9` |
 | Products | App and Quick Look Extension: arm64, minos 14.0 |
 | Signing | ad-hoc; unnotarized |
 | QA Workspace | `target/release-candidate/qa-workspace/` or a disposable copy |
@@ -45,9 +46,9 @@ an unsigned executable, or the Quick Look Development Host.
 | Apple Silicon | Apple M4 Pro |
 | RAM | 24 GB |
 | macOS | 26.6.2 (`25G83`) |
-| Candidate | Hosted RC1 Artifact above |
-| DMG SHA-256 | `5c9d2ac3e60f8c0340686017100bc1ac311e25fd1391fe868ca942d89eb93aba` |
-| App build | 57 |
+| Candidate | Hosted RC2 Artifact above |
+| DMG SHA-256 | `6f4401f88a41f07ca6cf79be15159c68e0cbf0975a8adfa9876e17cace7bdde8` |
+| App build | 60 |
 | Preparation date | 2026-08-27 |
 | Manual execution | Item 8 only; all other items Pending |
 
@@ -58,7 +59,7 @@ No device serial number is recorded.
 | Field | Value |
 |---|---|
 | Required runtime | Apple Silicon macOS 14.x, physical or supported VM |
-| Candidate | Hosted RC1 Artifact above |
+| Candidate | Hosted RC2 Artifact above |
 | Status | `macOS 14 runtime = Blocked` |
 | Manual execution | Pending |
 
@@ -70,14 +71,14 @@ environment remains Blocked.
 
 | ID | Check | Status | Notes |
 |---:|---|---|---|
-| 1 | Download/copy Hosted RC1 DMG | Pending | |
+| 1 | Download/copy Hosted RC2 DMG | Pending | |
 | 2 | Verify SHA-256 | Pending | |
 | 3 | Mount DMG | Pending | |
 | 4 | Drag into Applications | Pending | |
 | 5 | Confirm quarantine | Pending | |
 | 6 | First double-click is blocked by Gatekeeper | Pending | |
 | 7 | Use Control-click → Open or System Settings “Open Anyway” | Pending | |
-| 8 | App starts normally | Passed | Exact Hosted RC1 DMG App, UUID `616B6426-1960-35BA-A856-BD6D917405F6`: Finder double-click and direct launch both showed the main window; real and isolated support both remained running; normal Cmd-Q exited 0. |
+| 8 | App starts normally | Passed | Exact Hosted RC2 DMG App, UUID `7C945026-5A0F-35E2-8853-0F5A25D9B9F9`: Finder double-click and direct launch both showed the main window; real state ran 51 seconds, isolated state 27 seconds, and Finder-only launch 43 seconds; normal Cmd-Q exited cleanly and no new `.ips` was generated. |
 | 9 | Normal user path does not use `xattr -d` | Pending | |
 | 10 | App icon is correct | Pending | |
 | 11 | Dock icon is correct | Pending | |

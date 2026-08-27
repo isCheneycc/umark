@@ -99,3 +99,18 @@ state trigger. Recovery contents were not emitted.
 
 The original local S2 evidence remains retained for future reproduction. It is
 not evidence that Hosted RC1 or RC2 has the same failure.
+
+## RC2 confirmation
+
+Hosted RC2 was built from corrective commit
+`46ae7656cb1b8d76db266c975a84fba03a592bcf` by Release run `33047941779`
+with `publish=false`. Its DMG SHA-256 is
+`6f4401f88a41f07ca6cf79be15159c68e0cbf0975a8adfa9876e17cace7bdde8`,
+Build is `60`, and App/dSYM UUID is
+`7C945026-5A0F-35E2-8853-0F5A25D9B9F9`.
+
+The exact RC2 passed real-state and clean-state direct launches, Finder
+double-click from the read-only DMG, sustained main-window checks, and normal
+Cmd-Q. Both direct launches exited 0, the Finder process exited, and no new
+`Umark*.ips` was generated. The publish Job was skipped; no Tag or GitHub
+Release was created.
