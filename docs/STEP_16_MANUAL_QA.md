@@ -6,8 +6,8 @@
 Automated = Passed
 Manual = Pending
 Manual QA total = 150
-Pending = 150
-Passed = 0
+Pending = 149
+Passed = 1
 Failed = 0
 Not Applicable = 0
 macOS 14 runtime = Blocked
@@ -15,8 +15,9 @@ macOS 14 runtime = Blocked
 
 This document is the publication-blocking manual gate. Each item may use only
 `Pending`, `Passed`, `Failed`, or `Not Applicable`. Codex prepared the matrix
-but performed none of the manual checks. A person must record evidence in the
-Notes column after testing the private Hosted RC1 DMG.
+and has now executed only the exact Hosted RC1 startup check recorded below.
+A person must record evidence for every remaining item after testing the
+private Hosted candidate.
 
 ## Candidate authority
 
@@ -36,7 +37,7 @@ an unsigned executable, or the Quick Look Development Host.
 
 ## Environments
 
-### Environment A — available, execution Pending
+### Environment A — startup check executed; remaining execution Pending
 
 | Field | Value |
 |---|---|
@@ -48,7 +49,7 @@ an unsigned executable, or the Quick Look Development Host.
 | DMG SHA-256 | `5c9d2ac3e60f8c0340686017100bc1ac311e25fd1391fe868ca942d89eb93aba` |
 | App build | 57 |
 | Preparation date | 2026-08-27 |
-| Manual execution | Pending |
+| Manual execution | Item 8 only; all other items Pending |
 
 No device serial number is recorded.
 
@@ -76,7 +77,7 @@ environment remains Blocked.
 | 5 | Confirm quarantine | Pending | |
 | 6 | First double-click is blocked by Gatekeeper | Pending | |
 | 7 | Use Control-click → Open or System Settings “Open Anyway” | Pending | |
-| 8 | App starts normally | Pending | |
+| 8 | App starts normally | Passed | Exact Hosted RC1 DMG App, UUID `616B6426-1960-35BA-A856-BD6D917405F6`: Finder double-click and direct launch both showed the main window; real and isolated support both remained running; normal Cmd-Q exited 0. |
 | 9 | Normal user path does not use `xattr -d` | Pending | |
 | 10 | App icon is correct | Pending | |
 | 11 | Dock icon is correct | Pending | |

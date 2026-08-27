@@ -42,6 +42,12 @@ The release candidate must remain:
 - bound to the current commit through its JSON manifest; and
 - accompanied by the fixed SHA-256 file and explicit release notes.
 
+The private build Artifact also includes `Umark.app.dSYM`, whose arm64 UUID
+and source line tables are verified against the App executable. It is an
+investigation artifact only: it is not inside the DMG and is not passed to
+`gh release create`. The public/update contract remains the exact three
+DMG/SHA/JSON assets.
+
 The workflow has no Developer ID identity, certificate secret, Apple
 developer secret, hardened-runtime step, notarization, or stapling. The only
 token used by the optional publication step is GitHub's scoped repository

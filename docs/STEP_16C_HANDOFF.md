@@ -44,14 +44,15 @@ unnotarized. Strict nested codesign verification passed.
 - Automated = Passed.
 - Manual = Pending.
 - Manual QA total = 150.
-- Pending = 150; Passed = 0; Failed = 0; Not Applicable = 0.
+- Pending = 149; Passed = 1; Failed = 0; Not Applicable = 0. Item 8 alone was
+  executed against the exact Hosted RC1 during Step 16C-R.
 - Environment A is documented but unexecuted: Mac16,7, Apple M4 Pro, 24 GB,
   macOS 26.6.2 (`25G83`), preparation date 2026-08-27.
 - Environment B is unavailable: `macOS 14 runtime = Blocked`.
 - The authoritative matrix is `docs/STEP_16_MANUAL_QA.md` and uses only the
   Hosted RC1 DMG with the ignored QA Workspace or a disposable copy.
-- `scripts/check-manual-qa.sh --expect-all-pending` verifies exact ordered IDs
-  1–150, allowed statuses, and the initial 150-Pending state;
+- `scripts/check-manual-qa.sh --expect-startup-passed` verifies exact ordered
+  IDs 1–150, allowed statuses, and only item 8 Passed;
   `scripts/test-manual-qa.sh` covers malformed and later-progress states.
 
 Known release blocks and expected product constraints are recorded in

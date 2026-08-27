@@ -34,7 +34,12 @@
 - [x] RC QA Workspace is dynamically generated below ignored `target` with 14
       documents, image types, Source fallback, and an exact 10 MiB fixture.
 - [x] The final manual gate contains exact ordered items 1–150 with only the
-      four permitted statuses; its initial state validates as 150 Pending.
+      four permitted statuses; item 8 alone is Passed after exact Hosted RC1
+      startup verification and the other 149 remain Pending.
+- [x] Manual startup testing is bound to the exact Hosted DMG executable UUID
+      and SHA-256, rather than version and Build alone.
+- [ ] Hosted RC2 contains a private source-located dSYM with an App-matching
+      UUID; the dSYM is absent from the DMG and public Release asset list.
 - [x] Current-machine and macOS 14 environments are recorded without serial
       number or an inferred macOS 14 runtime pass.
 
@@ -49,9 +54,9 @@
 - [ ] Complete all 150 Step 16 manual QA items with no Failed status.
 - [ ] Explicitly approve public GitHub Release creation.
 
-Current manual state: `Automated = Passed`, `Manual = Pending`, 150 of 150
-items Pending, and `macOS 14 runtime = Blocked`. This is an intentional stop
-condition, not a release approval.
+Current manual state: `Automated = Passed`, `Manual = Pending`, item 8 Passed,
+149 of 150 items Pending, and `macOS 14 runtime = Blocked`. This is an
+intentional stop condition, not a release approval.
 
 Step 15 does not perform any unchecked item. Notarization, Developer ID,
 stapling, automatic install/restart, and public release publication are

@@ -103,6 +103,7 @@ jobs:
           if-no-files-found: error
           retention-days: 30
           path: |
+            target/distribution/Umark.app.dSYM
             target/distribution/Umark-v0.1.0-arm64-unnotarized.dmg
             target/distribution/Umark-v0.1.0-arm64-unnotarized.dmg.sha256
             target/distribution/Umark-v0.1.0-arm64-unnotarized.json

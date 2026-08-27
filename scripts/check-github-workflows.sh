@@ -91,6 +91,12 @@ require(re.search(r"(?m)^\s*git\s+(tag|push)\b", combined) is None,
         "workflows must not create or push tags")
 require("unnotarized.dmg" in combined and "unnotarized.json" in combined,
         "unnotarized release artifacts are incomplete")
+require("./scripts/test-startup-test-identity.sh" in ci,
+        "CI must reject a substituted manual startup test App")
+require(ci.count("target/distribution/Umark.app.dSYM") == 1,
+        "CI must upload one private Umark App dSYM")
+require(release.count("target/distribution/Umark.app.dSYM") == 1,
+        "release build must upload one private Umark App dSYM")
 
 require("  validate-build:\n" in release,
         "release build-only job is missing")
@@ -104,10 +110,15 @@ require(re.search(r"(?ms)^  publish:\n    if: github\.event_name == 'workflow_di
 build_job, publish_job = release.split("\n  publish:\n", 1)
 require("gh release create" not in build_job,
         "tag/build-only job must never call the GitHub Release create API")
+require("target/distribution/Umark.app.dSYM" in build_job,
+        "release build-only artifact must contain the private dSYM")
 require(publish_job.count("gh release create") == 1,
         "publish job must contain exactly one Release creation call")
 require("--clobber" not in publish_job,
         "publish job must not overwrite Release assets")
+release_create = publish_job.split("gh release create", 1)[1]
+require("Umark.app.dSYM" not in release_create,
+        "the private dSYM must never be a public GitHub Release asset")
 require("github.event_name == 'push'" not in publish_job,
         "tag push must not enable publication")
 require("validate-release-publication.sh" in build_job and

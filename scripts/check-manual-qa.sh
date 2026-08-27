@@ -4,12 +4,12 @@ set -euo pipefail
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="$(cd "${script_dir}/.." && pwd)"
 qa_document="${repo_root}/docs/STEP_16_MANUAL_QA.md"
-expect_all_pending=false
+expect_startup_passed=false
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --expect-all-pending)
-      expect_all_pending=true
+    --expect-startup-passed)
+      expect_startup_passed=true
       shift
       ;;
     --document)
@@ -17,7 +17,7 @@ while [[ $# -gt 0 ]]; do
       shift 2
       ;;
     *)
-      echo "usage: $0 [--expect-all-pending] [--document PATH]" >&2
+      echo "usage: $0 [--expect-startup-passed] [--document PATH]" >&2
       exit 2
       ;;
   esac
@@ -28,13 +28,13 @@ if [[ ! -f "${qa_document}" ]]; then
   exit 1
 fi
 
-/usr/bin/python3 - "${qa_document}" "${expect_all_pending}" <<'PY'
+/usr/bin/python3 - "${qa_document}" "${expect_startup_passed}" <<'PY'
 import pathlib
 import re
 import sys
 
 path = pathlib.Path(sys.argv[1])
-expect_all_pending = sys.argv[2] == "true"
+expect_startup_passed = sys.argv[2] == "true"
 text = path.read_text(encoding="utf-8")
 
 if "Automated = Passed" not in text or "Manual = Pending" not in text:
@@ -71,11 +71,21 @@ if ids != expected_ids:
 counts = {status: 0 for status in allowed}
 for _, status in rows:
     counts[status] += 1
-if expect_all_pending and counts["Pending"] != 150:
-    raise SystemExit(
-        "initial manual QA gate must have 150 Pending items; "
-        f"observed={counts['Pending']}"
-    )
+if expect_startup_passed:
+    status_by_id = dict(rows)
+    expected_counts = {
+        "Pending": 149,
+        "Passed": 1,
+        "Failed": 0,
+        "Not Applicable": 0,
+    }
+    if counts != expected_counts or status_by_id[8] != "Passed" or any(
+        status != "Pending" for item_id, status in rows if item_id != 8
+    ):
+        raise SystemExit(
+            "startup investigation baseline must have only item 8 Passed; "
+            f"observed={counts}"
+        )
 
 print(
     "UmarkManualQAF1 "

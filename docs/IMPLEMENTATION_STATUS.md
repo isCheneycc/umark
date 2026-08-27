@@ -2,24 +2,29 @@
 
 ## Current milestone
 
-M0 — Step 16C manual acceptance boundary — **automated RC1 gates passed;
-150 manual items remain Pending and macOS 14 runtime is Blocked**
+M0 — Step 16C-R startup identity correction and private RC2 preparation —
+**exact Hosted RC1 startup passed; 149 manual items remain Pending and macOS
+14 runtime is Blocked**
 
 ## Outcome
 
-> **Step 16C freezes the private Hosted RC1 identity into a 150-item manual QA
-> matrix. Automated is Passed; Manual is Pending with exactly 150 Pending,
-> zero Passed, zero Failed, and zero Not Applicable items. Environment A is
-> documented without claiming execution. No Apple Silicon macOS 14.x runtime
-> was available, so compatibility remains Blocked rather than inferred from
+> **Step 16C-R proves the startup abort report came from a same-version local
+> staging App rather than Hosted RC1 by comparing Mach-O UUIDs. Exact Hosted
+> RC1 then passes Finder, direct, real-state, clean-state, and normal-exit
+> checks. Manual remains Pending with item 8 Passed and exactly 149 Pending,
+> zero Failed, and zero Not Applicable items. Release infrastructure now binds
+> a manually tested App to the Hosted DMG by UUID and executable SHA-256 and
+> emits a verified private dSYM without changing product startup code. No
+> Apple Silicon macOS 14.x runtime was available, so compatibility remains
+> Blocked rather than inferred from
 > minos 14.0. A reusable checker enforces ordered IDs 1–150 and legal statuses.
 > Known release blocks distinguish unexecuted manual work from expected v0.1
 > constraints. No Tag, Release, publish=true dispatch, Developer ID,
 > notarization, product feature, or real user Workspace was changed.**
 
-The manual matrix, known issues, and independent handoff are recorded in
-`docs/STEP_16_MANUAL_QA.md`, `docs/RC1_KNOWN_ISSUES.md`, and
-`docs/STEP_16C_HANDOFF.md`. Work stops here pending explicit human results.
+The investigation, manual matrix, known issues, and handoff are recorded in
+`docs/BLOCKED_16_STARTUP.md`, `docs/STEP_16_MANUAL_QA.md`,
+`docs/RC1_KNOWN_ISSUES.md`, and `docs/STEP_16C_R_HANDOFF.md`.
 
 > **Step 16B validates the private Hosted Umark 0.1.0 RC1 Artifact against its
 > exact source commit, checksum, manifest, Bundle identities, arm64/minos-14

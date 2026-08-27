@@ -14,6 +14,7 @@ cargo_target_dir="${repo_root}/target/app-rustup-${toolchain}"
 rust_binary="${cargo_target_dir}/${target_triple}/release/umark-app"
 distribution_dir="${repo_root}/target/distribution"
 app_bundle="${distribution_dir}/Umark.app"
+dsym_bundle="${distribution_dir}/Umark.app.dSYM"
 contents_dir="${app_bundle}/Contents"
 quicklook_products="${repo_root}/target/app-quicklook-products"
 quicklook_derived="${repo_root}/target/app-quicklook-derived"
@@ -24,7 +25,7 @@ notices_source="${repo_root}/THIRD_PARTY_NOTICES.md"
 entitlements_source="${repo_root}/macos/Config/UmarkQuickLook.entitlements"
 project="${repo_root}/macos/UmarkQuickLook.xcodeproj"
 
-for tool in git xcodebuild xcrun plutil iconutil xattr; do
+for tool in dsymutil dwarfdump git xcodebuild xcrun plutil iconutil strip xattr; do
   if ! command -v "${tool}" >/dev/null 2>&1; then
     echo "Umark App build requires ${tool}." >&2
     exit 1
@@ -99,7 +100,7 @@ export CARGO_TARGET_DIR="${cargo_target_dir}"
 RUSTC="${actual_rustc}" \
 RUSTC_WRAPPER="" \
 RUSTC_WORKSPACE_WRAPPER="" \
-RUSTFLAGS="--remap-path-prefix=${repo_root}=." \
+RUSTFLAGS="--remap-path-prefix=${repo_root}=. -C debuginfo=1 -C split-debuginfo=off -C strip=none -C save-temps" \
 "${rustup_binary}" run "${toolchain}" cargo build \
   --manifest-path "${repo_root}/Cargo.toml" \
   -p umark-app \
@@ -145,9 +146,30 @@ if [[ -e "${app_bundle}" ]]; then
   fi
   rm -r "${app_bundle}"
 fi
+if [[ -e "${dsym_bundle}" ]]; then
+  if [[ "${dsym_bundle}" != "${repo_root}/target/distribution/Umark.app.dSYM" ]]; then
+    echo "Refusing to replace unexpected dSYM path ${dsym_bundle}." >&2
+    exit 1
+  fi
+  rm -r "${dsym_bundle}"
+fi
 mkdir -p "${contents_dir}/MacOS" "${contents_dir}/Resources" "${contents_dir}/PlugIns"
 cp "${rust_binary}" "${contents_dir}/MacOS/Umark"
 chmod 755 "${contents_dir}/MacOS/Umark"
+if ! dsym_diagnostics="$(dsymutil "${contents_dir}/MacOS/Umark" -o "${dsym_bundle}" 2>&1)"; then
+  printf '%s\n' "${dsym_diagnostics}" >&2
+  echo "Umark dSYM generation failed." >&2
+  exit 1
+fi
+if [[ -n "${dsym_diagnostics}" ]]; then
+  printf '%s\n' "${dsym_diagnostics}" >&2
+  if grep -Fq 'warning:' <<<"${dsym_diagnostics}"; then
+    echo "Umark dSYM generation produced incomplete-symbol warnings." >&2
+    exit 1
+  fi
+fi
+strip -S "${contents_dir}/MacOS/Umark"
+"${script_dir}/verify-dsym.sh" "${contents_dir}/MacOS/Umark" "${dsym_bundle}" >&2
 cp "${icon_source}" "${contents_dir}/Resources/Umark.icns"
 cp "${notices_source}" "${contents_dir}/Resources/THIRD_PARTY_NOTICES.md"
 cp -R "${quicklook_extension}" "${contents_dir}/PlugIns/UmarkQuickLook.appex"

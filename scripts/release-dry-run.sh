@@ -48,6 +48,7 @@ make verify-app
 "${script_dir}/test-installation.sh"
 "${script_dir}/build-dmg.sh" --force
 make verify-dmg
+"${script_dir}/test-startup-test-identity.sh"
 "${script_dir}/quarantine-release-smoke.sh"
 
 checksum_path="${distribution_dir}/${artifact_name}.sha256"

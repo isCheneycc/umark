@@ -5,10 +5,10 @@
 - `macOS 14 runtime = Blocked`: no Apple Silicon macOS 14.x physical machine
   or supported VM was available. An arm64/minos-14 binary inspection does not
   replace runtime testing.
-- All 150 manual QA items are `Pending`. No visual, mouse, menu, Chinese IME,
-  candidate-window, Gatekeeper first-open, Finder Space, or subjective
-  performance item has been executed.
-- No manual item is `Failed`; the manual gate simply has not been run.
+- 149 manual QA items are `Pending`. Exact Hosted RC1 startup item 8 is
+  `Passed`; no other visual, mouse, menu, Chinese IME, Gatekeeper first-open,
+  Finder Space, or subjective performance item has been executed.
+- No manual item is `Failed`; the remaining manual gate has not been run.
 
 These blockers prohibit a `v0.1.0` Tag and public GitHub Release. They do not
 invalidate the completed automated RC1 gates.
@@ -44,3 +44,13 @@ The only RC1 authority is Hosted Release run `33035674685`, source commit
 `f5abc789482457497fa2717a241c080b91442475`, with DMG SHA-256
 `5c9d2ac3e60f8c0340686017100bc1ac311e25fd1391fe868ca942d89eb93aba`.
 No Tag, GitHub Release, Developer ID signature, or notarization was created.
+
+## Corrected startup report identity
+
+The reported startup `.ips` has executable UUID
+`F4149A49-93C5-35A3-BD33-85E61F70A391`, matching the local staging App. The
+exact Hosted RC1 executable UUID is
+`616B6426-1960-35BA-A856-BD6D917405F6`. After correcting the test object, the
+Hosted RC1 App starts from Finder and directly with both real and isolated
+Application Support, then exits normally. `docs/BLOCKED_16_STARTUP.md`
+contains the retained-evidence classification and corrective identity gate.

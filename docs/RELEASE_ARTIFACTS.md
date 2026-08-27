@@ -2,11 +2,12 @@
 
 ## Local 0.1.0 candidate
 
-Step 15C produces four ignored local artifacts:
+The current release build produces five ignored local artifacts:
 
 | Artifact | Purpose |
 |---|---|
 | `target/distribution/Umark.app` | Ad-hoc-signed production App Bundle |
+| `target/distribution/Umark.app.dSYM` | Private source-located symbols with the App executable UUID |
 | `target/distribution/Umark-v0.1.0-arm64-unnotarized.dmg` | Read-only HFS+ installation image |
 | `target/distribution/Umark-v0.1.0-arm64-unnotarized.dmg.sha256` | Fixed-basename SHA-256 record |
 | `target/distribution/Umark-v0.1.0-arm64-unnotarized.json` | Machine-readable build identity |
@@ -33,6 +34,12 @@ intentionally changes both the build number/commit identity and the DMG hash.
 
 These are local candidate artifacts only. Step 15C does not create a Git tag,
 upload a Workflow Artifact, publish a GitHub Release, notarize, or staple.
+
+Hosted CI and build-only Release runs upload the dSYM in their private
+Workflow Artifact. `scripts/verify-dsym.sh` requires matching arm64 UUIDs and
+usable line tables. The DMG root still contains only `Umark.app` and the
+Applications link, and public release/update selection remains exactly the
+DMG, SHA, and JSON files.
 
 ## Update checker contract
 

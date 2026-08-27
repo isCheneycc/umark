@@ -10,6 +10,7 @@ base="Umark-v${version}-arm64-unnotarized"
 dmg_path="${candidate_dir}/${base}.dmg"
 checksum_path="${dmg_path}.sha256"
 manifest_path="${candidate_dir}/${base}.json"
+dsym_bundle="${candidate_dir}/Umark.app.dSYM"
 diagnostics_dir="${candidate_dir}/verification"
 
 if [[ ! "${expected_commit}" =~ ^[0-9a-f]{40}$ ]] || \
@@ -29,6 +30,10 @@ for artifact in "${dmg_path}" "${checksum_path}" "${manifest_path}"; do
     exit 1
   fi
 done
+if [[ ! -d "${dsym_bundle}" ]]; then
+  echo "Umark RC verification is missing ${dsym_bundle}." >&2
+  exit 1
+fi
 mkdir -p "${diagnostics_dir}"
 
 sha256="$(shasum -a 256 "${dmg_path}" | awk '{print $1}')"
@@ -162,6 +167,8 @@ if find "${mountpoint}" \( -name '*.rs' -o -name '*.swift' -o -name Cargo.toml \
   exit 1
 fi
 app_binary="${app}/Contents/MacOS/Umark"
+"${script_dir}/verify-dsym.sh" "${app_binary}" "${dsym_bundle}" >&2
+app_uuid="$(dwarfdump --uuid "${app_binary}" | awk '$3 == "(arm64)" { print toupper($2) }')"
 if ! grep -aFq 'https://api.github.com/repos/isCheneycc/umark/releases/latest' "${app_binary}" || \
    grep -aFq 'Update Checker Fixtures' "${app_binary}"; then
   echo "Umark RC updater is not the production-only fixed endpoint build." >&2
@@ -182,4 +189,4 @@ rmdir "${mountpoint}"
 trap - EXIT
 
 printf '%s\n' \
-  "UmarkRCVerifyF1 commit=${expected_commit} sha256=${sha256} app=arm64/minos14.0 extension=arm64/minos14.0 signature=adhoc notarized=false uti=net.daringfireball.markdown entitlements=minimal root=exact updater=production"
+  "UmarkRCVerifyF1 commit=${expected_commit} sha256=${sha256} uuid=${app_uuid} app=arm64/minos14.0 extension=arm64/minos14.0 signature=adhoc notarized=false uti=net.daringfireball.markdown entitlements=minimal root=exact updater=production dsym=private-matched"

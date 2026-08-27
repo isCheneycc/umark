@@ -91,6 +91,7 @@ jobs:
           make verify-app
           make dmg
           make verify-dmg
+          ./scripts/test-startup-test-identity.sh
           ./scripts/quarantine-release-smoke.sh
 
       - name: Upload unnotarized release candidate
@@ -100,6 +101,7 @@ jobs:
           if-no-files-found: error
           retention-days: 14
           path: |
+            target/distribution/Umark.app.dSYM
             target/distribution/Umark-v0.1.0-arm64-unnotarized.dmg
             target/distribution/Umark-v0.1.0-arm64-unnotarized.dmg.sha256
             target/distribution/Umark-v0.1.0-arm64-unnotarized.json

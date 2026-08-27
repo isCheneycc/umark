@@ -22,9 +22,9 @@ expect_rejected() {
   fi
 }
 
-good_result="$("${script_dir}/check-manual-qa.sh" --expect-all-pending)"
+good_result="$("${script_dir}/check-manual-qa.sh" --expect-startup-passed)"
 if [[ "${good_result}" != \
-      'UmarkManualQAF1 total=150 pending=150 passed=0 failed=0 notApplicable=0' ]]; then
+      'UmarkManualQAF1 total=150 pending=149 passed=1 failed=0 notApplicable=0' ]]; then
   echo "Umark manual QA success result changed: ${good_result}" >&2
   exit 1
 fi
@@ -43,7 +43,7 @@ non_pending_fixture="${fixture_root}/non-pending.md"
 cp "${source_document}" "${non_pending_fixture}"
 perl -0pi -e 's/\| Pending \| \|/| Passed | |/' "${non_pending_fixture}"
 "${script_dir}/check-manual-qa.sh" --document "${non_pending_fixture}" >/dev/null
-expect_rejected "${non_pending_fixture}" --expect-all-pending
+expect_rejected "${non_pending_fixture}" --expect-startup-passed
 
 printf '%s\n' \
-  'UmarkManualQATestsF1 exactItems=150 initialPending=150 duplicate=rejected invalidStatus=rejected laterProgress=allowed'
+  'UmarkManualQATestsF1 exactItems=150 startupPassed=8 otherPending=149 duplicate=rejected invalidStatus=rejected laterProgress=allowed'

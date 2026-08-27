@@ -17,10 +17,12 @@ not use a third-party Rust setup Action.
 Only GitHub's official Actions are used. Each invocation is pinned to a full
 commit SHA with its stable release tag on the same line:
 
-- `actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd`
-  (`v6.0.2`);
+- `actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1`
+  (`v7.0.1`);
 - `actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a`
-  (`v7.0.1`).
+  (`v7.0.1`); and
+- `actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c`
+  (`v8.0.1`).
 
 These selected stable releases use Node 24. The SHA values were resolved from
 the official repositories, not copied from a third-party workflow.
@@ -44,8 +46,9 @@ dispatch with `contents: read`. It verifies:
 5. FFI, QLPayload, QLCore, and Quick Look Extension gates;
 6. final App assembly, ad-hoc signing, strict verification, DMG creation,
    checksum/manifest verification, and quarantine smoke; and
-7. upload of only the DMG, SHA-256 file, and JSON manifest as a private
-   Workflow Artifact.
+7. upload of the DMG, SHA-256 file, JSON manifest, and UUID-matched dSYM as a
+   private Workflow Artifact. The dSYM is excluded from the DMG and public
+   Release asset list.
 
 Ordinary CI does not run the complete Step 14 soak. The current-machine P1
 performance gate and quick deterministic soak remain explicit final local

@@ -12,10 +12,14 @@ commit count; no Build number is hand-written.
 ## Stage one: private candidate construction
 
 A push of an existing `v*` Tag triggers validation, complete release dry run,
-App/DMG/SHA/manifest construction, and a private Workflow Artifact upload.
-The same build-only path is available through manual dispatch with
+App/DMG/SHA/manifest construction, a UUID-matched private dSYM, and a private
+Workflow Artifact upload. The same build-only path is available through manual
+dispatch with
 `publish=false`, including from `main`. Stage one has `contents: read` and
 never calls a GitHub Release API.
+
+The dSYM stays private: it is neither packaged into the DMG nor included in
+the three public Release assets.
 
 A successful Tag build is evidence about that Tag Artifact only. It does not
 publish, create or move a Tag, create a Release, notarize, use Developer ID,

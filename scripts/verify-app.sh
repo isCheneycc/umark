@@ -7,6 +7,7 @@ app_bundle="${1:-${repo_root}/target/distribution/Umark.app}"
 expected_app="${repo_root}/target/distribution/Umark.app"
 extension="${app_bundle}/Contents/PlugIns/UmarkQuickLook.appex"
 diagnostics_dir="${repo_root}/target/distribution/verification"
+dsym_bundle="${repo_root}/target/distribution/Umark.app.dSYM"
 
 for tool in codesign plutil spctl ditto xattr; do
   if ! command -v "${tool}" >/dev/null 2>&1; then
@@ -20,6 +21,8 @@ if [[ "${app_bundle}" != "${expected_app}" || ! -d "${extension}" ]]; then
 fi
 mkdir -p "${diagnostics_dir}"
 "${script_dir}/inspect-app.sh" "${app_bundle}" >&2
+"${script_dir}/verify-dsym.sh" \
+  "${app_bundle}/Contents/MacOS/Umark" "${dsym_bundle}" >&2
 
 codesign --verify --deep --strict --verbose=4 "${app_bundle}" \
   >"${diagnostics_dir}/codesign-verify.out" \
