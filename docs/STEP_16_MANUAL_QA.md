@@ -1,0 +1,292 @@
+# Umark 0.1.0 RC1 Manual QA
+
+## Gate status
+
+```text
+Automated = Passed
+Manual = Pending
+Manual QA total = 150
+Pending = 150
+Passed = 0
+Failed = 0
+Not Applicable = 0
+macOS 14 runtime = Blocked
+```
+
+This document is the publication-blocking manual gate. Each item may use only
+`Pending`, `Passed`, `Failed`, or `Not Applicable`. Codex prepared the matrix
+but performed none of the manual checks. A person must record evidence in the
+Notes column after testing the private Hosted RC1 DMG.
+
+## Candidate authority
+
+| Field | Value |
+|---|---|
+| Hosted Release run | `33035674685` (`workflow_dispatch`, `publish=false`) |
+| Hosted source commit | `f5abc789482457497fa2717a241c080b91442475` |
+| Artifact | `Umark-v0.1.0-arm64-unnotarized` |
+| DMG SHA-256 | `5c9d2ac3e60f8c0340686017100bc1ac311e25fd1391fe868ca942d89eb93aba` |
+| App build | `57` |
+| Products | App and Quick Look Extension: arm64, minos 14.0 |
+| Signing | ad-hoc; unnotarized |
+| QA Workspace | `target/release-candidate/qa-workspace/` or a disposable copy |
+
+Do not substitute `cargo run`, `target/distribution/Umark.app`, a Debug build,
+an unsigned executable, or the Quick Look Development Host.
+
+## Environments
+
+### Environment A — available, execution Pending
+
+| Field | Value |
+|---|---|
+| Mac model | `Mac16,7` |
+| Apple Silicon | Apple M4 Pro |
+| RAM | 24 GB |
+| macOS | 26.6.2 (`25G83`) |
+| Candidate | Hosted RC1 Artifact above |
+| DMG SHA-256 | `5c9d2ac3e60f8c0340686017100bc1ac311e25fd1391fe868ca942d89eb93aba` |
+| App build | 57 |
+| Preparation date | 2026-08-27 |
+| Manual execution | Pending |
+
+No device serial number is recorded.
+
+### Environment B — unavailable
+
+| Field | Value |
+|---|---|
+| Required runtime | Apple Silicon macOS 14.x, physical or supported VM |
+| Candidate | Hosted RC1 Artifact above |
+| Status | `macOS 14 runtime = Blocked` |
+| Manual execution | Pending |
+
+An arm64 binary with `LC_BUILD_VERSION minos 14.0` is not evidence of real
+macOS 14 compatibility. Do not create a Tag or public Release while this
+environment remains Blocked.
+
+## Installation and first open
+
+| ID | Check | Status | Notes |
+|---:|---|---|---|
+| 1 | Download/copy Hosted RC1 DMG | Pending | |
+| 2 | Verify SHA-256 | Pending | |
+| 3 | Mount DMG | Pending | |
+| 4 | Drag into Applications | Pending | |
+| 5 | Confirm quarantine | Pending | |
+| 6 | First double-click is blocked by Gatekeeper | Pending | |
+| 7 | Use Control-click → Open or System Settings “Open Anyway” | Pending | |
+| 8 | App starts normally | Pending | |
+| 9 | Normal user path does not use `xattr -d` | Pending | |
+| 10 | App icon is correct | Pending | |
+| 11 | Dock icon is correct | Pending | |
+| 12 | About shows 0.1.0 and the correct Build | Pending | |
+
+## Window and visual quality
+
+| ID | Check | Status | Notes |
+|---:|---|---|---|
+| 13 | Traffic Lights | Pending | |
+| 14 | Window Drag | Pending | |
+| 15 | Resize | Pending | |
+| 16 | Minimum window | Pending | |
+| 17 | Left Sidebar | Pending | |
+| 18 | Right Outline | Pending | |
+| 19 | Sidebar divider | Pending | |
+| 20 | Light Theme | Pending | |
+| 21 | Catppuccin Macchiato | Pending | |
+| 22 | Theme switching has no obvious flash | Pending | |
+| 23 | Settings | Pending | |
+| 24 | Update Dialog | Pending | |
+| 25 | No excessive borders, cards, or heavy shadows | Pending | |
+| 26 | Narrow window has no overlap or negative width | Pending | |
+
+## Files and Workspace
+
+| ID | Check | Status | Notes |
+|---:|---|---|---|
+| 27 | Open File | Pending | |
+| 28 | Open Folder | Pending | |
+| 29 | Finder Drop | Pending | |
+| 30 | Loose File | Pending | |
+| 31 | File tree | Pending | |
+| 32 | `.gitignore` | Pending | |
+| 33 | Multiple Tabs | Pending | |
+| 34 | Tab deduplication | Pending | |
+| 35 | Close / Close Others / Close Right | Pending | |
+| 36 | Rename | Pending | |
+| 37 | Move | Pending | |
+| 38 | Trash | Pending | |
+| 39 | Reveal in Finder | Pending | |
+| 40 | Relative Markdown Link | Pending | |
+
+## Rich Editor
+
+| ID | Check | Status | Notes |
+|---:|---|---|---|
+| 41 | Paragraph | Pending | |
+| 42 | Typing `## ` becomes H2 | Pending | |
+| 43 | One Undo restores `##` | Pending | |
+| 44 | Heading Enter | Pending | |
+| 45 | Heading Backspace | Pending | |
+| 46 | Bold | Pending | |
+| 47 | Italic | Pending | |
+| 48 | Strike | Pending | |
+| 49 | Inline Code | Pending | |
+| 50 | Link | Pending | |
+| 51 | Bullet List | Pending | |
+| 52 | Ordered List | Pending | |
+| 53 | Task List | Pending | |
+| 54 | Quote | Pending | |
+| 55 | Code Fence | Pending | |
+| 56 | Table fallback | Pending | |
+| 57 | Raw HTML inert | Pending | |
+| 58 | Mermaid fallback | Pending | |
+| 59 | CRLF fidelity | Pending | |
+| 60 | Unicode/Emoji/Grapheme deletion | Pending | |
+
+## Chinese IME
+
+| ID | Check | Status | Notes |
+|---:|---|---|---|
+| 61 | Simplified Chinese Pinyin input | Pending | |
+| 62 | Space commit | Pending | |
+| 63 | Enter commit | Pending | |
+| 64 | Numeric candidate | Pending | |
+| 65 | Escape cancel | Pending | |
+| 66 | Selection replacement | Pending | |
+| 67 | Composition Undo is one transaction | Pending | |
+| 68 | Undo/Redo restores Selection | Pending | |
+| 69 | Candidate window on first line | Pending | |
+| 70 | Candidate window in middle of multiline text | Pending | |
+| 71 | Candidate window after moving the window | Pending | |
+| 72 | Candidate window after Resize | Pending | |
+| 73 | Candidate window after scrolling to the bottom | Pending | |
+
+## Preview, Split, and Outline
+
+| ID | Check | Status | Notes |
+|---:|---|---|---|
+| 74 | Edit | Pending | |
+| 75 | Preview | Pending | |
+| 76 | Split | Pending | |
+| 77 | Split divider | Pending | |
+| 78 | Mode switching preserves Selection | Pending | |
+| 79 | Preview preserves Scroll | Pending | |
+| 80 | Outline → Edit | Pending | |
+| 81 | Outline → Preview | Pending | |
+| 82 | Outline → Split | Pending | |
+| 83 | Current Heading highlight | Pending | |
+| 84 | Table styling | Pending | |
+| 85 | Code Block styling | Pending | |
+| 86 | Local image | Pending | |
+| 87 | Missing image placeholder | Pending | |
+| 88 | Remote image is not downloaded | Pending | |
+
+## Save and safety
+
+| ID | Check | Status | Notes |
+|---:|---|---|---|
+| 89 | Cmd+S | Pending | |
+| 90 | Save As | Pending | |
+| 91 | New input during save remains Dirty | Pending | |
+| 92 | Autosave 800 ms | Pending | |
+| 93 | Tab switch Autosave | Pending | |
+| 94 | Dirty Close → Save | Pending | |
+| 95 | Dirty Close → Don't Save | Pending | |
+| 96 | Dirty Close → Cancel | Pending | |
+| 97 | Dock Quit Dirty Guard | Pending | |
+| 98 | Cmd-Q Dirty Guard | Pending | |
+| 99 | Multiple Dirty Tabs | Pending | |
+| 100 | Save failure blocks exit | Pending | |
+| 101 | External clean reload | Pending | |
+| 102 | External dirty conflict | Pending | |
+| 103 | Keep Local | Pending | |
+| 104 | Reload from Disk | Pending | |
+| 105 | DeletedOnDisk | Pending | |
+| 106 | Recreate | Pending | |
+| 107 | Recovery after forced termination | Pending | |
+| 108 | Untitled Recovery | Pending | |
+
+## Attachments
+
+| ID | Check | Status | Notes |
+|---:|---|---|---|
+| 109 | Finder image drop | Pending | |
+| 110 | Clipboard bitmap | Pending | |
+| 111 | Clipboard file | Pending | |
+| 112 | Copy | Pending | |
+| 113 | Move | Pending | |
+| 114 | Reference | Pending | |
+| 115 | Untitled temporary attachment | Pending | |
+| 116 | First Save As migration | Pending | |
+| 117 | Undo does not delete physical attachment | Pending | |
+| 118 | 10 MiB boundary | Pending | |
+
+## Quick Look
+
+| ID | Check | Status | Notes |
+|---:|---|---|---|
+| 119 | App is closed | Pending | |
+| 120 | Select `.md` in Finder and press Space | Pending | |
+| 121 | Paragraph/GFM | Pending | |
+| 122 | Chinese/Emoji | Pending | |
+| 123 | Code/Table | Pending | |
+| 124 | Raw HTML inert | Pending | |
+| 125 | Front Matter hidden | Pending | |
+| 126 | Mermaid fallback | Pending | |
+| 127 | Safe placeholder for local image | Pending | |
+| 128 | Remote image is not downloaded | Pending | |
+| 129 | 10 MiB truncation notice | Pending | |
+| 130 | Open 20 consecutive times without crash | Pending | |
+
+## Update checking
+
+| ID | Check | Status | Notes |
+|---:|---|---|---|
+| 131 | Check for Updates menu | Pending | |
+| 132 | Live endpoint → No Published Release | Pending | |
+| 133 | NoPublishedRelease copy is correct | Pending | |
+| 134 | Debug fixture is absent from Release build | Pending | |
+| 135 | Dialog keyboard navigation | Pending | |
+| 136 | Cancel Download fixture | Pending | |
+| 137 | Open DMG route fixture | Pending | |
+| 138 | Reveal in Finder route fixture | Pending | |
+| 139 | Does not install automatically | Pending | |
+| 140 | Does not clear quarantine | Pending | |
+
+## Subjective performance
+
+| ID | Check | Status | Notes |
+|---:|---|---|---|
+| 141 | 1 MiB Edit | Pending | |
+| 142 | 10 MiB Edit | Pending | |
+| 143 | 10 MiB Preview | Pending | |
+| 144 | 10 MiB Split | Pending | |
+| 145 | Find | Pending | |
+| 146 | Tabs | Pending | |
+| 147 | Outline | Pending | |
+| 148 | No obvious input jank | Pending | |
+| 149 | No obvious sustained memory growth | Pending | |
+| 150 | App exits normally | Pending | |
+
+## macOS 14 minimum set
+
+Environment B must cover installation, Gatekeeper override, App launch, Open
+File, Open Folder, Chinese or English input, Save, Autosave, Preview, Split,
+Quick Look, Update Check, Dock Quit, and restart/Recovery. Record model, Apple
+Silicon type, exact macOS version, RAM, DMG SHA-256, App Build, and date, but
+never a serial number.
+
+## Publication boundary
+
+No Tag or public Release may be created from this document while any item is
+Pending or Failed, or while the macOS 14 runtime is Blocked. Step 16D requires
+the user to return exactly:
+
+```text
+Manual QA = Passed
+macOS 14 runtime = Passed
+Explicit Tag approval = Granted
+Explicit public Release approval = Granted
+```

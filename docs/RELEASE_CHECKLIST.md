@@ -33,6 +33,10 @@
       smoke passes with production Quick Look registered while the App is off.
 - [x] RC QA Workspace is dynamically generated below ignored `target` with 14
       documents, image types, Source fallback, and an exact 10 MiB fixture.
+- [x] The final manual gate contains exact ordered items 1–150 with only the
+      four permitted statuses; its initial state validates as 150 Pending.
+- [x] Current-machine and macOS 14 environments are recorded without serial
+      number or an inferred macOS 14 runtime pass.
 
 ## Still required before publication
 
@@ -44,6 +48,10 @@
 - [x] Inspect the Step 16A Hosted CI and the Hosted RC1 build-only run.
 - [ ] Complete all 150 Step 16 manual QA items with no Failed status.
 - [ ] Explicitly approve public GitHub Release creation.
+
+Current manual state: `Automated = Passed`, `Manual = Pending`, 150 of 150
+items Pending, and `macOS 14 runtime = Blocked`. This is an intentional stop
+condition, not a release approval.
 
 Step 15 does not perform any unchecked item. Notarization, Developer ID,
 stapling, automatic install/restart, and public release publication are
