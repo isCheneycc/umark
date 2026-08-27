@@ -26,6 +26,7 @@ fi
 "${script_dir}/validate-release-context.sh" --tag "v${version}"
 "${script_dir}/check-gpui-revision.sh"
 "${script_dir}/check-crate-dependency-graph.sh"
+mkdir -p "${repo_root}/target"
 rustup run 1.97.1 cargo metadata --locked --format-version 1 \
   >"${repo_root}/target/release-dry-run-cargo-metadata.json"
 rustup run 1.97.1 cargo check --workspace --locked
