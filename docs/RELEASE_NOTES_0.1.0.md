@@ -5,8 +5,10 @@
 > macOS may block the first launch. Follow the installation instructions to
 > open it manually. Do not disable Gatekeeper globally.
 
-Umark is an Apple Silicon-only Markdown editor for macOS 14 and later. The
-download includes a SHA-256 file; verify it before opening the DMG.
+Umark is an Apple Silicon-only Markdown editor for macOS 14 and later. A real
+Apple Silicon macOS 14 runtime pass is still required before publication. The
+download includes a SHA-256 file; verify it before opening the DMG. SHA-256 is
+an integrity check, not an independent publisher signature.
 
 Highlights:
 
@@ -17,10 +19,13 @@ Highlights:
   directories;
 - remote images are never fetched;
 - raw HTML remains inert and does not execute;
-- GFM tables render, while Rich Editor routes table editing to Split mode;
+- GFM tables render, while Rich Editor routes Table and Raw editing to Split
+  mode;
 - source files above 2 MiB use the documented plain-highlighting fallback;
 - crash Recovery, safe attachment import, and first-save temporary-attachment
   migration; and
+- manual **Check for Updates…** only, with no launch/background check,
+  automatic installation, or restart; and
 - no WebView, cloud sync, network image loading, or automatic updater.
 
 This build is not Apple-verified, notarized, Developer ID signed, or

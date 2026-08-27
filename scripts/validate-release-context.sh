@@ -5,7 +5,9 @@ script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="$(cd "${script_dir}/.." && pwd)"
 tag=""
 verify_tag=false
+verify_remote_tag=false
 require_clean=false
+reject_existing_release=false
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -25,8 +27,16 @@ while [[ $# -gt 0 ]]; do
       require_clean=true
       shift
       ;;
+    --verify-remote-tag)
+      verify_remote_tag=true
+      shift
+      ;;
+    --reject-existing-release)
+      reject_existing_release=true
+      shift
+      ;;
     *)
-      echo "Usage: scripts/validate-release-context.sh --tag <vX.Y.Z> [--verify-tag] [--require-clean]" >&2
+      echo "Usage: scripts/validate-release-context.sh --tag <vX.Y.Z> [--verify-tag] [--verify-remote-tag] [--require-clean] [--reject-existing-release]" >&2
       exit 2
       ;;
   esac
@@ -59,9 +69,49 @@ if [[ "${verify_tag}" == true ]]; then
   fi
 fi
 
-printf 'UmarkReleaseContextF1 version=%s tag=%s tagVerified=%s cleanRequired=%s commit=%s\n' \
+if [[ "${verify_remote_tag}" == true ]]; then
+  if [[ "${verify_tag}" != true ]]; then
+    echo "Remote Tag verification requires local Tag verification." >&2
+    exit 1
+  fi
+  remote_refs="$(git -C "${repo_root}" ls-remote --exit-code origin \
+    "refs/tags/${tag}" "refs/tags/${tag}^{}")" || {
+    echo "Release tag ${tag} does not exist on origin." >&2
+    exit 1
+  }
+  source_commit="$(git -C "${repo_root}" rev-parse HEAD)"
+  if ! awk -v expected="${source_commit}" '$1 == expected { found = 1 } END { exit(found ? 0 : 1) }' \
+    <<<"${remote_refs}"; then
+    echo "Remote release tag ${tag} does not resolve to source commit ${source_commit}." >&2
+    exit 1
+  fi
+fi
+
+if [[ "${reject_existing_release}" == true ]]; then
+  if ! command -v gh >/dev/null 2>&1; then
+    echo "Release existence verification requires GitHub CLI." >&2
+    exit 1
+  fi
+  set +e
+  release_probe="$(gh release view "${tag}" --repo "${GITHUB_REPOSITORY:-isCheneycc/umark}" 2>&1)"
+  release_status=$?
+  set -e
+  if [[ ${release_status} -eq 0 ]]; then
+    echo "GitHub Release ${tag} already exists; refusing to overwrite or append assets." >&2
+    exit 1
+  fi
+  if [[ "${release_probe}" != *"release not found"* ]]; then
+    printf '%s\n' "${release_probe}" >&2
+    echo "Could not prove that GitHub Release ${tag} is absent." >&2
+    exit 1
+  fi
+fi
+
+printf 'UmarkReleaseContextF1 version=%s tag=%s tagVerified=%s remoteTagVerified=%s cleanRequired=%s releaseAbsentRequired=%s commit=%s\n' \
   "${version}" \
   "${tag}" \
   "${verify_tag}" \
+  "${verify_remote_tag}" \
   "${require_clean}" \
+  "${reject_existing_release}" \
   "$(git -C "${repo_root}" rev-parse HEAD)"

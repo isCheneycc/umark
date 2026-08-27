@@ -13,19 +13,21 @@ on:
       - "v*"
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
   MACOSX_DEPLOYMENT_TARGET: "14.0"
 
 jobs:
-  validate-build-release:
+  validate-build:
+    permissions:
+      contents: read
     runs-on: macos-15
     timeout-minutes: 120
     steps:
       - name: Check out exact release source
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -46,6 +48,7 @@ jobs:
             --component rustfmt,clippy \
             --target aarch64-apple-darwin
           rustup run 1.97.1 rustc --version --verbose
+          printf '%s\n' "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
       - name: Validate release tag and clean source identity
         id: context
@@ -54,27 +57,37 @@ jobs:
           REF_NAME: ${{ github.ref_name }}
           REF_TYPE: ${{ github.ref_type }}
           PUBLISH_INPUT: ${{ inputs.publish }}
+          GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
           set -euo pipefail
           version="$(awk '/^\[workspace.package\]/{seen=1; next} seen && /^version = /{gsub(/[" ]/, "", $3); print $3; exit}' Cargo.toml)"
           tag="v${version}"
-          publish=false
-          if [[ "$EVENT_NAME" == push || "$PUBLISH_INPUT" == true ]]; then
-            publish=true
+          publish_requested=false
+          if [[ "$EVENT_NAME" == push ]]; then
             test "$REF_TYPE" = tag
             test "$REF_NAME" = "$tag"
             ./scripts/validate-release-context.sh \
               --tag "$tag" \
               --verify-tag \
               --require-clean
-          else
+          elif [[ "$EVENT_NAME" == workflow_dispatch && "$PUBLISH_INPUT" == true ]]; then
+            ./scripts/validate-release-publication.sh \
+              --event-name "$EVENT_NAME" \
+              --ref-type "$REF_TYPE" \
+              --ref-name "$REF_NAME" \
+              --publish "$PUBLISH_INPUT"
+            publish_requested=true
+          elif [[ "$EVENT_NAME" == workflow_dispatch && "$PUBLISH_INPUT" != true ]]; then
             ./scripts/validate-release-context.sh \
               --tag "$tag" \
               --require-clean
+          else
+            echo "Unsupported Umark Release workflow context." >&2
+            exit 1
           fi
           printf 'tag=%s\n' "$tag" >> "$GITHUB_OUTPUT"
-          printf 'publish=%s\n' "$publish" >> "$GITHUB_OUTPUT"
+          printf 'publish_requested=%s\n' "$publish_requested" >> "$GITHUB_OUTPUT"
 
       - name: Run complete local release dry run
         shell: bash
@@ -94,11 +107,47 @@ jobs:
             target/distribution/Umark-v0.1.0-arm64-unnotarized.dmg.sha256
             target/distribution/Umark-v0.1.0-arm64-unnotarized.json
 
-      - name: Publish existing verified tag
-        if: steps.context.outputs.publish == 'true'
+  publish:
+    if: github.event_name == 'workflow_dispatch' && inputs.publish == true
+    needs: validate-build
+    permissions:
+      contents: write
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - name: Check out exact tagged source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Download this run's verified artifacts
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: Umark-v0.1.0-arm64-unnotarized
+          path: target/distribution
+
+      - name: Revalidate exact publication context and artifacts
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ steps.context.outputs.tag }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          PUBLISH_INPUT: ${{ inputs.publish }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./scripts/validate-release-publication.sh \
+            --event-name "$EVENT_NAME" \
+            --ref-type "$REF_TYPE" \
+            --ref-name "$REF_NAME" \
+            --publish "$PUBLISH_INPUT"
+          ./scripts/verify-dmg.sh
+
+      - name: Publish existing verified tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
         shell: bash
         run: |
           set -euo pipefail

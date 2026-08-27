@@ -55,6 +55,10 @@ same safe document preparation lane as Umark's Open panel.
 
 Because this build is unnotarized, follow the visible first-launch process in
 `docs/UNNOTARIZED_DISTRIBUTION.md`. Do not disable Gatekeeper globally.
+Although the Bundle and Extension declare macOS 14.0 as their minimum, that
+metadata is not a runtime test. Publication remains blocked until the Hosted
+RC1 Artifact passes the documented minimum QA set on a real Apple Silicon
+macOS 14 environment.
 
 Workflow Artifacts use the same three DMG/SHA/manifest names as local builds.
 A successful Workflow Artifact is still ad-hoc signed and unnotarized; it does

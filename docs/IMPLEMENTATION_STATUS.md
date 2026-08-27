@@ -2,10 +2,26 @@
 
 ## Current milestone
 
-M0 — Step 15E manual GitHub Release update checking — **implemented locally;
-final release gates and hosted rerun pending**
+M0 — Step 16A Release Candidate freeze — **two-stage publication implemented;
+Hosted CI pending before RC1 construction**
 
 ## Outcome
+
+> **Step 16A freezes Umark 0.1.0 and changes Release publication into two
+> explicit decisions. Tag push and manual `publish=false` use a read-only
+> build Job and upload only a private Workflow Artifact. Only a separate
+> `workflow_dispatch` on the exact existing remote `v0.1.0` Tag with
+> `publish=true` can enter the isolated write-permission Job; it revalidates
+> source/Tag/Release absence, downloads this run's verified Artifact, and
+> repeats DMG validation before `gh release create --verify-tag`. Missing,
+> mismatched, branch, duplicate-Release, and indeterminate API states fail
+> closed. No Tag, Release, Developer ID, notarization, product feature, or
+> locked toolchain dependency is changed by this freeze.**
+
+The two-stage contract, decision, and independent handoff are recorded in
+`docs/TWO_PHASE_RELEASE.md`,
+`docs/adr/046-two-phase-release-publication.md`, and
+`docs/STEP_16A_HANDOFF.md`.
 
 > **Step 15E adds a manual-only, application-scoped update coordinator using
 > one fixed GitHub endpoint and public NSURLSession. Canonical semantic
@@ -1751,6 +1767,6 @@ Step 10C native watcher/conflict flows retain their recorded manual status.
 Earlier editor, parser, document, and disk limitations remain as recorded in
 their handoffs.
 
-**Steps 10A–10E, 11A–11D, 12A–12C, 13A–13D, 14A–14C, and 15A–15D have accepted
-independent commits. Step 15E is the current independent implementation.
-Step 16 has not started.**
+**Steps 10A–10E, 11A–11D, 12A–12C, 13A–13D, 14A–14C, and 15A–15E have accepted
+independent commits. Step 16A is the current Release Candidate freeze; Step
+16B RC1 construction has not started.**
