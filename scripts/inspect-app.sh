@@ -4,6 +4,7 @@ set -euo pipefail
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="$(cd "${script_dir}/.." && pwd)"
 app_bundle="${1:-${repo_root}/target/distribution/Umark.app}"
+expected_commit="${2:-HEAD}"
 contents_dir="${app_bundle}/Contents"
 app_binary="${contents_dir}/MacOS/Umark"
 app_info="${contents_dir}/Info.plist"
@@ -47,7 +48,11 @@ app_id="$(plutil -extract CFBundleIdentifier raw -o - "${app_info}")"
 extension_id="$(plutil -extract CFBundleIdentifier raw -o - "${extension_info}")"
 version="$(plutil -extract CFBundleShortVersionString raw -o - "${app_info}")"
 build_number="$(plutil -extract CFBundleVersion raw -o - "${app_info}")"
-expected_build_number="$(git -C "${repo_root}" rev-list --count HEAD)"
+if ! git -C "${repo_root}" cat-file -e "${expected_commit}^{commit}" 2>/dev/null; then
+  echo "Umark App inspection requires an existing expected commit: ${expected_commit}." >&2
+  exit 1
+fi
+expected_build_number="$(git -C "${repo_root}" rev-list --count "${expected_commit}")"
 if [[ "${app_id}" != "${expected_app_id}" || \
       "${extension_id}" != "${expected_extension_id}" || \
       "${version}" != "${expected_version}" || \

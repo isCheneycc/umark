@@ -26,6 +26,13 @@
       closed without overwrite.
 - [x] Version 0.1.0, arm64, minos 14.0, Bundle IDs, UTI, ad-hoc signing, and
       unnotarized identity are frozen; Build remains commit-count-derived.
+- [x] Hosted RC1 build-only Workflow completes from its exact source commit.
+- [x] Hosted RC1 SHA, manifest, DMG root, nested signature, architecture,
+      deployment target, production updater, and minimal entitlements verify.
+- [x] Hosted RC1 disposable cold/warm/dedup/Open Folder/native-termination
+      smoke passes with production Quick Look registered while the App is off.
+- [x] RC QA Workspace is dynamically generated below ignored `target` with 14
+      documents, image types, Source fallback, and an exact 10 MiB fixture.
 
 ## Still required before publication
 
@@ -34,7 +41,7 @@
 - [ ] Review final generated SHA-256 and manifest after the approved commit.
 - [ ] Explicitly approve and create `v0.1.0` at the intended commit.
 - [ ] Explicitly authorize pushing commits and the tag.
-- [ ] Inspect the Step 16A Hosted CI and the Hosted RC1 build-only run.
+- [x] Inspect the Step 16A Hosted CI and the Hosted RC1 build-only run.
 - [ ] Complete all 150 Step 16 manual QA items with no Failed status.
 - [ ] Explicitly approve public GitHub Release creation.
 

@@ -4,28 +4,61 @@ set -euo pipefail
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="$(cd "${script_dir}/.." && pwd)"
 source_app="${repo_root}/target/distribution/Umark.app"
+expected_commit="HEAD"
+test_open_folder=false
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --source-app)
+      source_app="${2:-}"
+      shift 2
+      ;;
+    --expected-commit)
+      expected_commit="${2:-}"
+      shift 2
+      ;;
+    --open-folder)
+      test_open_folder=true
+      shift
+      ;;
+    *)
+      echo "usage: $0 [--source-app APP] [--expected-commit SHA] [--open-folder]" >&2
+      exit 2
+      ;;
+  esac
+done
 app_bundle_id="io.github.ischeneycc.umark"
 extension_bundle_id="io.github.ischeneycc.umark.quicklook"
 lsregister="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
 diagnostics_dir="${repo_root}/target/distribution/verification"
 
-for tool in codesign ditto open osascript pgrep pluginkit plutil qlmanage xcrun; do
+for tool in codesign ditto jq open osascript pgrep pluginkit plutil qlmanage xcrun; do
   if ! command -v "${tool}" >/dev/null 2>&1; then
     echo "Umark installation test requires ${tool}." >&2
     exit 1
   fi
 done
-if [[ ! -x "${lsregister}" || ! -d "${source_app}" ]]; then
+if [[ ! -x "${lsregister}" || ! -d "${source_app}" || -z "${expected_commit}" ]]; then
   echo "Umark installation test requires lsregister and the signed staging App." >&2
   exit 1
 fi
-"${script_dir}/verify-app.sh" "${source_app}" >&2
+if [[ "${source_app}" == "${repo_root}/target/distribution/Umark.app" && \
+      "${expected_commit}" == "HEAD" ]]; then
+  "${script_dir}/verify-app.sh" "${source_app}" >&2
+else
+  "${script_dir}/inspect-app.sh" "${source_app}" "${expected_commit}" >&2
+  codesign --verify --deep --strict --verbose=4 "${source_app}" >&2
+fi
 if pgrep -x Umark >/dev/null 2>&1; then
   echo "Umark installation test refuses to interrupt an already-running Umark process." >&2
   exit 1
 fi
 pluginkit -r "${source_app}/Contents/PlugIns/UmarkQuickLook.appex" >/dev/null 2>&1 || true
 "${lsregister}" -u "${source_app}" >/dev/null 2>&1 || true
+local_staging_app="${repo_root}/target/distribution/Umark.app"
+if [[ "${source_app}" != "${local_staging_app}" && -d "${local_staging_app}" ]]; then
+  pluginkit -r "${local_staging_app}/Contents/PlugIns/UmarkQuickLook.appex" >/dev/null 2>&1 || true
+  "${lsregister}" -u "${local_staging_app}" >/dev/null 2>&1 || true
+fi
 
 # LaunchServices records applications below /private/tmp but does not return
 # them from bundle-ID lookup on the tested macOS release. Keep the disposable
@@ -187,6 +220,42 @@ if [[ "$(pgrep -x Umark | wc -l | tr -d ' ')" != "1" ]]; then
   exit 1
 fi
 
+open_folder_state="not-requested"
+if [[ "${test_open_folder}" == true ]]; then
+  if [[ "$(osascript -e 'tell application "System Events" to UI elements enabled')" != "true" ]]; then
+    echo "Umark Open Folder smoke requires macOS Accessibility UI scripting." >&2
+    exit 1
+  fi
+  workspace_fixture="${install_root}/QA Workspace"
+  mkdir -p "${workspace_fixture}"
+  cp "${repo_root}/resources/fixtures/commonmark.md" "${workspace_fixture}/Workspace.md"
+  osascript - "${workspace_fixture}" <<'APPLESCRIPT'
+on run argv
+  set workspacePath to item 1 of argv
+  tell application "System Events"
+    tell process "Umark"
+      set frontmost to true
+      click menu item "Open Folder…" of menu "File" of menu bar 1
+    end tell
+    delay 0.5
+    keystroke "G" using {command down, shift down}
+    delay 0.3
+    tell process "Umark"
+      set value of text field 1 of sheet 1 of window "Open" to workspacePath
+    end tell
+    key code 36
+    delay 0.5
+    tell process "Umark"
+      set openButton to button "Open Workspace Folder" of splitter group 1 of window "Open"
+      if enabled of openButton is false then error "Open Workspace Folder remained disabled"
+      click openButton
+    end tell
+  end tell
+end run
+APPLESCRIPT
+  open_folder_state="passed"
+fi
+
 osascript -e "tell application id \"${app_bundle_id}\" to quit"
 set +e
 wait "${open_wait_pid}"
@@ -210,6 +279,14 @@ if ! grep -Fq 'Umark termination: final application state committed' "${stderr_l
   echo "Umark did not record the guarded final application-state commit." >&2
   exit 1
 fi
+if [[ "${test_open_folder}" == true ]]; then
+  state_path="${test_support}/state.json"
+  if [[ ! -f "${state_path}" ]] || \
+     [[ "$(jq -r '.workspace.root' "${state_path}")" != "${workspace_fixture}" ]]; then
+    echo "Open Folder did not persist the exact disposable Workspace identity." >&2
+    exit 1
+  fi
+fi
 if [[ -n "$(pluginkit -m -A -D -v -i "${extension_bundle_id}")" ]]; then
   registration_state="registered"
 else
@@ -218,4 +295,4 @@ else
 fi
 
 printf '%s\n' \
-  "UmarkInstallF1 launchServices=registered coldOpen=passed warmOpen=passed dedup=passed instances=1 safeTermination=passed quickLook=${registration_state} appRunning=false"
+  "UmarkInstallF1 launchServices=registered coldOpen=passed warmOpen=passed dedup=passed openFolder=${open_folder_state} instances=1 safeTermination=passed quickLook=${registration_state} appRunning=false"

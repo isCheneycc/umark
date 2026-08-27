@@ -64,6 +64,14 @@ Workflow Artifacts use the same three DMG/SHA/manifest names as local builds.
 A successful Workflow Artifact is still ad-hoc signed and unnotarized; it does
 not replace checksum verification or the manual first-launch instructions.
 
+Step 16 RC verification keeps the Hosted files under
+`target/release-candidate/rc1/`. `scripts/verify-release-candidate.sh` binds
+the DMG, checksum, manifest, Bundle identities, build number, signatures, and
+entitlements to the exact Hosted source commit. `scripts/test-release-candidate.sh`
+then uses only that DMG for a disposable install/open/folder/termination and
+App-off Quick Look registration smoke. Neither script writes `/Applications`,
+uses `sudo`, clears quarantine, or touches ordinary Application Support.
+
 ## Downloading through Umark
 
 **Umark → Check for Updates…** is manual only. When an accepted newer Release

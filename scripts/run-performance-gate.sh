@@ -5,15 +5,10 @@ repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 cd "$repo_root"
 export PATH="$HOME/.cargo/bin:$PATH"
 
-baseline_dir="${UMARK_PERFORMANCE_BASELINE_DIR:-}"
-if [[ -z "$baseline_dir" ]]; then
-  baseline_summary="$(find "$repo_root/target/performance-results" -mindepth 2 -maxdepth 2 -type f -path '*-baseline/summary.tsv' -print | sort | head -n 1)"
-  if [[ -n "$baseline_summary" ]]; then
-    baseline_dir="$(dirname "$baseline_summary")"
-  fi
-fi
+default_baseline_dir="$repo_root/benchmarks/baselines/step15d-paired-preview-batch"
+baseline_dir="${UMARK_PERFORMANCE_BASELINE_DIR:-$default_baseline_dir}"
 if [[ -z "$baseline_dir" || ! -f "$baseline_dir/summary.tsv" ]]; then
-  printf 'Step 14A baseline summary is required; set UMARK_PERFORMANCE_BASELINE_DIR.\n' >&2
+  printf 'Compatible paired performance baseline summary is required; set UMARK_PERFORMANCE_BASELINE_DIR.\n' >&2
   exit 1
 fi
 
@@ -42,6 +37,38 @@ specifications=(
   'umark-preview:preview_performance:preview_visible_blocks_batch_10mb'
   'umark-render-html:quicklook_performance:quicklook_payload_10mb'
 )
+
+benchmark_names=(
+  'document/document_insert_middle_10mb'
+  'markdown/markdown_parse_10mb'
+  'markdown/markdown_source_map_queries'
+  'source/source_search_10mb'
+  'source/source_highlight_10mb'
+  'rich/rich_projection_build_10mb'
+  'preview/preview_visible_blocks_batch_10mb'
+  'quicklook/quicklook_payload_10mb'
+)
+
+/usr/bin/python3 - "$baseline_dir/summary.tsv" "${benchmark_names[@]}" <<'PY'
+import csv
+import pathlib
+import sys
+
+path = pathlib.Path(sys.argv[1])
+with path.open("r", encoding="utf-8", newline="") as handle:
+    rows = {row["benchmark"]: row for row in csv.DictReader(handle, delimiter="\t")}
+missing = [name for name in sys.argv[2:] if name not in rows]
+if missing:
+    raise SystemExit("baseline is missing key benchmark(s): " + ", ".join(missing))
+for name in sys.argv[2:]:
+    for field in ("estimate_ns", "estimate_lower_ns", "estimate_upper_ns"):
+        try:
+            value = float(rows[name][field])
+        except (KeyError, TypeError, ValueError) as error:
+            raise SystemExit(f"baseline {name} has invalid {field}: {error}") from error
+        if value <= 0.0:
+            raise SystemExit(f"baseline {name} has non-positive {field}")
+PY
 
 run_suite() {
   local target_dir="$1"
@@ -131,7 +158,7 @@ for name in sorted(candidate):
 with pathlib.Path(sys.argv[3]).open("w", encoding="utf-8") as handle:
     handle.write("# Performance Gate Summary\n\n")
     handle.write(f"Run: `{sys.argv[5]}`. A change within ±2% is noise. A timing failure requires >15% regression and non-overlapping mean confidence intervals; an initial failure is rerun before the gate fails.\n\n")
-    handle.write("| Benchmark | Step 14A ns | Candidate ns | Change | Regression CI separated | Result |\n")
+    handle.write("| Benchmark | Paired baseline ns | Candidate ns | Change | Regression CI separated | Result |\n")
     handle.write("|---|---:|---:|---:|---:|---|\n")
     for name, before, after, change, separated, classification in rows:
         handle.write(f"| {name} | {before:.3f} | {after:.3f} | {change:+.2f}% | {'Yes' if separated else 'No'} | {classification} |\n")

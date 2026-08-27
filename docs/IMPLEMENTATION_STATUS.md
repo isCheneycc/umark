@@ -2,10 +2,28 @@
 
 ## Current milestone
 
-M0 — Step 16A Release Candidate freeze — **two-stage publication implemented;
-Hosted CI pending before RC1 construction**
+M0 — Step 16B Release Candidate automation — **Hosted RC1 built and verified;
+manual QA package is the remaining Step 16C boundary**
 
 ## Outcome
+
+> **Step 16B validates the private Hosted Umark 0.1.0 RC1 Artifact against its
+> exact source commit, checksum, manifest, Bundle identities, arm64/minos-14
+> Mach-O contract, nested ad-hoc signatures, exact DMG root, production updater,
+> and network-disabled Quick Look entitlements. A disposable Hosted-DMG smoke
+> passes cold/warm/deduplicated file opening, native Open Folder, one-instance
+> behavior, isolated state, guarded termination, and production Quick Look
+> registration with the App stopped. The fixed live endpoint returns 404 and
+> is classified as NoPublishedRelease. A clean-run-only blocker correction
+> creates `target/` before dry-run metadata output; no product behavior changes.
+> The performance gate now deterministically uses its committed Step 15D paired
+> eight-metric baseline without weakening the 15%/CI or structural rules. No
+> Tag, Release, Developer ID, notarization, real Workspace mutation, visual QA,
+> or macOS 14 runtime pass is claimed.**
+
+RC identity, automated evidence, generated QA Workspace, and the independent
+handoff are recorded in `docs/RELEASE_CANDIDATE_1.md`,
+`docs/RC_AUTOMATED_RESULTS.md`, and `docs/STEP_16B_HANDOFF.md`.
 
 > **Step 16A freezes Umark 0.1.0 and changes Release publication into two
 > explicit decisions. Tag push and manual `publish=false` use a read-only
