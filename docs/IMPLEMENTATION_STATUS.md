@@ -5,8 +5,8 @@
 M0 — Step 16C-V1G/V2B-1 interaction intent and fenced-code geometry —
 **automated implementation verification and paired source-map attribution
 complete; Build 72 was superseded after user QA exposed pointer-triggered
-viewport movement, the root-cause follow-up is verified, and a new exact local
-candidate plus user validation remain the completion boundary**
+viewport movement, the root-cause follow-up is verified, and the exact Build
+74 local successor is ready; user validation remains the completion boundary**
 
 ## Outcome
 
@@ -25,8 +25,8 @@ candidate plus user validation remain the completion boundary**
 > paragraph into a visible fenced-code line repositioned the viewport. The
 > pointer path now uses zero-delta `EnsureVisible` instead of pinning the caret
 > with `PreserveViewport`; explicit programmatic and Outline policies remain
-> distinct. Build 72 is superseded, and the successor remains user-manual. No
-> Hosted RC3, Tag, Release, or Step 16D is included.**
+> distinct. Build 72 is superseded; exact Build 74 is ready and remains
+> user-manual. No Hosted RC3, Tag, Release, or Step 16D is included.**
 
 The current contracts and independent handoffs are recorded in
 `docs/RICH_EDITOR_ACTIVATION.md`, `docs/MARKDOWN_BLOCK_GEOMETRY.md`,

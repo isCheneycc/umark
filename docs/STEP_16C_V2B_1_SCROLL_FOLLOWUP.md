@@ -53,11 +53,23 @@ code geometry, horizontal scrolling, and vertical gesture tests remain green.
 
 ## Successor candidate
 
-Use the non-overwriting successor path after its exact identity is recorded:
+Use only this non-overwriting successor:
 
 ```text
 target/manual-candidate/editor-interaction-code-style-scroll-fix/Umark.app
 ```
+
+- Source commit: `bf14324fe3bf794520bd2544a0e13f9dac0a4d7d`
+- App version/build: `0.1.0 (74)`
+- Executable SHA-256:
+  `3849ea288046d8285ff6855e910f190257b02dddfce148722e414d40a4084ab7`
+- Mach-O UUID: `5B5D667C-5934-376B-9DE7-10CEB57D0C38` (`arm64`)
+- Minimum macOS: 14.0
+- Signature: ad-hoc; deep strict verification passed
+
+The App was built from the detached exact source commit. Build 72,
+`target/distribution/Umark.app`, and every older manual candidate remain
+untouched.
 
 The 16-item combined matrix and the reported paragraph-to-code viewport
 sequence remain Pending user verification. No automated test promotes manual
