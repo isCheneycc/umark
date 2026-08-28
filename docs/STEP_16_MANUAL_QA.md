@@ -274,8 +274,13 @@ Only the user may promote this set to Passed.
 
 ### Step 16C-V1G explicit activation check
 
-These combined V1G/V2B-1 checks remain **Pending** for the exact
-`editor-interaction-code-style` candidate:
+The Build 72 `editor-interaction-code-style` candidate is **superseded**. User
+QA showed that moving the caret from a paragraph into a visible fenced-code
+block repositioned the viewport. That result is retained as a reported
+failure; do not use Build 72 for sign-off.
+
+These combined V1G/V2B-1 checks remain **Pending** for the successor
+`editor-interaction-code-style-scroll-fix` candidate:
 
 1. Single-click a List Item; only that item reveals syntax.
 2. Click the List Item row's right-side blank; mode does not switch to Split.
@@ -293,6 +298,11 @@ These combined V1G/V2B-1 checks remain **Pending** for the exact
 14. Edit and Preview code-block proportions are coordinated.
 15. Umark Light and Catppuccin Macchiato both render normally.
 16. Chinese IME, caret, and selection align inside the padded code body.
+
+The successor must additionally reproduce the reported sequence: scroll to the
+middle, click a visible paragraph, then click a visible fenced-code line. The
+document viewport must remain stationary and the viewport diagnostic must be
+`EnsureVisible` with a zero correction while the caret remains visible.
 
 Only the user may promote any item or the combined set to Passed.
 

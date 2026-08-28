@@ -166,6 +166,9 @@ pub struct RichEditorState {
     pub last_error: Option<String>,
     /// Most recent wheel/trackpad routing decision. Geometry only; no text.
     pub last_scroll_diagnostic: Option<crate::scrolling::RichScrollDiagnostic>,
+    /// Most recent source-anchored viewport correction. Geometry only.
+    pub last_viewport_reveal_diagnostic:
+        Option<crate::viewport_reveal::RichViewportRevealDiagnostic>,
 }
 
 impl RichEditorState {
@@ -192,6 +195,7 @@ impl RichEditorState {
             reveal_span: None,
             last_error: None,
             last_scroll_diagnostic: None,
+            last_viewport_reveal_diagnostic: None,
         }
     }
 

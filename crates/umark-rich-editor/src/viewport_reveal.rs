@@ -19,6 +19,29 @@ pub enum RichRevealPolicy {
     AlignTop,
 }
 
+/// Last applied viewport-reveal decision for interaction diagnostics.
+///
+/// The record contains geometry and a canonical anchor only. It owns no text
+/// and makes an otherwise subtle pointer-triggered scroll correction directly
+/// observable in tests and runtime diagnostics.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RichViewportRevealDiagnostic {
+    /// Product intent that selected the correction rule.
+    pub policy: RichRevealPolicy,
+    /// Canonical source anchor evaluated after final mounted reflow.
+    pub source_anchor: TextAnchor,
+    /// Scroll offset before applying the correction.
+    pub current_scroll: f32,
+    /// Finite correction calculated from final caret geometry.
+    pub delta: f32,
+    /// Clamped scroll offset requested by the policy.
+    pub requested_scroll: f32,
+    /// Maximum valid scroll offset for the final measured document.
+    pub maximum_scroll: f32,
+    /// Whether the policy changed the vertical scroll offset.
+    pub changed: bool,
+}
+
 impl RichRevealPolicy {
     /// Standard policy for keyboard, IME, and ordinary selection changes.
     #[must_use]

@@ -40,6 +40,27 @@ Vertical gaps, outer List whitespace, and the area after the final item are
 `NoEditableUnit`. They retain any currently valid focused region, create no
 document revision, and add no Undo item.
 
+## Viewport policy
+
+Pointer activation and explicit navigation have different viewport intent:
+
+```text
+visible pointer click  -> EnsureVisible
+programmatic focus     -> PreserveViewport
+Outline/navigation     -> AlignTop
+```
+
+A visible pointer click does not pin the new caret to its former window Y
+coordinate while Focused Syntax changes local block height. If the final caret
+remains inside the 16 px safe viewport, the correction delta is exactly zero.
+Only a caret that genuinely leaves the safe viewport receives a minimal
+correction. This keeps the visible document stationary when moving the caret
+between a paragraph and a fenced-code block.
+
+`RichViewportRevealDiagnostic` records the policy, source anchor, current and
+requested scroll values, correction delta, maximum, and whether scrolling
+changed. It contains no document text.
+
 ## Unsupported structures
 
 Table, raw HTML, front matter, Mermaid/PlantUML, thematic break, raw/read-only
@@ -63,4 +84,3 @@ bounded two-pass reflow remain the V1C/V1D mechanisms.
 
 Diagnostics contain operation class, source span, unit identity, and geometry
 only. They never retain Markdown or IME text.
-

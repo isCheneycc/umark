@@ -63,7 +63,8 @@ B is below the unchanged 15% threshold. The result is classified as
 The complete method and all six confidence intervals are recorded in
 `docs/PERFORMANCE_REGRESSION_V2A.md`; no baseline or threshold was changed.
 
-Use only this local bundle:
+The original local bundle below is retained for evidence but was superseded by
+the pointer-viewport follow-up after user QA observed a visible jump:
 
 ```text
 target/manual-candidate/editor-interaction-code-style/Umark.app
@@ -77,12 +78,13 @@ target/manual-candidate/editor-interaction-code-style/Umark.app
 - Minimum macOS: 14.0
 - Signature: ad-hoc; deep strict verification passed
 
-The App was built in a detached worktree at the source commit, then copied to
-the new candidate path. Existing manual candidates and
-`target/distribution/Umark.app` were not overwritten.
+Do not use Build 72 for sign-off. The successor is documented in
+`docs/STEP_16C_V2B_1_SCROLL_FOLLOWUP.md` and uses a new, non-overwriting
+candidate path.
 
 All 16 combined checks in `docs/STEP_16_MANUAL_QA.md` remain **Pending user
-manual verification**. Automated evidence does not promote them.
+manual verification** for the successor. Automated evidence does not promote
+them.
 
 ## Stop boundary
 

@@ -1164,6 +1164,86 @@ fn visible_focused_syntax_activation_and_escape_preserve_anchor_y(cx: &mut TestA
 }
 
 #[gpui::test]
+fn visible_pointer_activation_of_fenced_code_does_not_reposition_viewport(cx: &mut TestAppContext) {
+    let mut source = String::new();
+    let mut navigation = 0;
+    let mut code_source = 0;
+    for index in 0..40 {
+        if index == 4 {
+            navigation = source.len();
+        }
+        if index == 10 {
+            code_source = source.len();
+            source.push_str("```text\nRepository: isCheneyCC/umark\nZed GPUI:\ne0931d5a\n```\n\n");
+        } else {
+            source.push_str(&format!("Paragraph {index} stays rich.\n\n"));
+        }
+    }
+    let (editor, cx) = cx.add_window_view(|window, cx| {
+        let document = cx.new(|_| DocumentBuffer::from_text(&source));
+        let parsed = Arc::new(parse(document.read(cx)));
+        crate::editor::RichEditor::new(document, parsed, umark_theme::umark_light(), window, cx)
+            .unwrap_or_else(|error| panic!("pointer viewport editor: {error}"))
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    editor.update(cx, |editor, cx| {
+        assert!(
+            editor.align_source_span_to_top(SourceSpan::empty_at(Utf8Offset::new(navigation)), cx,)
+        );
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+
+    let (point, scroll_before) = editor.read_with(cx, |editor, _| {
+        let block_index = editor
+            .projection()
+            .and_then(|projection| projection.block_for_source(Utf8Offset::new(code_source)))
+            .unwrap_or_else(|| panic!("fenced-code block index"));
+        let layout = editor
+            .state_ref()
+            .layouts
+            .iter()
+            .find(|layout| layout.block_index == block_index)
+            .unwrap_or_else(|| panic!("fenced-code layout must be mounted"));
+        let line = layout
+            .lines
+            .iter()
+            .find(|line| line.horizontal_scroll_owner.is_some())
+            .unwrap_or_else(|| panic!("fenced-code text line"));
+        let point = gpui::point(
+            line.origin.x + line.text_inset_x + gpui::px(24.0),
+            line.origin.y + line.height / 2.0,
+        );
+        let viewport = editor
+            .viewport_bounds()
+            .unwrap_or_else(|| panic!("pointer viewport bounds"));
+        assert!(point.y > viewport.origin.y);
+        assert!(point.y < viewport.origin.y + viewport.size.height);
+        (point, f32::from(editor.state_ref().scroll_y))
+    });
+
+    cx.simulate_click(point, Modifiers::default());
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+
+    editor.read_with(cx, |editor, _| {
+        let scroll_after = f32::from(editor.state_ref().scroll_y);
+        assert_eq!(scroll_after, scroll_before);
+        assert!(editor.focused_syntax_region().is_some_and(|focused| {
+            focused.unit_kind == crate::FocusedSyntaxUnitKind::FencedCode
+        }));
+        let diagnostic = editor
+            .last_viewport_reveal_diagnostic()
+            .unwrap_or_else(|| panic!("pointer viewport reveal diagnostic"));
+        assert!(matches!(
+            diagnostic.policy,
+            crate::RichRevealPolicy::EnsureVisible { .. }
+        ));
+        assert_eq!(diagnostic.delta, 0.0);
+        assert!(!diagnostic.changed);
+    });
+}
+
+#[gpui::test]
 fn fifty_focused_block_switches_do_not_drift_or_overlap(cx: &mut TestAppContext) {
     let (source, navigation, first, second) = focused_viewport_fixture();
     let anchors = [

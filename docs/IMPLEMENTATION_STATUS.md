@@ -4,8 +4,9 @@
 
 M0 — Step 16C-V1G/V2B-1 interaction intent and fenced-code geometry —
 **automated implementation verification and paired source-map attribution
-complete; the exact local candidate is ready and the 16-item user manual
-validation remains the completion boundary**
+complete; Build 72 was superseded after user QA exposed pointer-triggered
+viewport movement, the root-cause follow-up is verified, and a new exact local
+candidate plus user validation remain the completion boundary**
 
 ## Outcome
 
@@ -20,15 +21,19 @@ validation remains the completion boundary**
 > Look CSS, Markdown semantics, one-buffer ownership, thresholds, and release
 > state remain unchanged. Interleaved A/B resolves the prior source-map timing
 > concern as environment drift: B is +3.01% versus contemporaneous A, below the
-> unchanged 15% threshold. The exact Build 72 local candidate is ready; its
-> 16-item visual/interaction result remains user-manual. No Hosted RC3, Tag,
-> Release, or Step 16D is included.**
+> unchanged 15% threshold. User QA then showed that clicking from a visible
+> paragraph into a visible fenced-code line repositioned the viewport. The
+> pointer path now uses zero-delta `EnsureVisible` instead of pinning the caret
+> with `PreserveViewport`; explicit programmatic and Outline policies remain
+> distinct. Build 72 is superseded, and the successor remains user-manual. No
+> Hosted RC3, Tag, Release, or Step 16D is included.**
 
 The current contracts and independent handoffs are recorded in
 `docs/RICH_EDITOR_ACTIVATION.md`, `docs/MARKDOWN_BLOCK_GEOMETRY.md`,
 `docs/STEP_16C_V1G_HANDOFF.md`, and
 `docs/STEP_16C_V2B_1_HANDOFF.md`. The performance attribution is recorded in
-`docs/PERFORMANCE_REGRESSION_V2A.md`.
+`docs/PERFORMANCE_REGRESSION_V2A.md`; the user-reported viewport follow-up is
+recorded in `docs/STEP_16C_V2B_1_SCROLL_FOLLOWUP.md`.
 
 The V1F/V2A record below remains accepted history.
 

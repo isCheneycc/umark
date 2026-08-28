@@ -18,6 +18,13 @@ Escape hides the markers and returns the unit to its normal Rich presentation.
 Activation, Escape, and switching units preserve source-anchored selection and
 viewport and create neither a document revision nor an Undo item.
 
+For a normal mouse click, preservation means keeping the already-visible
+viewport stationary rather than forcing the clicked caret to retain one exact
+screen Y coordinate across local reflow. The pointer path uses
+`EnsureVisible`; its delta is zero while the final caret remains within the
+safe viewport. Programmatic focus may still use `PreserveViewport`, and only
+explicit navigation uses `AlignTop`.
+
 ## Projection patch
 
 `focused_syntax_unit_at_source` is the pure resolver. It selects the deepest

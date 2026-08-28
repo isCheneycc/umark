@@ -26,7 +26,9 @@ use unicode_segmentation::UnicodeSegmentation as _;
 use crate::events::RichEditorEvent;
 use crate::input::{RichInputError, RichInputOutcome};
 use crate::projection::{ProjectionError, RichBlockKind, RichProjection};
-use crate::viewport_reveal::{PendingViewportAnchor, RichRevealPolicy};
+use crate::viewport_reveal::{
+    DEFAULT_REVEAL_MARGIN, PendingViewportAnchor, RichRevealPolicy, RichViewportRevealDiagnostic,
+};
 
 /// Failure at the formal Rich Editor boundary.
 #[derive(Debug)]
@@ -334,6 +336,12 @@ impl RichEditor {
         self.state.last_scroll_diagnostic
     }
 
+    /// Most recent applied viewport-reveal decision.
+    #[must_use]
+    pub const fn last_viewport_reveal_diagnostic(&self) -> Option<RichViewportRevealDiagnostic> {
+        self.state.last_viewport_reveal_diagnostic
+    }
+
     /// Current presentation mode for one projection-local block index.
     #[must_use]
     pub fn block_display_mode(
@@ -445,8 +453,8 @@ impl RichEditor {
         }) {
             let selection = Selection::collapsed(selection_anchor);
             let _ = self.set_selection_without_reveal(selection, cx)?;
-            if let Some(viewport_anchor) = viewport_anchor {
-                self.pending_viewport_anchor = Some(viewport_anchor);
+            self.pending_viewport_anchor = viewport_anchor;
+            if viewport_anchor.is_some() {
                 cx.notify();
             }
             return Ok((activation, false));
@@ -496,9 +504,10 @@ impl RichEditor {
         cx.emit(RichEditorEvent::SelectionChanged {
             selection: self.state.selection,
         });
-        if let Some(viewport_anchor) = viewport_anchor {
-            self.pending_viewport_anchor = Some(viewport_anchor);
-        }
+        // `clear_focused_syntax` may have queued preservation for the former
+        // unit. The caller's explicit policy, including `None`, is
+        // authoritative for the new activation and must replace that request.
+        self.pending_viewport_anchor = viewport_anchor;
         cx.notify();
         Ok((activation, true))
     }
@@ -4310,11 +4319,14 @@ impl RichEditor {
                             return;
                         }
                     }
-                    let viewport_anchor = self.preserved_viewport_anchor(
+                    // A visible pointer click must not pin the caret to an
+                    // exact window Y while Focused Syntax reflows the block.
+                    // It requests only the minimum correction needed if the
+                    // final caret actually leaves the safe viewport.
+                    let viewport_anchor = Some(PendingViewportAnchor::ensure_visible(
                         anchor,
-                        Some(f32::from(event.position.y)),
-                        cx,
-                    );
+                        DEFAULT_REVEAL_MARGIN,
+                    ));
                     let activation = match self.activate_focused_syntax_region(
                         anchor,
                         mounted_fallback,
@@ -5052,10 +5064,21 @@ fn apply_pending_viewport_anchor(
     }
     let requested = (current_scroll + delta).clamp(0.0, maximum_scroll);
     let changed = requested != current_scroll;
-    if changed {
-        editor.update(cx, |editor, _| {
-            editor.state.scroll_y = px(requested);
+    editor.update(cx, |editor, _| {
+        editor.state.last_viewport_reveal_diagnostic = Some(RichViewportRevealDiagnostic {
+            policy: pending.policy,
+            source_anchor: pending.source_anchor,
+            current_scroll,
+            delta,
+            requested_scroll: requested,
+            maximum_scroll,
+            changed,
         });
+        if changed {
+            editor.state.scroll_y = px(requested);
+        }
+    });
+    if changed {
         let editor = editor.read(cx);
         align_layouts_to_measured_prefix(
             layouts,

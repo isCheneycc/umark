@@ -102,7 +102,7 @@ pub use semantic_projection::{
     BoundedText, CodeSemanticDescriptor, ImageResourceKind, ImageSemanticDescriptor,
     RawSemanticDescriptor, RichSemanticRegion, RichSemanticRegionKind, TableCellSemanticDescriptor,
 };
-pub use viewport_reveal::{RichRevealPolicy, minimal_scroll_delta};
+pub use viewport_reveal::{RichRevealPolicy, RichViewportRevealDiagnostic, minimal_scroll_delta};
 pub use visual_text_index::{
     VisualDocumentIndex, VisualRange, VisualUtf8Offset, VisualUtf16Offset,
 };
