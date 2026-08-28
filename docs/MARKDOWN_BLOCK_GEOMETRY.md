@@ -79,4 +79,3 @@ renderer-model recursion and are not affected by Rich editability proof.
 - no second `DocumentBuffer`;
 - no Rich dependency on Source Editor;
 - no performance threshold or baseline change.
-

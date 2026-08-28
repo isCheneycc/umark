@@ -3,12 +3,7 @@
 ## Identity
 
 - Baseline: `d99534a7bed10252da5dc27f9a0e29e7ab129963`
-- Commit: resolve with:
-
-  ```bash
-  git log -1 --format='%H %s' \
-    --grep='^style(markdown): align code-block spacing and padding$'
-  ```
+- Commit: `7848dffbea7337c9827bda0c15573e6c9efe4f16`
 
 - Rust: 1.97.1
 - Target: Apple Silicon, macOS minimum 14.0
@@ -59,16 +54,35 @@ code, Table/Raw regressions, both themes, and 10 MiB paths.
 
 ## Performance and candidate
 
-The paired source-map A/B result belongs in
-`docs/PERFORMANCE_REGRESSION_V2A.md`. The exact local bundle identity belongs
-in this document after it is built at:
+The interleaved three-round source-map measurement used
+`c9ee48684b0594e5b60168b8f7517fefa8f262fd` as A and this exact commit as B.
+A averaged 256.639 us; B averaged 264.358 us, or +3.01%. Both moved above the
+historical mean in the same local time window, the run envelopes overlap, and
+B is below the unchanged 15% threshold. The result is classified as
+`Historical environment drift; paired source-equivalent comparison passed.`
+The complete method and all six confidence intervals are recorded in
+`docs/PERFORMANCE_REGRESSION_V2A.md`; no baseline or threshold was changed.
+
+Use only this local bundle:
 
 ```text
 target/manual-candidate/editor-interaction-code-style/Umark.app
 ```
 
-All 16 combined checks in `docs/STEP_16_MANUAL_QA.md` remain Pending user
-manual verification.
+- Source commit: `7848dffbea7337c9827bda0c15573e6c9efe4f16`
+- App version/build: `0.1.0 (72)`
+- Executable SHA-256:
+  `08c50b88f7131af0453fab6925eebeae5bfa8ba8eef2010fd3b85b75f973032e`
+- Mach-O UUID: `EE4A3251-7A57-3B41-AE4E-DDAFF84EA1A4` (`arm64`)
+- Minimum macOS: 14.0
+- Signature: ad-hoc; deep strict verification passed
+
+The App was built in a detached worktree at the source commit, then copied to
+the new candidate path. Existing manual candidates and
+`target/distribution/Umark.app` were not overwritten.
+
+All 16 combined checks in `docs/STEP_16_MANUAL_QA.md` remain **Pending user
+manual verification**. Automated evidence does not promote them.
 
 ## Stop boundary
 

@@ -3,7 +3,7 @@
 ## Identity
 
 - Baseline: `c9ee48684b0594e5b60168b8f7517fefa8f262fd`
-- Commit: run `git log -1 --format='%H %s'` after the V1G commit
+- Commit: `d99534a7bed10252da5dc27f9a0e29e7ab129963`
 - Subject: `fix(rich-editor): require explicit intent for split editing`
 - Rust: 1.97.1
 - Target: Apple Silicon, macOS minimum 14.0
@@ -53,4 +53,3 @@ Manual interaction remains Pending. Use the combined 16-item candidate matrix
 in `STEP_16_MANUAL_QA.md` after V2B-1 creates the local App bundle.
 
 Step 16D, RC3, Tag, and Release were not executed.
-

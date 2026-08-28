@@ -3,9 +3,9 @@
 ## Current milestone
 
 M0 — Step 16C-V1G/V2B-1 interaction intent and fenced-code geometry —
-**implementation verification in progress; paired source-map attribution,
-the exact local candidate, and 16-item user manual validation remain the
-completion boundary**
+**automated implementation verification and paired source-map attribution
+complete; the exact local candidate is ready and the 16-item user manual
+validation remains the completion boundary**
 
 ## Outcome
 
@@ -18,13 +18,17 @@ completion boundary**
 > padding, 10/12 px badge offsets, and one radius. Paint, scroll, caret,
 > selection, hit testing, and IME consume final mounted geometry. Finder Quick
 > Look CSS, Markdown semantics, one-buffer ownership, thresholds, and release
-> state remain unchanged. The exact 16-item visual/interaction result remains
-> user-manual. No Hosted RC3, Tag, Release, or Step 16D is included.**
+> state remain unchanged. Interleaved A/B resolves the prior source-map timing
+> concern as environment drift: B is +3.01% versus contemporaneous A, below the
+> unchanged 15% threshold. The exact Build 72 local candidate is ready; its
+> 16-item visual/interaction result remains user-manual. No Hosted RC3, Tag,
+> Release, or Step 16D is included.**
 
 The current contracts and independent handoffs are recorded in
 `docs/RICH_EDITOR_ACTIVATION.md`, `docs/MARKDOWN_BLOCK_GEOMETRY.md`,
 `docs/STEP_16C_V1G_HANDOFF.md`, and
-`docs/STEP_16C_V2B_1_HANDOFF.md`.
+`docs/STEP_16C_V2B_1_HANDOFF.md`. The performance attribution is recorded in
+`docs/PERFORMANCE_REGRESSION_V2A.md`.
 
 The V1F/V2A record below remains accepted history.
 
@@ -36,9 +40,11 @@ The V1F/V2A record below remains accepted history.
 > traffic lights, responsive shell, spacing tokens, motion, Quick Look-specific
 > CSS, and dependencies remain unchanged. Exact automated evidence and the
 > local `editor-scale-scroll` candidate do not replace the required 18-item
-> user manual acceptance. The paired performance gate still reports the
-> unchanged Markdown source-map query path at +21.12%; this is not hidden or
-> rebaselined. No Hosted RC3, Tag, Release, or Step 16D is included.**
+> user manual acceptance. Its historical paired performance gate reported the
+> Markdown source-map query path at +21.12%; the later V1G/V2B-1 interleaved
+> attribution above resolves that result as environment drift without hiding
+> it or changing the baseline. No Hosted RC3, Tag, Release, or Step 16D is
+> included.**
 
 The contracts and independent handoffs are recorded in
 `docs/RICH_EDITOR_SCROLLING.md`, `docs/VISUAL_SCALE.md`,
