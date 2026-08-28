@@ -201,3 +201,49 @@ then performs one bounded re-plan/shape pass when the prefix changed. It aligns
 final origins to the measured prefix and validates all mounted bounds before
 building structured paint. A measurement error or overlap is recorded and
 fails closed; it cannot enter an unbounded notify loop.
+
+## V1D Focused Block viewport jump root cause and correction
+
+The V1C reflow retained `scroll_y` through activation and local measurement
+invalidation. A separate integration event then discarded that preservation:
+
+```text
+pointer activation
+→ activate_focused_source_block
+→ RequestRevealSelection
+→ Shell
+→ reveal_source_span(selection)
+→ scroll_y = focused block top
+```
+
+`RequestRevealSelection` incorrectly combined ordinary pointer activation,
+keyboard/IME caret visibility, and explicit Outline navigation. The last step
+therefore changed a visible middle-of-viewport click into an AlignTop request.
+The operation changed neither document revision nor Undo history, but it made
+the viewport appear to jump.
+
+V1D makes the policies explicit: `PreserveViewport`, `EnsureVisible`, and
+`AlignTop`. Pointer activation captures the exact source anchor and its
+viewport-relative y before changing the projection. After V1C's final measured
+layout, one bounded correction restores that anchor and then re-aligns existing
+layout origins; it never adds a third shape pass. Keyboard, committed input,
+Undo/Redo, and IME use a pure minimal-delta EnsureVisible calculation with a
+16 px safe margin. Outline keeps the intentional AlignTop path and no longer
+depends on an ordinary Selection event.
+
+The controlled middle-viewport evidence was:
+
+```text
+source anchor window y before focus = 312 px
+scroll_y before focus               = 192 px
+source anchor window y after focus  = 312 px
+scroll_y after focus                = 192 px
+document revision changed           = false
+Undo item created                   = false
+```
+
+Fifty alternating activations bound every per-activation anchor error to at
+most 1 px, accumulated no correction error, retained monotonic non-overlapping
+block origins, and kept scroll inside `0 ... max_scroll`. The temporary
+diagnostic recorded only geometry, block/source identities, and reveal policy;
+no Markdown text was logged, and no high-frequency runtime trace remains.

@@ -169,7 +169,7 @@ environment remains Blocked.
 
 | ID | Check | Status | Notes |
 |---:|---|---|---|
-| 74 | Edit focused-block layout does not overlap | Failed | V1C baseline `a20febf`: exact source became visible, but following Rich blocks retained the old estimated top. New local candidate requires re-validation. |
+| 74 | Edit focused-block layout and viewport | Failed | V1C fixed first-frame overlap, but manual review found focused activation aligned the clicked block to the viewport top. The V1D local candidate requires re-validation. |
 | 75 | Preview | Pending | |
 | 76 | Split mode displays editable Source pane | Passed | V1A/V1B manual follow-up confirmed the Source pane is visible and editable; V1C keeps the same entity and transaction path. |
 | 77 | Split Source clipping / overflow | Failed | V1C baseline `a20febf`: text overlapped the gutter and long lines crossed the Split divider. New local candidate requires re-validation. |
@@ -184,6 +184,25 @@ environment remains Blocked.
 | 86 | Local image | Pending | |
 | 87 | Missing image placeholder | Pending | |
 | 88 | Remote image is not downloaded | Pending | |
+
+### Step 16C-V1D focused viewport recheck
+
+These 12 checks are a focused subset of the existing Edit/Outline rows and do
+not change the 150-item total above. All remain **Pending** until the user tests
+the exact `editor-scroll-fix` candidate:
+
+1. Scroll to the middle of the document.
+2. Click a middle-viewport Paragraph; its position does not jump.
+3. Click a middle-viewport Heading; its position does not jump.
+4. Click a multiline List; it expands without aligning to the top.
+5. Click a Quote; its position does not jump.
+6. Click a Code Fence; its position does not jump.
+7. Click another block; the former block restores with a stable viewport.
+8. Press Escape; Rich presentation returns with a stable viewport.
+9. Insert a newline; only the minimum caret-visible scroll occurs.
+10. Delete a newline; the viewport does not jump.
+11. Alternate blocks 50 times; no correction error or overlap accumulates.
+12. Click an Outline row; the requested Heading still aligns intentionally.
 
 ## Save and safety
 

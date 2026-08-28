@@ -736,6 +736,280 @@ fn focused_multiline_list_reflows_in_its_first_visible_frame(cx: &mut TestAppCon
     });
 }
 
+fn anchor_window_y(editor: &crate::editor::RichEditor, anchor: TextAnchor, cx: &gpui::App) -> f32 {
+    let visual = editor
+        .projection()
+        .unwrap_or_else(|| panic!("viewport test projection"))
+        .source_anchor_to_visual_utf16(editor.document().read(cx), anchor)
+        .unwrap_or_else(|error| panic!("viewport test anchor mapping: {error}"));
+    crate::selection_geometry::caret_bounds(&editor.state_ref().layouts, visual)
+        .map(|bounds| f32::from(bounds.origin.y))
+        .unwrap_or_else(|| panic!("viewport test anchor must be mounted"))
+}
+
+fn focused_viewport_fixture() -> (String, usize, usize, usize) {
+    let mut source = String::new();
+    let mut navigation = 0;
+    let mut first = 0;
+    let mut second = 0;
+    for index in 0..48 {
+        if index == 4 {
+            navigation = source.len();
+        }
+        if index == 11 {
+            first = source.len();
+            source.push_str(
+                "First target line\nfirst continuation with enough words for source layout\nfirst final line\n\n",
+            );
+        } else if index == 12 {
+            second = source.len();
+            source.push_str(
+                "Second target line\nsecond continuation with enough words for source layout\nsecond final line\n\n",
+            );
+        } else {
+            source.push_str(&format!("Paragraph {index} stays rich.\n\n"));
+        }
+    }
+    (source, navigation, first, second)
+}
+
+#[gpui::test]
+fn visible_focused_source_activation_and_escape_preserve_anchor_y(cx: &mut TestAppContext) {
+    let (source, navigation, first, _) = focused_viewport_fixture();
+    let first_anchor = TextAnchor::after(Utf8Offset::new(first));
+    let (editor, cx) = cx.add_window_view(|window, cx| {
+        let document = cx.new(|_| DocumentBuffer::from_text(&source));
+        let parsed = Arc::new(parse(document.read(cx)));
+        crate::editor::RichEditor::new(document, parsed, umark_theme::umark_light(), window, cx)
+            .unwrap_or_else(|error| panic!("viewport preservation editor: {error}"))
+    });
+    let reveal_requests = Rc::new(Cell::new(0_usize));
+    editor.update(cx, {
+        let reveal_requests = Rc::clone(&reveal_requests);
+        move |_, cx| {
+            cx.subscribe(
+                &cx.entity(),
+                move |_, _, event: &crate::RichEditorEvent, _| {
+                    if matches!(event, crate::RichEditorEvent::RequestRevealSelection { .. }) {
+                        reveal_requests.set(reveal_requests.get() + 1);
+                    }
+                },
+            )
+            .detach();
+        }
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    editor.update(cx, |editor, cx| {
+        assert!(
+            editor.align_source_span_to_top(SourceSpan::empty_at(Utf8Offset::new(navigation)), cx,)
+        );
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+
+    let (before_y, before_scroll, before_maximum, revision, undo_len) =
+        editor.read_with(cx, |editor, cx| {
+            (
+                anchor_window_y(editor, first_anchor, cx),
+                f32::from(editor.state_ref().scroll_y),
+                editor.state_ref().block_viewport.total_height()
+                    - editor
+                        .viewport_bounds()
+                        .map_or(0.0, |bounds| f32::from(bounds.size.height)),
+                editor.document().read(cx).revision(),
+                editor.document().read(cx).undo_history().undo_len(),
+            )
+        });
+    editor.update(cx, |editor, cx| {
+        assert!(matches!(
+            editor.focus_source_block_at(first_anchor, cx),
+            Ok(true)
+        ));
+    });
+    assert_eq!(
+        reveal_requests.get(),
+        0,
+        "focused activation must not emit an integration reveal request"
+    );
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let (focused_y, focused_scroll, focused_maximum) = editor.read_with(cx, |editor, cx| {
+        (
+            anchor_window_y(editor, first_anchor, cx),
+            f32::from(editor.state_ref().scroll_y),
+            editor.state_ref().block_viewport.total_height()
+                - editor
+                    .viewport_bounds()
+                    .map_or(0.0, |bounds| f32::from(bounds.size.height)),
+        )
+    });
+    eprintln!(
+        "focused viewport evidence: before_y={before_y} before_scroll={before_scroll} before_maximum={before_maximum} focused_y={focused_y} focused_scroll={focused_scroll} focused_maximum={focused_maximum}"
+    );
+    assert!(
+        (focused_y - before_y).abs() <= 1.0,
+        "focused anchor moved from {before_y} to {focused_y}"
+    );
+    editor.read_with(cx, |editor, cx| {
+        let block = editor
+            .projection()
+            .and_then(|projection| projection.block_for_source(first_anchor.offset))
+            .unwrap_or_else(|| panic!("focused block index"));
+        let block_top = editor
+            .state_ref()
+            .block_viewport
+            .block_top(block)
+            .unwrap_or_else(|| panic!("focused block top"));
+        assert_ne!(f32::from(editor.state_ref().scroll_y), block_top);
+        assert_eq!(editor.document().read(cx).revision(), revision);
+        assert_eq!(
+            editor.document().read(cx).undo_history().undo_len(),
+            undo_len
+        );
+    });
+
+    editor.update(cx, |editor, cx| {
+        assert!(matches!(editor.clear_focused_source_block(cx), Ok(true)));
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let restored_y = editor.read_with(cx, |editor, cx| anchor_window_y(editor, first_anchor, cx));
+    assert!(
+        (restored_y - focused_y).abs() <= 1.0,
+        "restored anchor moved from {focused_y} to {restored_y}"
+    );
+}
+
+#[gpui::test]
+fn fifty_focused_block_switches_do_not_drift_or_overlap(cx: &mut TestAppContext) {
+    let (source, navigation, first, second) = focused_viewport_fixture();
+    let anchors = [
+        TextAnchor::after(Utf8Offset::new(first)),
+        TextAnchor::after(Utf8Offset::new(second)),
+    ];
+    let (editor, cx) = cx.add_window_view(|window, cx| {
+        let document = cx.new(|_| DocumentBuffer::from_text(&source));
+        let parsed = Arc::new(parse(document.read(cx)));
+        crate::editor::RichEditor::new(document, parsed, umark_theme::umark_light(), window, cx)
+            .unwrap_or_else(|error| panic!("alternating viewport editor: {error}"))
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    editor.update(cx, |editor, cx| {
+        editor.align_source_span_to_top(SourceSpan::empty_at(Utf8Offset::new(navigation)), cx);
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let mut cumulative_anchor_error = 0.0_f32;
+
+    for index in 0..50 {
+        let anchor = anchors[index % anchors.len()];
+        let before = editor.read_with(cx, |editor, cx| anchor_window_y(editor, anchor, cx));
+        editor.update(cx, |editor, cx| {
+            let result = editor.focus_source_block_at(anchor, cx);
+            assert!(matches!(result, Ok(true)), "switch {index}: {result:?}");
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        editor.read_with(cx, |editor, cx| {
+            let after = anchor_window_y(editor, anchor, cx);
+            cumulative_anchor_error += after - before;
+            assert!(
+                (after - before).abs() <= 1.0,
+                "switch {index} moved anchor from {before} to {after}"
+            );
+            let maximum = (editor.state_ref().block_viewport.total_height()
+                - editor
+                    .viewport_bounds()
+                    .map_or(0.0, |bounds| f32::from(bounds.size.height)))
+            .max(0.0);
+            assert!(f32::from(editor.state_ref().scroll_y) <= maximum);
+            assert!(crate::editor::mounted_layouts_do_not_overlap(
+                &editor.state_ref().layouts
+            ));
+        });
+    }
+    assert!(
+        cumulative_anchor_error.abs() <= 1.0,
+        "alternating activation accumulated {cumulative_anchor_error}px of correction error"
+    );
+}
+
+#[gpui::test]
+fn reveal_policies_keep_ordinary_selection_minimal_and_navigation_explicit(
+    cx: &mut TestAppContext,
+) {
+    let (source, navigation, first, _) = focused_viewport_fixture();
+    let first_anchor = TextAnchor::after(Utf8Offset::new(first));
+    let (editor, cx) = cx.add_window_view(|window, cx| {
+        let document = cx.new(|_| DocumentBuffer::from_text(&source));
+        let parsed = Arc::new(parse(document.read(cx)));
+        crate::editor::RichEditor::new(document, parsed, umark_theme::umark_light(), window, cx)
+            .unwrap_or_else(|error| panic!("reveal policy editor: {error}"))
+    });
+    let reveal_events = Rc::new(RefCell::new(Vec::new()));
+    editor.update(cx, {
+        let reveal_events = Rc::clone(&reveal_events);
+        move |_, cx| {
+            cx.subscribe(
+                &cx.entity(),
+                move |_, _, event: &crate::RichEditorEvent, _| {
+                    if let crate::RichEditorEvent::RequestRevealSelection { policy } = event {
+                        reveal_events.borrow_mut().push(*policy);
+                    }
+                },
+            )
+            .detach();
+        }
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    editor.update(cx, |editor, cx| {
+        editor.align_source_span_to_top(SourceSpan::empty_at(Utf8Offset::new(navigation)), cx);
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let before = editor.read_with(cx, |editor, _| f32::from(editor.state_ref().scroll_y));
+    editor.update(cx, |editor, cx| {
+        assert!(matches!(
+            editor.set_selection(Selection::collapsed(first_anchor), cx),
+            Ok(true)
+        ));
+        editor.request_selection_reveal(crate::RichRevealPolicy::ensure_visible(), cx);
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let after_ensure = editor.read_with(cx, |editor, _| f32::from(editor.state_ref().scroll_y));
+    assert_eq!(after_ensure, before, "visible selection must not scroll");
+    assert!(
+        reveal_events
+            .borrow()
+            .iter()
+            .any(|policy| matches!(policy, crate::RichRevealPolicy::EnsureVisible { .. }))
+    );
+    assert!(
+        !reveal_events
+            .borrow()
+            .iter()
+            .any(|policy| matches!(policy, crate::RichRevealPolicy::AlignTop))
+    );
+
+    editor.update(cx, |editor, cx| {
+        editor
+            .set_selection_without_reveal(Selection::collapsed(first_anchor), cx)
+            .unwrap_or_else(|error| panic!("explicit navigation selection: {error}"));
+        assert!(editor.align_source_span_to_top(SourceSpan::empty_at(first_anchor.offset), cx,));
+    });
+    editor.read_with(cx, |editor, _| {
+        let block = editor
+            .projection()
+            .and_then(|projection| projection.block_for_source(first_anchor.offset))
+            .unwrap_or_else(|| panic!("explicit reveal block"));
+        assert_eq!(
+            f32::from(editor.state_ref().scroll_y),
+            editor
+                .state_ref()
+                .block_viewport
+                .block_top(block)
+                .unwrap_or_else(|| panic!("explicit reveal top"))
+        );
+    });
+}
+
 #[test]
 fn horizontal_navigation_stops_at_each_cross_segment_grapheme_edge() {
     let document = DocumentBuffer::from_text("a\nb");

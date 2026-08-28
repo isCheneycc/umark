@@ -95,6 +95,30 @@ sequence is unchanged, invalidate the active block, and clear only frame-local
 paint data. A changed block count or changed top-level structure is the only
 normal path that recreates the complete estimated index.
 
+## Viewport reveal semantics
+
+Focused-source activation is not navigation. A pointer click on an already
+visible block captures the exact `TextAnchor` and its viewport-relative y
+before changing the projection. After the final one- or two-pass measurement,
+the editor consumes that anchor once, corrects `scroll_y`, clamps it to the
+valid document extent, and re-aligns the final layouts without another shape
+pass. Rich → source, source → Rich, and source A → B therefore preserve the
+clicked location instead of aligning the block to the top.
+
+Reveal intent is explicit:
+
+- `PreserveViewport` is used for pointer activation and focused presentation
+  switches.
+- `EnsureVisible` is used for keyboard movement, committed input, Undo/Redo,
+  and IME. It scrolls only the missing distance outside a 16 px safe area.
+- `AlignTop` is reserved for Outline, fragment navigation, and explicit
+  restored-heading requests.
+
+`align_source_span_to_top` documents this navigation-only contract.
+`reveal_source_span` remains a compatible explicit-navigation wrapper; neither
+is called by ordinary pointer selection. The source anchor, never a
+`RenderNodeId`, remains the identity across projection reconciliation.
+
 ## Supported and rejected blocks
 
 Focused source requires a parser/render identity match, a supported top-level
@@ -140,3 +164,9 @@ same-frame multiline-list reflow, monotonic mounted origins, non-overlapping
 bounds, and preservation of unrelated block measurements. The controlled
 first-frame measurement was 96 px in Rich presentation, 80 px as exact focused
 source, and 80 px for both the focused bottom and following-block top.
+
+V1D adds minimal-scroll pure geometry, visible middle/top/bottom boundary
+coverage, Rich/source restoration, explicit AlignTop navigation, ordinary
+Selection policy checks, and 50 alternating focused-block activations. The
+middle-viewport anchor remained at y = 312 px with `scroll_y = 192 px` before
+and after activation; no revision or Undo item was created.

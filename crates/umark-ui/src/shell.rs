@@ -7145,7 +7145,7 @@ impl UmarkRoot {
             RichEditorEvent::ImageResourceRequested { ticket } => {
                 self.load_rich_image_resource(session_id, ticket, cx);
             }
-            RichEditorEvent::RequestRevealSelection => {
+            RichEditorEvent::RequestRevealSelection { policy } => {
                 let editor =
                     self.sessions
                         .get(&session_id)
@@ -7159,7 +7159,7 @@ impl UmarkRoot {
                         });
                 if let Some(editor) = editor {
                     editor.update(cx, |editor, cx| {
-                        editor.reveal_source_span(editor.selection().ordered_span(), cx);
+                        editor.request_selection_reveal(policy, cx);
                     });
                 }
             }
@@ -14589,8 +14589,8 @@ impl UmarkRoot {
         } else if targets.rich {
             let selection = Selection::collapsed_at(reveal.source_span.start(), AnchorBias::After);
             let revealed = rich.update(cx, |editor, cx| {
-                let selected = editor.set_selection(selection, cx);
-                let revealed = editor.reveal_source_span(reveal.source_span, cx);
+                let selected = editor.set_selection_without_reveal(selection, cx);
+                let revealed = editor.align_source_span_to_top(reveal.source_span, cx);
                 if targets.focus_rich {
                     editor.focus(window, cx);
                 }

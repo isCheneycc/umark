@@ -141,3 +141,12 @@ All 15 checks are **Pending** until the user validates the exact candidate:
 
 No Hosted RC3, Step 16D, Tag, GitHub Release, notarization, DMG publication, or
 public release action is part of this handoff.
+
+## V1D successor
+
+Manual review of the V1C candidate exposed an independent viewport behavior:
+focused activation emitted the generic selection-reveal event, and the Shell
+interpreted it as AlignTop. Step 16C-V1D replaces that semantic merge with
+source-anchor preservation for pointer activation, minimal EnsureVisible for
+caret movement/input, and explicit AlignTop for Outline navigation. V1C's
+two-pass reflow and both existing candidate bundles remain unchanged.

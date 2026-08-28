@@ -26,6 +26,7 @@ use unicode_segmentation::UnicodeSegmentation as _;
 use crate::events::RichEditorEvent;
 use crate::input::{RichInputError, RichInputOutcome};
 use crate::projection::{ProjectionError, RichBlockKind, RichProjection};
+use crate::viewport_reveal::{PendingViewportAnchor, RichRevealPolicy};
 
 /// Failure at the formal Rich Editor boundary.
 #[derive(Debug)]
@@ -207,6 +208,7 @@ pub struct RichEditor {
     image_resources: crate::image_resource::RichImageResourceStore,
     image_requests_deferred: bool,
     pending_scroll_restore: Option<RichScrollPosition>,
+    pending_viewport_anchor: Option<PendingViewportAnchor>,
     _subscriptions: [Subscription; 2],
 }
 
@@ -271,6 +273,7 @@ impl RichEditor {
             image_resources: crate::image_resource::RichImageResourceStore::default(),
             image_requests_deferred: false,
             pending_scroll_restore: None,
+            pending_viewport_anchor: None,
             _subscriptions: [focus_subscription, blur_subscription],
         }
     }
@@ -354,7 +357,8 @@ impl RichEditor {
             .require_projection()?
             .block_for_source(anchor.offset)
             .ok_or(RichEditorError::ProjectionPending)?;
-        self.activate_focused_source_block(block_index, anchor, cx)
+        let viewport_anchor = self.preserved_viewport_anchor(anchor, None, cx);
+        self.activate_focused_source_block(block_index, anchor, viewport_anchor, cx)
     }
 
     /// Returns the active source block to its parser-backed rich presentation.
@@ -368,6 +372,7 @@ impl RichEditor {
         if self.document.read(cx).composition().is_some() {
             return Err(RichEditorError::CompositionActive);
         }
+        let viewport_anchor = self.preserved_viewport_anchor(self.state.selection.head, None, cx);
         let Some(mut focused) = self.focused_source_block.take() else {
             return Ok(false);
         };
@@ -388,6 +393,9 @@ impl RichEditor {
         self.state.invalidate_block_layout(focused.block_index);
         self.state.layout_revision = projection.revision();
         self.image_requests_deferred = true;
+        if let Some(viewport_anchor) = viewport_anchor {
+            self.pending_viewport_anchor = Some(viewport_anchor);
+        }
         cx.notify();
         Ok(true)
     }
@@ -396,6 +404,7 @@ impl RichEditor {
         &mut self,
         block_index: usize,
         selection_anchor: TextAnchor,
+        viewport_anchor: Option<PendingViewportAnchor>,
         cx: &mut Context<Self>,
     ) -> Result<bool, RichEditorError> {
         if self
@@ -404,7 +413,11 @@ impl RichEditor {
             .is_some_and(|focused| focused.block_index == block_index)
         {
             let selection = Selection::collapsed(selection_anchor);
-            let _ = self.set_selection(selection, cx)?;
+            let _ = self.set_selection_without_reveal(selection, cx)?;
+            if let Some(viewport_anchor) = viewport_anchor {
+                self.pending_viewport_anchor = Some(viewport_anchor);
+                cx.notify();
+            }
             return Ok(false);
         }
         if self.focused_source_block.is_some() {
@@ -453,7 +466,9 @@ impl RichEditor {
         cx.emit(RichEditorEvent::SelectionChanged {
             selection: self.state.selection,
         });
-        cx.emit(RichEditorEvent::RequestRevealSelection);
+        if let Some(viewport_anchor) = viewport_anchor {
+            self.pending_viewport_anchor = Some(viewport_anchor);
+        }
         cx.notify();
         Ok(true)
     }
@@ -1522,8 +1537,84 @@ impl RichEditor {
         self.state.last_error.as_deref()
     }
 
-    /// Requests reveal of an exact source span without changing selection.
-    pub fn reveal_source_span(&mut self, source_span: SourceSpan, cx: &mut Context<Self>) -> bool {
+    fn source_anchor_window_y(&self, source_anchor: TextAnchor, cx: &App) -> Option<f32> {
+        let projection = self.projection.as_ref()?;
+        let visual = projection
+            .source_anchor_to_visual_utf16(self.document.read(cx), source_anchor)
+            .ok()?;
+        crate::selection_geometry::caret_bounds(&self.state.layouts, visual)
+            .map(|bounds| f32::from(bounds.origin.y))
+    }
+
+    fn preserved_viewport_anchor(
+        &self,
+        source_anchor: TextAnchor,
+        fallback_window_y: Option<f32>,
+        cx: &App,
+    ) -> Option<PendingViewportAnchor> {
+        let viewport = self.state.viewport_bounds?;
+        let window_y = self
+            .source_anchor_window_y(source_anchor, cx)
+            .or(fallback_window_y)?;
+        let viewport_y = window_y - f32::from(viewport.origin.y);
+        if !viewport_y.is_finite() {
+            return None;
+        }
+        Some(PendingViewportAnchor::preserve(
+            source_anchor,
+            viewport_y.clamp(0.0, f32::from(viewport.size.height)),
+        ))
+    }
+
+    /// Applies an explicit selection reveal policy without changing selection.
+    pub fn request_selection_reveal(
+        &mut self,
+        policy: RichRevealPolicy,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        match policy {
+            RichRevealPolicy::PreserveViewport => {
+                let Some(pending) =
+                    self.preserved_viewport_anchor(self.state.selection.head, None, cx)
+                else {
+                    return false;
+                };
+                self.pending_viewport_anchor = Some(pending);
+                cx.notify();
+                true
+            }
+            RichRevealPolicy::EnsureVisible { margin } => {
+                if !margin.is_finite() || margin.is_sign_negative() {
+                    self.state.record_error(
+                        "selection reveal",
+                        "ensure-visible margin must be finite and non-negative",
+                    );
+                    cx.notify();
+                    return false;
+                }
+                self.pending_viewport_anchor = Some(PendingViewportAnchor::ensure_visible(
+                    self.state.selection.head,
+                    margin,
+                ));
+                cx.notify();
+                true
+            }
+            RichRevealPolicy::AlignTop => {
+                self.align_source_span_to_top(self.state.selection.ordered_span(), cx)
+            }
+        }
+    }
+
+    /// Intentionally aligns the block owning `source_span` to the viewport top.
+    ///
+    /// This API is reserved for explicit navigation such as Outline rows,
+    /// relative-link fragments, and restored headings. It must not be used for
+    /// ordinary pointer selection or focused-source activation.
+    pub fn align_source_span_to_top(
+        &mut self,
+        source_span: SourceSpan,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let valid = {
             let document = self.document.read(cx);
             document.utf8_to_char(source_span.start()).is_ok()
@@ -1532,12 +1623,18 @@ impl RichEditor {
         if !valid || self.state.reveal_span == Some(source_span) {
             return false;
         }
+        self.pending_viewport_anchor = None;
         self.state.reveal_span = Some(source_span);
         if let Some(projection) = &self.projection
             && let Some(block) = projection.block_for_source(source_span.start())
             && let Some(top) = self.state.block_viewport.block_top(block)
         {
-            let requested = gpui::px(top.max(0.0));
+            let viewport_height = self
+                .state
+                .viewport_bounds
+                .map_or(0.0, |bounds| f32::from(bounds.size.height));
+            let maximum = (self.state.block_viewport.total_height() - viewport_height).max(0.0);
+            let requested = gpui::px(top.clamp(0.0, maximum));
             if self.state.scroll_y != requested {
                 self.state.scroll_y = requested;
                 cx.emit(RichEditorEvent::ScrollPositionChanged);
@@ -1547,10 +1644,36 @@ impl RichEditor {
         true
     }
 
+    /// Backward-compatible explicit reveal; intentionally aligns to the top.
+    ///
+    /// Ordinary pointer selection must use viewport preservation instead.
+    pub fn reveal_source_span(&mut self, source_span: SourceSpan, cx: &mut Context<Self>) -> bool {
+        self.align_source_span_to_top(source_span, cx)
+    }
+
     /// Installs one exact canonical source selection.
     pub fn set_selection(
         &mut self,
         selection: Selection,
+        cx: &mut Context<Self>,
+    ) -> Result<bool, RichEditorError> {
+        self.set_selection_with_reveal(selection, Some(RichRevealPolicy::ensure_visible()), cx)
+    }
+
+    /// Installs a selection for explicit container navigation without queuing
+    /// ordinary caret reveal. The caller must apply its navigation policy.
+    pub fn set_selection_without_reveal(
+        &mut self,
+        selection: Selection,
+        cx: &mut Context<Self>,
+    ) -> Result<bool, RichEditorError> {
+        self.set_selection_with_reveal(selection, None, cx)
+    }
+
+    fn set_selection_with_reveal(
+        &mut self,
+        selection: Selection,
+        reveal_policy: Option<RichRevealPolicy>,
         cx: &mut Context<Self>,
     ) -> Result<bool, RichEditorError> {
         {
@@ -1599,7 +1722,9 @@ impl RichEditor {
             self.set_pending_inline_format(pending.retained_for_selection(selection), cx);
         }
         cx.emit(RichEditorEvent::SelectionChanged { selection });
-        cx.emit(RichEditorEvent::RequestRevealSelection);
+        if let Some(policy) = reveal_policy {
+            cx.emit(RichEditorEvent::RequestRevealSelection { policy });
+        }
         cx.notify();
         Ok(true)
     }
@@ -2741,6 +2866,9 @@ impl RichEditor {
                 self.state.caret_bounds = None;
                 self.state.pending_reparse |= should_parse;
                 cx.emit(RichEditorEvent::SelectionChanged { selection });
+                cx.emit(RichEditorEvent::RequestRevealSelection {
+                    policy: RichRevealPolicy::ensure_visible(),
+                });
                 if should_parse {
                     cx.emit(RichEditorEvent::DocumentChanged { revision });
                     cx.emit(RichEditorEvent::RequestReparse { revision });
@@ -2778,6 +2906,9 @@ impl RichEditor {
                 self.state.layouts.clear();
                 self.projection = None;
                 cx.emit(RichEditorEvent::SelectionChanged { selection });
+                cx.emit(RichEditorEvent::RequestRevealSelection {
+                    policy: RichRevealPolicy::ensure_visible(),
+                });
                 cx.emit(RichEditorEvent::DocumentChanged { revision });
                 cx.emit(RichEditorEvent::RequestReparse { revision });
             }
@@ -4118,7 +4249,13 @@ impl RichEditor {
                         cx.notify();
                         return;
                     }
-                    if let Err(error) = self.activate_focused_source_block(block_index, anchor, cx)
+                    let viewport_anchor = self.preserved_viewport_anchor(
+                        anchor,
+                        Some(f32::from(event.position.y)),
+                        cx,
+                    );
+                    if let Err(error) =
+                        self.activate_focused_source_block(block_index, anchor, viewport_anchor, cx)
                     {
                         self.record_error("focused block activation", error, cx);
                         return;
@@ -4128,7 +4265,7 @@ impl RichEditor {
                 {
                     Ok(selection) => {
                         self.drag_anchor = (event.click_count == 1).then_some(selection.anchor);
-                        if let Err(error) = self.set_selection(selection, cx) {
+                        if let Err(error) = self.set_selection_without_reveal(selection, cx) {
                             self.record_error("pointer selection", error, cx);
                         }
                     }
@@ -4562,8 +4699,6 @@ struct RichLayoutPass {
 #[derive(Clone, Debug)]
 struct RichMeasurementPass {
     changed: bool,
-    _generation_before: u64,
-    _generation_after: u64,
     failure: Option<String>,
 }
 
@@ -4610,7 +4745,6 @@ fn apply_rich_measurements(
         .map(|layout| (layout.block_index, f32::from(layout.height)))
         .collect();
     editor.update(cx, |editor, _| {
-        let generation_before = editor.state.block_viewport.generation();
         let scroll_y = f32::from(editor.state.scroll_y);
         let scroll_anchor = editor
             .state
@@ -4643,12 +4777,7 @@ fn apply_rich_measurements(
         {
             editor.state.scroll_y = px(top + within.min(height));
         }
-        RichMeasurementPass {
-            changed,
-            _generation_before: generation_before,
-            _generation_after: editor.state.block_viewport.generation(),
-            failure,
-        }
+        RichMeasurementPass { changed, failure }
     })
 }
 
@@ -4669,6 +4798,76 @@ pub(crate) fn align_layouts_to_measured_prefix(
             line.origin.y += delta;
         }
     }
+}
+
+fn apply_pending_viewport_anchor(
+    editor: &Entity<RichEditor>,
+    layouts: &mut [crate::editor_state::LaidOutRichBlock],
+    bounds: Bounds<Pixels>,
+    cx: &mut App,
+) -> Result<(), String> {
+    let Some(pending) = editor.update(cx, |editor, _| editor.pending_viewport_anchor.take()) else {
+        return Ok(());
+    };
+    let (caret, current_scroll, maximum_scroll) = {
+        let editor = editor.read(cx);
+        let projection = editor
+            .projection
+            .as_ref()
+            .ok_or_else(|| String::from("viewport anchor requires an accepted projection"))?;
+        let visual = projection
+            .source_anchor_to_visual_utf16(editor.document.read(cx), pending.source_anchor)
+            .map_err(|error| format!("viewport anchor source mapping failed: {error}"))?;
+        let caret = crate::selection_geometry::caret_bounds(layouts, visual)
+            .ok_or_else(|| String::from("viewport anchor is not mounted after bounded reflow"))?;
+        let maximum =
+            (editor.state.block_viewport.total_height() - f32::from(bounds.size.height)).max(0.0);
+        (caret, f32::from(editor.state.scroll_y), maximum)
+    };
+    let delta = match pending.policy {
+        RichRevealPolicy::PreserveViewport => {
+            let viewport_y = pending.viewport_y.ok_or_else(|| {
+                String::from("preserve-viewport policy requires a viewport-relative anchor")
+            })?;
+            f32::from(caret.origin.y) - (f32::from(bounds.origin.y) + viewport_y)
+        }
+        RichRevealPolicy::EnsureVisible { margin } => {
+            let effective_margin = margin.min(f32::from(bounds.size.height) / 2.0);
+            crate::viewport_reveal::minimal_scroll_delta(
+                f32::from(caret.origin.y),
+                f32::from(caret.origin.y + caret.size.height),
+                f32::from(bounds.origin.y),
+                f32::from(bounds.origin.y + bounds.size.height),
+                effective_margin,
+            )
+            .map_err(str::to_owned)?
+        }
+        RichRevealPolicy::AlignTop => {
+            return Err(String::from(
+                "align-top policy must use the explicit source-span navigation path",
+            ));
+        }
+    };
+    if !delta.is_finite() {
+        return Err(String::from(
+            "viewport anchor correction produced a non-finite delta",
+        ));
+    }
+    let requested = (current_scroll + delta).clamp(0.0, maximum_scroll);
+    let changed = requested != current_scroll;
+    if changed {
+        editor.update(cx, |editor, _| {
+            editor.state.scroll_y = px(requested);
+        });
+        let editor = editor.read(cx);
+        align_layouts_to_measured_prefix(
+            layouts,
+            &editor.state.block_viewport,
+            bounds,
+            editor.state.scroll_y,
+        );
+    }
+    Ok(())
 }
 
 pub(crate) fn mounted_layouts_do_not_overlap(
@@ -4727,12 +4926,21 @@ impl Element for RichEditorElement {
         let active_block = {
             let editor = self.editor.read(cx);
             let document = editor.document.read(cx);
-            document.composition().and_then(|composition| {
-                editor
-                    .projection
-                    .as_ref()?
-                    .block_for_source(composition.current_range().start())
-            })
+            document
+                .composition()
+                .and_then(|composition| {
+                    editor
+                        .projection
+                        .as_ref()?
+                        .block_for_source(composition.current_range().start())
+                })
+                .or_else(|| {
+                    let pending = editor.pending_viewport_anchor?;
+                    editor
+                        .projection
+                        .as_ref()?
+                        .block_for_source(pending.source_anchor.offset)
+                })
         };
         let scroll_y_before = self.editor.read(cx).state.scroll_y;
         self.editor.update(cx, |editor, _| {
@@ -4740,44 +4948,16 @@ impl Element for RichEditorElement {
                 let _ = editor.apply_validated_scroll_position(pending);
             }
         });
-        let previous_width = self
-            .editor
-            .read(cx)
-            .state
-            .viewport_bounds
-            .map(|viewport| viewport.size.width);
-        let _width_changed = previous_width.is_some_and(|width| width != bounds.size.width);
-        let _focused_before = {
-            let editor = self.editor.read(cx);
-            editor.focused_source_block.as_ref().map(|focused| {
-                (
-                    focused.block_index,
-                    editor
-                        .state
-                        .block_viewport
-                        .block_height(focused.block_index),
-                    editor
-                        .state
-                        .block_viewport
-                        .block_top(focused.block_index.saturating_add(1)),
-                )
-            })
-        };
-
-        let mut _pass_count = 1_u8;
         let mut layout_pass =
             shape_rich_layout_pass(&self.editor, bounds, active_block, window, cx);
         let mut first_measurement = RichMeasurementPass {
             changed: false,
-            _generation_before: self.editor.read(cx).state.block_viewport.generation(),
-            _generation_after: self.editor.read(cx).state.block_viewport.generation(),
             failure: None,
         };
         let mut second_measurement = None;
         if layout_pass.failure.is_none() {
             first_measurement = apply_rich_measurements(&self.editor, &layout_pass.layouts, cx);
             if first_measurement.failure.is_none() && first_measurement.changed {
-                _pass_count = 2;
                 layout_pass =
                     shape_rich_layout_pass(&self.editor, bounds, active_block, window, cx);
                 if layout_pass.failure.is_none() {
@@ -4807,6 +4987,12 @@ impl Element for RichEditorElement {
                     .as_ref()
                     .and_then(|measurement| measurement.failure.clone())
             });
+        if failure.is_none()
+            && let Err(error) =
+                apply_pending_viewport_anchor(&self.editor, &mut layouts, bounds, cx)
+        {
+            failure = Some(error);
+        }
         if failure.is_none() && !mounted_layouts_do_not_overlap(&layouts) {
             failure = Some(String::from(
                 "bounded reflow produced overlapping mounted block bounds",
@@ -4834,39 +5020,6 @@ impl Element for RichEditorElement {
                     break;
                 }
             }
-        }
-
-        #[cfg(debug_assertions)]
-        if _width_changed || first_measurement.changed || second_measurement.is_some() {
-            let focused_after =
-                _focused_before.map(|(block_index, before_height, before_next_top)| {
-                    let editor = self.editor.read(cx);
-                    let shaped_height = layouts
-                        .iter()
-                        .find(|layout| layout.block_index == block_index)
-                        .map(|layout| layout.height);
-                    let recorded_height = editor.state.block_viewport.block_height(block_index);
-                    let next_top = editor
-                        .state
-                        .block_viewport
-                        .block_top(block_index.saturating_add(1));
-                    (
-                        block_index,
-                        before_height,
-                        shaped_height,
-                        recorded_height,
-                        before_next_top,
-                        next_top,
-                    )
-                });
-            eprintln!(
-                "rich bounded reflow: width_changed={_width_changed} pass_count={_pass_count} first_measurement_changed={} first_generation={}=>{} second_measurement={:?} focused={focused_after:?} overlap_free={}",
-                first_measurement.changed,
-                first_measurement._generation_before,
-                first_measurement._generation_after,
-                second_measurement,
-                mounted_layouts_do_not_overlap(&layouts),
-            );
         }
 
         self.editor.update(cx, |editor, editor_cx| {

@@ -262,10 +262,9 @@ impl RichEditorDemo {
                 };
                 cx.notify();
             }
-            RichEditorEvent::RequestRevealSelection => {
-                let span = self.editor.read(cx).selection().ordered_span();
+            RichEditorEvent::RequestRevealSelection { policy } => {
                 self.editor
-                    .update(cx, |editor, cx| editor.reveal_source_span(span, cx));
+                    .update(cx, |editor, cx| editor.request_selection_reveal(policy, cx));
             }
             RichEditorEvent::SelectionChanged { .. }
             | RichEditorEvent::FocusChanged { .. }

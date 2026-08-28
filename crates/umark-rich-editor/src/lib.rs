@@ -51,6 +51,8 @@ pub mod task_list;
 pub mod thematic_break;
 /// GPUI theme adapter for semantic Rich Editor tokens.
 pub mod theme;
+/// Source-anchored viewport preservation and explicit reveal policies.
+pub mod viewport_reveal;
 pub mod virtualization;
 /// Typed prefix index for the platform-visible document.
 pub mod visual_text_index;
@@ -88,6 +90,7 @@ pub use semantic_projection::{
     BoundedText, CodeSemanticDescriptor, ImageResourceKind, ImageSemanticDescriptor,
     RawSemanticDescriptor, RichSemanticRegion, RichSemanticRegionKind, TableCellSemanticDescriptor,
 };
+pub use viewport_reveal::{RichRevealPolicy, minimal_scroll_delta};
 pub use visual_text_index::{
     VisualDocumentIndex, VisualRange, VisualUtf8Offset, VisualUtf16Offset,
 };

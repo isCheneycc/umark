@@ -7,7 +7,7 @@
 use umark_document::{DocumentRevision, Selection, SourceSpan};
 
 /// Observable changes emitted by the Rich Editor integration boundary.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum RichEditorEvent {
     /// Committed source bytes changed through the editor.
     DocumentChanged {
@@ -67,8 +67,11 @@ pub enum RichEditorEvent {
         /// Exact revision/node/span/generation identity for the bounded job.
         ticket: crate::image_resource::ImageResourceTicket,
     },
-    /// The container should scroll the selection into view.
-    RequestRevealSelection,
+    /// The container should apply one explicit selection reveal policy.
+    RequestRevealSelection {
+        /// Preserve, minimally reveal, or intentionally align the selection.
+        policy: crate::viewport_reveal::RichRevealPolicy,
+    },
     /// The renderer-neutral, source-anchored vertical scroll position changed.
     ///
     /// The event carries no GPUI geometry. Persistence callers capture the
