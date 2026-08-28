@@ -384,7 +384,8 @@ impl RichEditor {
             return Err(RichEditorError::ProjectionPending);
         }
         projection.restore_focused_source(focused.block_index, restore)?;
-        self.state.reset_blocks(projection.blocks().len());
+        self.state.invalidate_block_measurement(focused.block_index);
+        self.state.invalidate_block_layout(focused.block_index);
         self.state.layout_revision = projection.revision();
         self.image_requests_deferred = true;
         cx.notify();
@@ -444,11 +445,8 @@ impl RichEditor {
         self.block_input_origin = None;
         self.pending_block_input = None;
         self.set_pending_inline_format(None, cx);
-        self.state.reset_blocks(
-            self.projection
-                .as_ref()
-                .map_or(0, |projection| projection.blocks().len()),
-        );
+        self.state.invalidate_block_measurement(block_index);
+        self.state.invalidate_block_layout(block_index);
         self.state.layout_revision = revision;
         self.state.selection = Selection::collapsed(selection_anchor);
         self.preferred_vertical_x = None;
@@ -465,34 +463,60 @@ impl RichEditor {
         block_index: usize,
         block: &crate::projection::RichBlockProjection,
     ) -> bool {
-        let special_fence = parsed
-            .and_then(|parsed| {
-                let parsed_block = parsed.block_tree.blocks.get(block_index)?;
-                let render_block = parsed.render_document.blocks.get(block_index)?;
-                (parsed_block.id == render_block.id).then_some(render_block)
-            })
-            .is_some_and(|render_block| {
-                matches!(
-                    &render_block.kind,
-                    umark_render_model::RenderBlockKind::CodeBlock(code)
-                        if code.language.as_deref().is_some_and(|language| {
-                            matches!(
-                                language.to_ascii_lowercase().as_str(),
-                                "mermaid" | "plantuml" | "puml"
-                            )
-                        })
-                )
-            });
-        block.permits_identity_editing()
-            && !special_fence
-            && !matches!(
-                block.kind,
-                RichBlockKind::ThematicBreak
-                    | RichBlockKind::Table
-                    | RichBlockKind::Raw(_)
-                    | RichBlockKind::RawFallback
-                    | RichBlockKind::PendingReparse
+        let parsed_render_block = parsed.and_then(|parsed| {
+            let parsed_block = parsed.block_tree.blocks.get(block_index)?;
+            let render_block = parsed.render_document.blocks.get(block_index)?;
+            (parsed_block.id == render_block.id).then_some((parsed_block, render_block))
+        });
+        let special_fence = parsed_render_block.is_some_and(|(_, render_block)| {
+            matches!(
+                &render_block.kind,
+                umark_render_model::RenderBlockKind::CodeBlock(code)
+                    if code.language.as_deref().is_some_and(|language| {
+                        matches!(
+                            language.to_ascii_lowercase().as_str(),
+                            "mermaid" | "plantuml" | "puml"
+                        )
+                    })
             )
+        });
+        let parser_supported = parsed_render_block.is_some_and(|(parsed_block, render_block)| {
+            let lossless =
+                parsed_block.editability == umark_markdown::Editability::LosslessEditable;
+            match render_block.kind {
+                umark_render_model::RenderBlockKind::Paragraph(_) => {
+                    lossless
+                        && block.permits_identity_editing()
+                        && matches!(
+                            block.kind,
+                            RichBlockKind::Paragraph | RichBlockKind::SyntheticEmpty
+                        )
+                }
+                umark_render_model::RenderBlockKind::Heading(_) => {
+                    lossless
+                        && block.permits_identity_editing()
+                        && matches!(block.kind, RichBlockKind::Heading(_))
+                }
+                umark_render_model::RenderBlockKind::List(_) => {
+                    parsed_block.kind == umark_markdown::ParsedBlockKind::List
+                }
+                umark_render_model::RenderBlockKind::BlockQuote(_) => {
+                    lossless
+                        && block.permits_identity_editing()
+                        && block.kind == RichBlockKind::BlockQuote
+                }
+                umark_render_model::RenderBlockKind::CodeBlock(_) => {
+                    lossless
+                        && block.permits_identity_editing()
+                        && block.kind == RichBlockKind::FencedCode
+                }
+                umark_render_model::RenderBlockKind::Table(_)
+                | umark_render_model::RenderBlockKind::ThematicBreak
+                | umark_render_model::RenderBlockKind::Raw(_) => false,
+            }
+        });
+        parser_supported
+            && !special_fence
             && crate::virtualization::fallback_for_source_len(block.source_span.len_bytes())
                 .is_none()
     }
@@ -608,6 +632,18 @@ impl RichEditor {
             )
             .transpose()?;
         let block_count = projection.blocks().len();
+        let structure_unchanged = self.projection.as_ref().is_some_and(|current| {
+            current.blocks().len() == projection.blocks().len()
+                && current
+                    .blocks()
+                    .iter()
+                    .zip(projection.blocks())
+                    .all(|(before, after)| before.kind == after.kind)
+        });
+        let measurement_target = focused_source_block.as_ref().map_or_else(
+            || projection.block_for_source(selection.head.offset),
+            |focused| Some(focused.block_index),
+        );
         let revision = projection.revision();
         self.parsed = Some(parsed);
         self.projection = Some(projection);
@@ -632,7 +668,14 @@ impl RichEditor {
             self.set_pending_inline_format(pending.retained_for_selection(selection), cx);
         }
         self.state.pending_reparse = false;
-        self.state.reset_blocks(block_count);
+        if structure_unchanged && self.state.block_viewport.len() == block_count {
+            self.state.invalidate_layouts_preserving_measurements();
+            if let Some(block_index) = measurement_target {
+                self.state.invalidate_block_measurement(block_index);
+            }
+        } else {
+            self.state.reset_blocks(block_count);
+        }
         if let Some(scroll) = reconciled_scroll
             && let Some(top) = self.state.block_viewport.block_top(scroll.block_index)
         {
@@ -2647,6 +2690,14 @@ impl RichEditor {
                 let should_parse = outcome.should_parse();
                 if outcome.is_changed() {
                     self.migrate_focused_source_after_transaction(&outcome)?;
+                    if let Some(block_index) = self
+                        .focused_source_block
+                        .as_ref()
+                        .map(|focused| focused.block_index)
+                    {
+                        self.state.invalidate_block_measurement(block_index);
+                        self.state.invalidate_block_layout(block_index);
+                    }
                 }
                 if outcome.is_changed()
                     && let Some(current) = self.projection.take()
@@ -4503,6 +4554,133 @@ struct RichPrepaintState {
     content_mask: ContentMask<Pixels>,
 }
 
+struct RichLayoutPass {
+    layouts: Vec<crate::editor_state::LaidOutRichBlock>,
+    failure: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+struct RichMeasurementPass {
+    changed: bool,
+    _generation_before: u64,
+    _generation_after: u64,
+    failure: Option<String>,
+}
+
+fn shape_rich_layout_pass(
+    editor: &Entity<RichEditor>,
+    bounds: Bounds<Pixels>,
+    active_block: Option<usize>,
+    window: &mut Window,
+    cx: &App,
+) -> RichLayoutPass {
+    let plan = {
+        let editor = editor.read(cx);
+        editor.state.block_viewport.plan(
+            f32::from(editor.state.scroll_y),
+            f32::from(bounds.size.height),
+            active_block,
+        )
+    };
+    let mut layouts = Vec::new();
+    for block_index in plan.indices() {
+        match shape_block(editor.read(cx), block_index, bounds, window, cx) {
+            Ok(layout) => layouts.push(layout),
+            Err(error) => {
+                return RichLayoutPass {
+                    layouts,
+                    failure: Some(error.to_string()),
+                };
+            }
+        }
+    }
+    RichLayoutPass {
+        layouts,
+        failure: None,
+    }
+}
+
+fn apply_rich_measurements(
+    editor: &Entity<RichEditor>,
+    layouts: &[crate::editor_state::LaidOutRichBlock],
+    cx: &mut App,
+) -> RichMeasurementPass {
+    let measurements: Vec<_> = layouts
+        .iter()
+        .map(|layout| (layout.block_index, f32::from(layout.height)))
+        .collect();
+    editor.update(cx, |editor, _| {
+        let generation_before = editor.state.block_viewport.generation();
+        let scroll_y = f32::from(editor.state.scroll_y);
+        let scroll_anchor = editor
+            .state
+            .block_viewport
+            .block_at_y(scroll_y)
+            .and_then(|block| {
+                editor
+                    .state
+                    .block_viewport
+                    .block_top(block)
+                    .map(|top| (block, (scroll_y - top).max(0.0)))
+            });
+        let (changed, failure) = match editor
+            .state
+            .block_viewport
+            .set_measured_heights(&measurements)
+        {
+            Ok(changed) => (changed, None),
+            Err(error) => {
+                editor.state.record_error("rich block measurement", error);
+                (false, Some(error.to_string()))
+            }
+        };
+        if changed
+            && let Some((block, within)) = scroll_anchor
+            && let (Some(top), Some(height)) = (
+                editor.state.block_viewport.block_top(block),
+                editor.state.block_viewport.block_height(block),
+            )
+        {
+            editor.state.scroll_y = px(top + within.min(height));
+        }
+        RichMeasurementPass {
+            changed,
+            _generation_before: generation_before,
+            _generation_after: editor.state.block_viewport.generation(),
+            failure,
+        }
+    })
+}
+
+pub(crate) fn align_layouts_to_measured_prefix(
+    layouts: &mut [crate::editor_state::LaidOutRichBlock],
+    viewport: &crate::virtualization::BlockViewportIndex,
+    bounds: Bounds<Pixels>,
+    scroll_y: Pixels,
+) {
+    for layout in layouts {
+        let Some(top) = viewport.block_top(layout.block_index) else {
+            continue;
+        };
+        let final_y = bounds.origin.y + px(top) - scroll_y;
+        let delta = final_y - layout.origin.y;
+        layout.origin.y = final_y;
+        for line in &mut layout.lines {
+            line.origin.y += delta;
+        }
+    }
+}
+
+pub(crate) fn mounted_layouts_do_not_overlap(
+    layouts: &[crate::editor_state::LaidOutRichBlock],
+) -> bool {
+    let mut ordered: Vec<_> = layouts.iter().collect();
+    ordered.sort_by_key(|layout| layout.block_index);
+    ordered
+        .windows(2)
+        .all(|pair| pair[0].origin.y + pair[0].height <= pair[1].origin.y)
+}
+
 impl IntoElement for RichEditorElement {
     type Element = Self;
 
@@ -4556,68 +4734,142 @@ impl Element for RichEditorElement {
                     .block_for_source(composition.current_range().start())
             })
         };
-        let plan = {
+        let scroll_y_before = self.editor.read(cx).state.scroll_y;
+        self.editor.update(cx, |editor, _| {
+            if let Some(pending) = editor.pending_scroll_restore {
+                let _ = editor.apply_validated_scroll_position(pending);
+            }
+        });
+        let previous_width = self
+            .editor
+            .read(cx)
+            .state
+            .viewport_bounds
+            .map(|viewport| viewport.size.width);
+        let _width_changed = previous_width.is_some_and(|width| width != bounds.size.width);
+        let _focused_before = {
             let editor = self.editor.read(cx);
-            editor.state.block_viewport.plan(
-                f32::from(editor.state.scroll_y),
-                f32::from(bounds.size.height),
-                active_block,
-            )
+            editor.focused_source_block.as_ref().map(|focused| {
+                (
+                    focused.block_index,
+                    editor
+                        .state
+                        .block_viewport
+                        .block_height(focused.block_index),
+                    editor
+                        .state
+                        .block_viewport
+                        .block_top(focused.block_index.saturating_add(1)),
+                )
+            })
         };
-        let mut layouts = Vec::new();
-        let mut structured = RichStructuredPaint::default();
-        let mut failure = None;
-        for block_index in plan.indices() {
-            match shape_block(self.editor.read(cx), block_index, bounds, window, cx) {
-                Ok(mut layout) => {
-                    if self.editor.read(cx).block_display_mode(block_index)
-                        == crate::focused_source::RichBlockDisplayMode::Rich
-                        && let Err(error) = append_structured_presentation(
-                            self.editor.read(cx),
-                            &mut layout,
-                            bounds,
-                            window,
-                            &mut structured,
-                        )
-                    {
-                        failure = Some(error);
-                        break;
-                    }
-                    layouts.push(layout);
+
+        let mut _pass_count = 1_u8;
+        let mut layout_pass =
+            shape_rich_layout_pass(&self.editor, bounds, active_block, window, cx);
+        let mut first_measurement = RichMeasurementPass {
+            changed: false,
+            _generation_before: self.editor.read(cx).state.block_viewport.generation(),
+            _generation_after: self.editor.read(cx).state.block_viewport.generation(),
+            failure: None,
+        };
+        let mut second_measurement = None;
+        if layout_pass.failure.is_none() {
+            first_measurement = apply_rich_measurements(&self.editor, &layout_pass.layouts, cx);
+            if first_measurement.failure.is_none() && first_measurement.changed {
+                _pass_count = 2;
+                layout_pass =
+                    shape_rich_layout_pass(&self.editor, bounds, active_block, window, cx);
+                if layout_pass.failure.is_none() {
+                    second_measurement = Some(apply_rich_measurements(
+                        &self.editor,
+                        &layout_pass.layouts,
+                        cx,
+                    ));
                 }
-                Err(error) => {
-                    failure = Some(error.to_string());
+            }
+        }
+        let mut layouts = layout_pass.layouts;
+        {
+            let editor = self.editor.read(cx);
+            align_layouts_to_measured_prefix(
+                &mut layouts,
+                &editor.state.block_viewport,
+                bounds,
+                editor.state.scroll_y,
+            );
+        }
+        let mut failure = layout_pass
+            .failure
+            .or(first_measurement.failure.clone())
+            .or_else(|| {
+                second_measurement
+                    .as_ref()
+                    .and_then(|measurement| measurement.failure.clone())
+            });
+        if failure.is_none() && !mounted_layouts_do_not_overlap(&layouts) {
+            failure = Some(String::from(
+                "bounded reflow produced overlapping mounted block bounds",
+            ));
+            layouts.clear();
+        }
+        if failure.is_some() {
+            layouts.clear();
+        }
+
+        let mut structured = RichStructuredPaint::default();
+        if failure.is_none() {
+            for layout in &mut layouts {
+                if self.editor.read(cx).block_display_mode(layout.block_index)
+                    == crate::focused_source::RichBlockDisplayMode::Rich
+                    && let Err(error) = append_structured_presentation(
+                        self.editor.read(cx),
+                        layout,
+                        bounds,
+                        window,
+                        &mut structured,
+                    )
+                {
+                    failure = Some(error);
                     break;
                 }
             }
         }
+
+        #[cfg(debug_assertions)]
+        if _width_changed || first_measurement.changed || second_measurement.is_some() {
+            let focused_after =
+                _focused_before.map(|(block_index, before_height, before_next_top)| {
+                    let editor = self.editor.read(cx);
+                    let shaped_height = layouts
+                        .iter()
+                        .find(|layout| layout.block_index == block_index)
+                        .map(|layout| layout.height);
+                    let recorded_height = editor.state.block_viewport.block_height(block_index);
+                    let next_top = editor
+                        .state
+                        .block_viewport
+                        .block_top(block_index.saturating_add(1));
+                    (
+                        block_index,
+                        before_height,
+                        shaped_height,
+                        recorded_height,
+                        before_next_top,
+                        next_top,
+                    )
+                });
+            eprintln!(
+                "rich bounded reflow: width_changed={_width_changed} pass_count={_pass_count} first_measurement_changed={} first_generation={}=>{} second_measurement={:?} focused={focused_after:?} overlap_free={}",
+                first_measurement.changed,
+                first_measurement._generation_before,
+                first_measurement._generation_after,
+                second_measurement,
+                mounted_layouts_do_not_overlap(&layouts),
+            );
+        }
+
         self.editor.update(cx, |editor, editor_cx| {
-            let scroll_y_before = editor.state.scroll_y;
-            let previous_width = editor
-                .state
-                .viewport_bounds
-                .map(|viewport| viewport.size.width);
-            let width_changed = previous_width.is_some_and(|width| width != bounds.size.width);
-            let scroll_y = f32::from(editor.state.scroll_y);
-            let scroll_anchor =
-                editor
-                    .state
-                    .block_viewport
-                    .block_at_y(scroll_y)
-                    .and_then(|block| {
-                        editor
-                            .state
-                            .block_viewport
-                            .block_top(block)
-                            .map(|top| (block, (scroll_y - top).max(0.0)))
-                    });
-            if width_changed {
-                let block_count = editor
-                    .projection
-                    .as_ref()
-                    .map_or(0, |projection| projection.blocks().len());
-                editor.state.reset_blocks(block_count);
-            }
             editor.state.viewport_bounds = Some(bounds);
             editor.state.layouts = layouts.clone();
             editor.state.structured_hit_targets = structured.hit_targets.clone();
@@ -4635,43 +4887,15 @@ impl Element for RichEditorElement {
                 editor.state.hovered_table = None;
             }
             editor.state.caret_bounds = None;
-            let measurements: Vec<_> = layouts
-                .iter()
-                .map(|layout| (layout.block_index, f32::from(layout.height)))
-                .collect();
-            let measurement_changed = match editor
-                .state
-                .block_viewport
-                .set_measured_heights(&measurements)
-            {
-                Ok(changed) => changed,
-                Err(error) => {
-                    editor.state.record_error("rich block measurement", error);
-                    true
-                }
-            };
-            if measurement_changed
-                && let Some((block, within)) = scroll_anchor
-                && let (Some(top), Some(height)) = (
-                    editor.state.block_viewport.block_top(block),
-                    editor.state.block_viewport.block_height(block),
-                )
-            {
-                editor.state.scroll_y = px(top + within.min(height));
-            }
-            if let Some(pending) = editor.pending_scroll_restore {
-                let _ = editor.apply_validated_scroll_position(pending);
-            }
             let mut failure_changed = false;
-            if let Some(error) = failure {
+            if let Some(error) = failure.as_deref() {
                 let message = format!("rich layout: {error}");
                 failure_changed = editor.state.last_error.as_deref() != Some(message.as_str());
                 if failure_changed {
                     editor.state.record_error("rich layout", error);
                 }
             }
-            if width_changed || measurement_changed || failure_changed || structured_scroll_changed
-            {
+            if failure_changed || structured_scroll_changed {
                 editor_cx.notify();
             }
             if editor.state.scroll_y != scroll_y_before {

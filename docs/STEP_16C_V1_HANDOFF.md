@@ -74,6 +74,30 @@ Outline; Undo restored both.
 The integrated product-shell check proves focused Rich input also updates the
 existing Preview and Outline after the normal debounce and Undo restores them.
 
+## V1C geometry successor
+
+The V1A/V1B candidate is superseded for the two manual failures by Step
+16C-V1C. Resolve its independent commits with:
+
+```bash
+git log -1 --format=%H \
+  --grep='^fix(source-editor): constrain source viewport geometry$'
+git log -1 --format=%H \
+  --grep='^fix(rich-editor): reflow focused source blocks$'
+```
+
+V1C gives Source one gutter/text geometry and independent content masks, then
+replaces focused-block full height resets with local invalidation and bounded
+same-frame reflow. Use only the successor candidate:
+
+```text
+target/manual-candidate/editor-reflow-fix/Umark.app
+```
+
+The earlier `target/manual-candidate/editor-mode-fix/Umark.app` remains intact
+for provenance and must not be used for V1C sign-off. Detailed evidence and
+the focused 15-item manual scope are in `STEP_16C_V1C_HANDOFF.md`.
+
 ## Automated verification
 
 - V1A targeted Source Editor: 156 passed, 2 ignored.

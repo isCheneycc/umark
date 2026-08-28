@@ -3,7 +3,7 @@
 ## Product behavior
 
 Edit mode keeps every unfocused Markdown block in its parser-backed Rich
-presentation. Clicking one losslessly editable block changes only that block
+presentation. Clicking one parser-proven supported block changes only that block
 to its exact Markdown spelling. Heading prefixes, inline emphasis and link
 markers, list and quote markers, fenced-code delimiters, original line endings,
 Unicode, and whitespace therefore remain directly editable.
@@ -65,11 +65,44 @@ the original bytes without history. Composition blocks switching to another
 block until it commits or cancels. Candidate-window geometry is computed from
 the active exact-source caret.
 
+## Same-frame reflow
+
+Switching Rich → focused source, focused source → Rich, or source block A → B
+invalidates only the changed top-level block measurement. Measurements for all
+other blocks remain in `BlockViewportIndex`; the current scroll anchor is
+retained while that one prefix contribution changes.
+
+Each frame performs a bounded layout:
+
+```text
+shape mounted blocks
+→ publish measured heights and rebuild the prefix
+→ when heights changed, re-plan and shape once more
+→ align final origins to the measured prefix
+→ validate non-overlapping mounted bounds
+→ paint
+```
+
+There are at most two shape passes. The second pass is painted only after its
+measured prefix has been applied, so the first visible focused frame cannot use
+the old 28 px estimate for following blocks. Invalid measurements or
+overlapping final bounds record a diagnostic and fail closed instead of
+painting ambiguous geometry. Resize and typography changes use the same
+bounded path without discarding offscreen measurements.
+
+Accepted parses preserve the height index when the top-level block-kind
+sequence is unchanged, invalidate the active block, and clear only frame-local
+paint data. A changed block count or changed top-level structure is the only
+normal path that recreates the complete estimated index.
+
 ## Supported and rejected blocks
 
-Focused source requires parser-proven `LosslessEditable` geometry and a block
-below the interactive shaping limit. This covers supported paragraphs, ATX
-headings, exact lists, exact block quotes, and closed ordinary fenced code.
+Focused source requires a parser/render identity match, a supported top-level
+block kind, and a block below the interactive shaping limit. This covers
+paragraphs, headings, a complete top-level list (including multiline lists),
+block quotes, and closed ordinary fenced code. A multiline list may use
+`ReadOnlyStructured` Rich presentation, but its exact parser-proven top-level
+source span can still safely become the one focused source block.
 
 The following stay out of focused source and retain the existing Split
 fallback:
@@ -77,7 +110,7 @@ fallback:
 - tables;
 - raw HTML and front matter;
 - Mermaid and PlantUML fenced blocks;
-- ambiguous markers and `ReadOnlyStructured` blocks;
+- unsupported or ambiguous `ReadOnlyStructured` blocks;
 - `RawFallback` and pending/inert structures;
 - blocks above the bounded interactive size.
 
@@ -101,3 +134,9 @@ Outline through the normal parse debounce; Undo reconciles both back. Existing
 exact 10 MiB Rich projection tests retain a bounded mounted-block plan, and a
 single giant block is rejected from focused source rather than shaped into a
 second editor.
+
+V1C additionally covers local measurement invalidation, prefix generations,
+same-frame multiline-list reflow, monotonic mounted origins, non-overlapping
+bounds, and preservation of unrelated block measurements. The controlled
+first-frame measurement was 96 px in Rich presentation, 80 px as exact focused
+source, and 80 px for both the focused bottom and following-block top.

@@ -100,6 +100,7 @@ impl std::error::Error for VirtualizationError {}
 pub struct BlockViewportIndex {
     heights: Vec<f32>,
     prefix: Vec<f32>,
+    generation: u64,
 }
 
 impl BlockViewportIndex {
@@ -109,6 +110,7 @@ impl BlockViewportIndex {
         Self {
             heights: Vec::new(),
             prefix: vec![0.0],
+            generation: 0,
         }
     }
 
@@ -126,13 +128,23 @@ impl BlockViewportIndex {
         validate_height(estimated_height)?;
         let heights = vec![estimated_height; block_count];
         let prefix = build_prefix(&heights)?;
-        Ok(Self { heights, prefix })
+        Ok(Self {
+            heights,
+            prefix,
+            generation: 0,
+        })
     }
 
     /// Number of indexed blocks.
     #[must_use]
     pub const fn len(&self) -> usize {
         self.heights.len()
+    }
+
+    /// Monotonic generation of the current height prefix within this index.
+    #[must_use]
+    pub const fn generation(&self) -> u64 {
+        self.generation
     }
 
     /// Whether no projected blocks are indexed.
@@ -192,6 +204,7 @@ impl BlockViewportIndex {
         for prefix in &mut self.prefix[index.saturating_add(1)..] {
             *prefix += delta;
         }
+        self.generation = self.generation.saturating_add(1);
         Ok(true)
     }
 
@@ -241,7 +254,18 @@ impl BlockViewportIndex {
             self.heights[index] = height;
         }
         self.prefix = prefix;
+        self.generation = self.generation.saturating_add(1);
         Ok(true)
+    }
+
+    /// Invalidates only one block measurement while preserving every other
+    /// measured height and prefix contribution.
+    pub fn invalidate_measurement(
+        &mut self,
+        index: usize,
+        estimated_height: f32,
+    ) -> Result<bool, VirtualizationError> {
+        self.set_measured_height(index, estimated_height)
     }
 
     /// Finds the block containing `y`, clamping finite negative positions to
@@ -384,6 +408,26 @@ mod tests {
             Err(VirtualizationError::InvalidBlockIndex { .. })
         ));
         assert_eq!(index, before);
+    }
+
+    #[test]
+    fn local_invalidation_preserves_other_measurements_and_advances_generation() {
+        let mut index = must(BlockViewportIndex::with_estimate(4, DEFAULT_BLOCK_HEIGHT));
+        assert_eq!(
+            index.set_measured_heights(&[(0, 40.0), (1, 120.0), (2, 60.0), (3, 80.0)]),
+            Ok(true)
+        );
+        let generation = index.generation();
+        assert_eq!(
+            index.invalidate_measurement(1, DEFAULT_BLOCK_HEIGHT),
+            Ok(true)
+        );
+        assert_eq!(index.generation(), generation + 1);
+        assert_eq!(index.block_height(0), Some(40.0));
+        assert_eq!(index.block_height(1), Some(DEFAULT_BLOCK_HEIGHT));
+        assert_eq!(index.block_height(2), Some(60.0));
+        assert_eq!(index.block_height(3), Some(80.0));
+        assert_eq!(index.block_top(2), Some(40.0 + DEFAULT_BLOCK_HEIGHT));
     }
 
     #[test]

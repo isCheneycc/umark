@@ -194,6 +194,58 @@ impl RichEditorState {
         self.caret_bounds = None;
     }
 
+    /// Invalidates one block's height without discarding measurements for
+    /// unrelated blocks. The current scroll anchor is retained across the
+    /// local prefix change.
+    pub fn invalidate_block_measurement(&mut self, block_index: usize) -> bool {
+        let scroll_y = f32::from(self.scroll_y);
+        let scroll_anchor = self.block_viewport.block_at_y(scroll_y).and_then(|block| {
+            self.block_viewport
+                .block_top(block)
+                .map(|top| (block, (scroll_y - top).max(0.0)))
+        });
+        let changed = match self
+            .block_viewport
+            .invalidate_measurement(block_index, DEFAULT_BLOCK_HEIGHT)
+        {
+            Ok(changed) => changed,
+            Err(error) => {
+                self.record_error("focused block measurement invalidation", error);
+                false
+            }
+        };
+        if changed
+            && let Some((anchor_block, within)) = scroll_anchor
+            && let (Some(top), Some(height)) = (
+                self.block_viewport.block_top(anchor_block),
+                self.block_viewport.block_height(anchor_block),
+            )
+        {
+            self.scroll_y = gpui::px(top + within.min(height));
+        }
+        changed
+    }
+
+    /// Drops frame-local paint geometry only for one changed block.
+    pub fn invalidate_block_layout(&mut self, block_index: usize) {
+        self.layouts
+            .retain(|layout| layout.block_index != block_index);
+        self.structured_hit_targets
+            .retain(|target| target.block_index != block_index);
+        self.hovered_table = None;
+        self.caret_bounds = None;
+    }
+
+    /// Clears frame-local paint data while retaining the measured height
+    /// index across a projection revision with unchanged block structure.
+    pub fn invalidate_layouts_preserving_measurements(&mut self) {
+        self.layouts.clear();
+        self.presentation_horizontal_extent.clear();
+        self.structured_hit_targets.clear();
+        self.hovered_table = None;
+        self.caret_bounds = None;
+    }
+
     /// Replaces the complete theme and invalidates all shaped geometry.
     pub fn replace_theme(&mut self, theme: UmarkTheme) -> bool {
         if self.theme == theme {

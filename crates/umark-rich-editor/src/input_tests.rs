@@ -23,6 +23,51 @@ use crate::reconciliation::{
     apply_optimistic_edit_with_evidence,
 };
 
+fn layout_block(
+    block_index: usize,
+    origin_y: f32,
+    height: f32,
+) -> crate::editor_state::LaidOutRichBlock {
+    crate::editor_state::LaidOutRichBlock {
+        block_index,
+        source_span: SourceSpan::try_new(Utf8Offset::new(0), Utf8Offset::new(0))
+            .unwrap_or_else(|error| panic!("test source span: {error}")),
+        visual_utf8_start: crate::visual_text_index::VisualUtf8Offset::new(0),
+        visual_utf16_start: crate::visual_text_index::VisualUtf16Offset::new(0),
+        visual_utf16_end: crate::visual_text_index::VisualUtf16Offset::new(0),
+        origin: gpui::point(gpui::px(0.0), gpui::px(origin_y)),
+        height: gpui::px(height),
+        lines: Vec::new(),
+    }
+}
+
+#[test]
+fn focused_multiline_measurement_reflows_following_blocks_without_overlap() {
+    let mut viewport = crate::virtualization::BlockViewportIndex::with_estimate(3, 30.0)
+        .unwrap_or_else(|error| panic!("test viewport: {error}"));
+    let mut layouts = vec![
+        layout_block(0, 0.0, 30.0),
+        layout_block(1, 30.0, 100.0),
+        layout_block(2, 60.0, 30.0),
+    ];
+    assert!(!crate::editor::mounted_layouts_do_not_overlap(&layouts));
+    assert_eq!(
+        viewport.set_measured_heights(&[(0, 30.0), (1, 100.0), (2, 30.0)]),
+        Ok(true)
+    );
+    crate::editor::align_layouts_to_measured_prefix(
+        &mut layouts,
+        &viewport,
+        gpui::Bounds::new(
+            gpui::point(gpui::px(0.0), gpui::px(0.0)),
+            gpui::size(gpui::px(800.0), gpui::px(600.0)),
+        ),
+        gpui::Pixels::ZERO,
+    );
+    assert_eq!(layouts[1].origin.y + layouts[1].height, layouts[2].origin.y);
+    assert!(crate::editor::mounted_layouts_do_not_overlap(&layouts));
+}
+
 fn parse(document: &DocumentBuffer) -> ParsedDocument {
     match parse_snapshot(&document.snapshot(), &MarkdownOptions::default()) {
         Ok(parsed) => parsed,
@@ -548,10 +593,14 @@ fn focused_source_rejects_table_and_raw_blocks_with_split_requests(cx: &mut Test
             }
         });
         editor.update(cx, |editor, cx| {
-            assert!(matches!(
-                editor.focus_source_block_at(TextAnchor::after(Utf8Offset::new(0)), cx),
-                Err(crate::RichEditorError::UnsupportedStructure { .. })
-            ));
+            let result = editor.focus_source_block_at(TextAnchor::after(Utf8Offset::new(0)), cx);
+            assert!(
+                matches!(
+                    result,
+                    Err(crate::RichEditorError::UnsupportedStructure { .. })
+                ),
+                "unsupported focused source fixture {source:?}: {result:?}"
+            );
             assert!(editor.focused_source_block().is_none());
         });
         assert_eq!(split_requests.get(), 1);
@@ -631,6 +680,60 @@ fn rich_editor_root_assigns_a_nonzero_custom_element_viewport(cx: &mut TestAppCo
     assert!(viewport.size.width > gpui::Pixels::ZERO);
     assert!(viewport.size.height > gpui::Pixels::ZERO);
     assert!(mounted_blocks > 0);
+}
+
+#[gpui::test]
+fn focused_multiline_list_reflows_in_its_first_visible_frame(cx: &mut TestAppContext) {
+    let source = "- item one\n- item two\n- item three\n\n## Following heading\n";
+    let (editor, cx) = cx.add_window_view(|window, cx| {
+        let document = cx.new(|_| DocumentBuffer::from_text(source));
+        let parsed = Arc::new(parse(document.read(cx)));
+        crate::editor::RichEditor::new(document, parsed, umark_theme::umark_light(), window, cx)
+            .unwrap_or_else(|error| panic!("focused reflow editor: {error}"))
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let before_height = editor.read_with(cx, |editor, _| {
+        editor.state_ref().block_viewport.block_height(0)
+    });
+
+    editor.update(cx, |editor, cx| {
+        let classification = editor
+            .projection()
+            .and_then(|projection| projection.block(0))
+            .map(|block| (block.kind, block.editability));
+        let focus = editor.focus_source_block_at(TextAnchor::after(Utf8Offset::new(2)), cx);
+        assert!(
+            matches!(focus, Ok(true)),
+            "focused list activation {classification:?}: {focus:?}"
+        );
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+
+    editor.read_with(cx, |editor, _| {
+        let state = editor.state_ref();
+        let focused = state
+            .layouts
+            .iter()
+            .find(|layout| layout.block_index == 0)
+            .unwrap_or_else(|| panic!("focused list layout"));
+        let following = state
+            .layouts
+            .iter()
+            .find(|layout| layout.block_index == 1)
+            .unwrap_or_else(|| panic!("following heading layout"));
+        let recorded_height = state.block_viewport.block_height(0);
+        let next_top = state.block_viewport.block_top(1);
+        eprintln!(
+            "focused list first-frame reflow: before_height={before_height:?} shaped_height={:?} recorded_height={recorded_height:?} focused_bottom={:?} next_top={next_top:?}",
+            focused.height,
+            focused.origin.y + focused.height,
+        );
+        assert_eq!(recorded_height, Some(f32::from(focused.height)));
+        assert_eq!(next_top, recorded_height);
+        assert!(focused.origin.y + focused.height <= following.origin.y);
+        assert!(crate::editor::mounted_layouts_do_not_overlap(&state.layouts));
+    });
 }
 
 #[test]

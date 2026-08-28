@@ -169,3 +169,35 @@ logging document text. Text-bearing primitives paint under the text mask;
 gutter background and line numbers paint under the gutter mask. Horizontal
 clamping now uses the text width after both 12 px insets, and resize or Split
 divider changes reclamp the retained offset before the frame is painted.
+
+## V1C Focused Block overlap root cause and correction
+
+Focused source activation and restoration previously called `reset_blocks`,
+which replaced every measured Rich block height with the 28 px default. The
+same prepaint pass shaped the expanded exact-source block against that prefix,
+updated the height index, and only notified a later frame. Paint still consumed
+the layouts positioned with the old prefix, so the focused bottom could extend
+past the following block's top during the first visible frame.
+
+The controlled multiline-list trace captured:
+
+```text
+Rich height before focus        = 96 px
+focused invalidation estimate   = 28 px
+focused shaped height           = 80 px
+recorded height after pass 1    = 80 px
+following top before pass       = 28 px
+following top after pass        = 80 px
+prefix generation               = 2 → 3
+pass 2 measurement_changed      = false
+focused bottom                  = 80 px
+following top                   = 80 px
+overlap                         = false
+```
+
+V1C retains measurements for unrelated blocks and invalidates only the block
+whose Rich/source presentation changed. Prepaint shapes and measures once,
+then performs one bounded re-plan/shape pass when the prefix changed. It aligns
+final origins to the measured prefix and validates all mounted bounds before
+building structured paint. A measurement error or overlap is recorded and
+fails closed; it cannot enter an unbounded notify loop.

@@ -6,8 +6,8 @@
 Automated = Passed
 Manual = Pending
 Manual QA total = 150
-Pending = 147
-Passed = 1
+Pending = 146
+Passed = 2
 Failed = 2
 Not Applicable = 0
 macOS 14 runtime = Blocked
@@ -169,10 +169,10 @@ environment remains Blocked.
 
 | ID | Check | Status | Notes |
 |---:|---|---|---|
-| 74 | Edit mode displays document content | Failed | Baseline `95655e4`: the Rich Editor surface was blank during manual QA. Fix candidate requires re-validation. |
+| 74 | Edit focused-block layout does not overlap | Failed | V1C baseline `a20febf`: exact source became visible, but following Rich blocks retained the old estimated top. New local candidate requires re-validation. |
 | 75 | Preview | Pending | |
-| 76 | Split mode displays editable Source pane | Failed | Baseline `95655e4`: the Source toolbar rendered, but the Source Editor viewport was blank. Fix candidate requires re-validation. |
-| 77 | Split divider | Pending | |
+| 76 | Split mode displays editable Source pane | Passed | V1A/V1B manual follow-up confirmed the Source pane is visible and editable; V1C keeps the same entity and transaction path. |
+| 77 | Split Source clipping / overflow | Failed | V1C baseline `a20febf`: text overlapped the gutter and long lines crossed the Split divider. New local candidate requires re-validation. |
 | 78 | Mode switching preserves Selection | Pending | |
 | 79 | Preview preserves Scroll | Pending | |
 | 80 | Outline → Edit | Pending | |
