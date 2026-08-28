@@ -198,7 +198,7 @@ pub struct RichEditor {
     document: Entity<DocumentBuffer>,
     parsed: Option<Arc<ParsedDocument>>,
     projection: Option<RichProjection>,
-    focused_source_block: Option<crate::focused_source::FocusedSourceBlock>,
+    focused_syntax_region: Option<crate::focused_syntax::FocusedSyntaxRegion>,
     pending_composition_template: Option<crate::formatting::PendingCompositionTemplate>,
     state: crate::editor_state::RichEditorState,
     drag_anchor: Option<TextAnchor>,
@@ -263,7 +263,7 @@ impl RichEditor {
             document,
             parsed: None,
             projection: None,
-            focused_source_block: None,
+            focused_syntax_region: None,
             pending_composition_template: None,
             state: crate::editor_state::RichEditorState::new(focus_handle, theme, selection),
             drag_anchor: None,
@@ -320,10 +320,12 @@ impl RichEditor {
         self.projection.as_ref()
     }
 
-    /// One source-anchored block currently shown as exact Markdown.
+    /// One source-anchored Rich unit currently exposing exact Markdown syntax.
     #[must_use]
-    pub const fn focused_source_block(&self) -> Option<&crate::focused_source::FocusedSourceBlock> {
-        self.focused_source_block.as_ref()
+    pub const fn focused_syntax_region(
+        &self,
+    ) -> Option<&crate::focused_syntax::FocusedSyntaxRegion> {
+        self.focused_syntax_region.as_ref()
     }
 
     /// Current presentation mode for one projection-local block index.
@@ -331,21 +333,21 @@ impl RichEditor {
     pub fn block_display_mode(
         &self,
         block_index: usize,
-    ) -> crate::focused_source::RichBlockDisplayMode {
+    ) -> crate::focused_syntax::RichBlockDisplayMode {
         if self
-            .focused_source_block
+            .focused_syntax_region
             .as_ref()
-            .is_some_and(|focused| focused.block_index == block_index)
+            .is_some_and(|focused| focused.owner_block_index == block_index)
         {
-            crate::focused_source::RichBlockDisplayMode::FocusedSource
+            crate::focused_syntax::RichBlockDisplayMode::FocusedSyntax
         } else {
-            crate::focused_source::RichBlockDisplayMode::Rich
+            crate::focused_syntax::RichBlockDisplayMode::Rich
         }
     }
 
-    /// Activates exact Markdown presentation for the supported block at an
-    /// exact canonical source anchor. No document transaction is created.
-    pub fn focus_source_block_at(
+    /// Reveals exact Markdown syntax in the smallest safe Rich editing unit at
+    /// a canonical source anchor. No document transaction is created.
+    pub fn focus_syntax_at(
         &mut self,
         anchor: TextAnchor,
         cx: &mut Context<Self>,
@@ -353,19 +355,15 @@ impl RichEditor {
         if self.document.read(cx).composition().is_some() {
             return Err(RichEditorError::CompositionActive);
         }
-        let block_index = self
-            .require_projection()?
-            .block_for_source(anchor.offset)
-            .ok_or(RichEditorError::ProjectionPending)?;
         let viewport_anchor = self.preserved_viewport_anchor(anchor, None, cx);
-        self.activate_focused_source_block(block_index, anchor, viewport_anchor, cx)
+        self.activate_focused_syntax_region(anchor, viewport_anchor, cx)
     }
 
     /// Returns the active source block to its parser-backed rich presentation.
     ///
     /// If a committed edit is still awaiting its accepted parse, restoration
     /// waits for that parse instead of displaying stale parser geometry.
-    pub fn clear_focused_source_block(
+    pub fn clear_focused_syntax(
         &mut self,
         cx: &mut Context<Self>,
     ) -> Result<bool, RichEditorError> {
@@ -373,24 +371,26 @@ impl RichEditor {
             return Err(RichEditorError::CompositionActive);
         }
         let viewport_anchor = self.preserved_viewport_anchor(self.state.selection.head, None, cx);
-        let Some(mut focused) = self.focused_source_block.take() else {
+        let Some(mut focused) = self.focused_syntax_region.take() else {
             return Ok(false);
         };
         let Some(restore) = focused.restore.take() else {
-            self.focused_source_block = Some(focused);
+            self.focused_syntax_region = Some(focused);
             return Err(RichEditorError::ProjectionPending);
         };
         let Some(projection) = self.projection.as_mut() else {
-            self.focused_source_block = Some(focused);
+            self.focused_syntax_region = Some(focused);
             return Err(RichEditorError::ProjectionPending);
         };
         if projection.revision() != focused.revision {
-            self.focused_source_block = Some(focused);
+            self.focused_syntax_region = Some(focused);
             return Err(RichEditorError::ProjectionPending);
         }
-        projection.restore_focused_source(focused.block_index, restore)?;
-        self.state.invalidate_block_measurement(focused.block_index);
-        self.state.invalidate_block_layout(focused.block_index);
+        projection.restore_focused_syntax(focused.owner_block_index, restore)?;
+        self.state
+            .invalidate_block_measurement(focused.owner_block_index);
+        self.state
+            .invalidate_block_layout(focused.owner_block_index);
         self.state.layout_revision = projection.revision();
         self.image_requests_deferred = true;
         if let Some(viewport_anchor) = viewport_anchor {
@@ -400,18 +400,39 @@ impl RichEditor {
         Ok(true)
     }
 
-    fn activate_focused_source_block(
+    fn activate_focused_syntax_region(
         &mut self,
-        block_index: usize,
         selection_anchor: TextAnchor,
         viewport_anchor: Option<PendingViewportAnchor>,
         cx: &mut Context<Self>,
     ) -> Result<bool, RichEditorError> {
-        if self
-            .focused_source_block
-            .as_ref()
-            .is_some_and(|focused| focused.block_index == block_index)
-        {
+        let unsupported_span = self
+            .require_projection()?
+            .block_for_source(selection_anchor.offset)
+            .and_then(|index| self.require_projection().ok()?.block(index))
+            .map_or(SourceSpan::empty_at(selection_anchor.offset), |block| {
+                block.source_span
+            });
+        let unit = match crate::focused_syntax::focused_syntax_unit_at_source(
+            self.require_projection()?,
+            selection_anchor.offset,
+        ) {
+            Ok(unit) => unit,
+            Err(_) => {
+                cx.emit(RichEditorEvent::RequestEditInSplit {
+                    source_span: unsupported_span,
+                });
+                return Err(RichEditorError::UnsupportedStructure {
+                    operation: "focused syntax reveal",
+                    source_span: unsupported_span,
+                });
+            }
+        };
+        if self.focused_syntax_region.as_ref().is_some_and(|focused| {
+            focused.owner_block_index == unit.owner_block_index
+                && focused.source_span == unit.source_span
+                && focused.unit_kind == unit.unit_kind
+        }) {
             let selection = Selection::collapsed(selection_anchor);
             let _ = self.set_selection_without_reveal(selection, cx)?;
             if let Some(viewport_anchor) = viewport_anchor {
@@ -420,46 +441,46 @@ impl RichEditor {
             }
             return Ok(false);
         }
-        if self.focused_source_block.is_some() {
-            let _ = self.clear_focused_source_block(cx)?;
+        if self.focused_syntax_region.is_some() {
+            let _ = self.clear_focused_syntax(cx)?;
         }
-        let (source_anchor, source_span, revision) = {
+        let revision = {
             let projection = self.require_projection()?;
             let block = projection
-                .block(block_index)
+                .block(unit.owner_block_index)
                 .ok_or(RichEditorError::ProjectionPending)?;
-            if !Self::block_supports_focused_source(self.parsed.as_deref(), block_index, block) {
+            if !Self::block_supports_focused_syntax(
+                self.parsed.as_deref(),
+                unit.owner_block_index,
+                block,
+            ) {
                 cx.emit(RichEditorEvent::RequestEditInSplit {
                     source_span: block.source_span,
                 });
                 return Err(RichEditorError::UnsupportedStructure {
-                    operation: "focused block source editing",
+                    operation: "focused syntax editing",
                     source_span: block.source_span,
                 });
             }
-            (
-                block.source_anchor,
-                block.source_span,
-                projection.revision(),
-            )
+            projection.revision()
         };
-        let restore = self
+        let (restore, _patch) = self
             .projection
             .as_mut()
             .ok_or(RichEditorError::ProjectionPending)?
-            .activate_focused_source(self.document.read(cx), block_index)?;
-        self.focused_source_block = Some(crate::focused_source::FocusedSourceBlock::new(
-            source_anchor,
-            source_span,
+            .activate_focused_syntax(self.document.read(cx), unit)?;
+        self.focused_syntax_region = Some(crate::focused_syntax::FocusedSyntaxRegion::new(
+            unit,
+            TextAnchor::before(unit.source_span.start()),
             revision,
-            block_index,
             restore,
         ));
         self.block_input_origin = None;
         self.pending_block_input = None;
         self.set_pending_inline_format(None, cx);
-        self.state.invalidate_block_measurement(block_index);
-        self.state.invalidate_block_layout(block_index);
+        self.state
+            .invalidate_block_measurement(unit.owner_block_index);
+        self.state.invalidate_block_layout(unit.owner_block_index);
         self.state.layout_revision = revision;
         self.state.selection = Selection::collapsed(selection_anchor);
         self.preferred_vertical_x = None;
@@ -473,7 +494,7 @@ impl RichEditor {
         Ok(true)
     }
 
-    fn block_supports_focused_source(
+    fn block_supports_focused_syntax(
         parsed: Option<&ParsedDocument>,
         block_index: usize,
         block: &crate::projection::RichBlockProjection,
@@ -536,14 +557,17 @@ impl RichEditor {
                 .is_none()
     }
 
-    fn focused_source_target(&self) -> Option<(usize, SourceSpan)> {
-        let focused = self.focused_source_block.as_ref()?;
+    fn focused_syntax_target(&self) -> Option<(usize, SourceSpan)> {
+        let focused = self.focused_syntax_region.as_ref()?;
         let projection = self.projection.as_ref()?;
         (projection.revision() == focused.revision
             && projection
-                .block(focused.block_index)
-                .is_some_and(|block| block.source_span == focused.source_span))
-        .then_some((focused.block_index, focused.source_span))
+                .block(focused.owner_block_index)
+                .is_some_and(|block| {
+                    block.source_span.start() <= focused.source_span.start()
+                        && focused.source_span.end() <= block.source_span.end()
+                }))
+        .then_some((focused.owner_block_index, focused.source_span))
     }
 
     /// Last real GPUI viewport bounds observed by the custom editor element.
@@ -619,32 +643,38 @@ impl RichEditor {
                 None,
             ),
         };
-        let focused_source_block = self.focused_source_block.as_ref().and_then(|previous| {
-            let block_index = projection.block_for_source(previous.source_anchor.offset)?;
-            let block = projection.block(block_index)?;
-            Self::block_supports_focused_source(Some(&parsed), block_index, block).then_some((
-                block_index,
-                block.source_anchor,
-                block.source_span,
-                projection.revision(),
-            ))
-        });
-        let focused_source_block = focused_source_block
-            .map(
-                |(block_index, source_anchor, source_span, revision)| -> Result<_, RichEditorError> {
-                    let restore = projection.activate_focused_source(
-                        self.document.read(cx),
-                        block_index,
-                    )?;
-                    Ok(crate::focused_source::FocusedSourceBlock::new(
-                        source_anchor,
-                        source_span,
-                        revision,
-                        block_index,
-                        restore,
-                    ))
-                },
+        let focused_syntax_region = self.focused_syntax_region.as_ref().and_then(|previous| {
+            let unit = crate::focused_syntax::focused_syntax_unit_at_source(
+                &projection,
+                previous.source_anchor.offset,
             )
+            .ok()?;
+            (unit.unit_kind == previous.unit_kind).then_some(unit)
+        });
+        let focused_syntax_region = focused_syntax_region
+            .map(|unit| -> Result<_, RichEditorError> {
+                let block = projection
+                    .block(unit.owner_block_index)
+                    .ok_or(RichEditorError::ProjectionPending)?;
+                if !Self::block_supports_focused_syntax(
+                    Some(&parsed),
+                    unit.owner_block_index,
+                    block,
+                ) {
+                    return Err(RichEditorError::UnsupportedStructure {
+                        operation: "focused syntax reconciliation",
+                        source_span: block.source_span,
+                    });
+                }
+                let (restore, _patch) =
+                    projection.activate_focused_syntax(self.document.read(cx), unit)?;
+                Ok(crate::focused_syntax::FocusedSyntaxRegion::new(
+                    unit,
+                    TextAnchor::before(unit.source_span.start()),
+                    projection.revision(),
+                    restore,
+                ))
+            })
             .transpose()?;
         let block_count = projection.blocks().len();
         let structure_unchanged = self.projection.as_ref().is_some_and(|current| {
@@ -655,14 +685,14 @@ impl RichEditor {
                     .zip(projection.blocks())
                     .all(|(before, after)| before.kind == after.kind)
         });
-        let measurement_target = focused_source_block.as_ref().map_or_else(
+        let measurement_target = focused_syntax_region.as_ref().map_or_else(
             || projection.block_for_source(selection.head.offset),
-            |focused| Some(focused.block_index),
+            |focused| Some(focused.owner_block_index),
         );
         let revision = projection.revision();
         self.parsed = Some(parsed);
         self.projection = Some(projection);
-        self.focused_source_block = focused_source_block;
+        self.focused_syntax_region = focused_syntax_region;
         let block_input_selection_still_valid = self.state.selection.is_collapsed()
             && selection.is_collapsed()
             && self.state.selection.head.offset == selection.head.offset
@@ -1069,7 +1099,7 @@ impl RichEditor {
         let selection_changed = self.state.selection != selection;
         self.parsed = None;
         self.projection = None;
-        self.focused_source_block = None;
+        self.focused_syntax_region = None;
         self.pending_composition_template = None;
         self.block_input_origin = None;
         self.pending_block_input = None;
@@ -1316,9 +1346,9 @@ impl RichEditor {
     pub fn cancel_inline_input(&mut self, cx: &mut Context<Self>) {
         self.set_pending_inline_format(None, cx);
         if self.document.read(cx).composition().is_none() {
-            match self.clear_focused_source_block(cx) {
+            match self.clear_focused_syntax(cx) {
                 Ok(_) => self.state.clear_error(),
-                Err(error) => self.record_error("clear focused source block", error, cx),
+                Err(error) => self.record_error("clear focused syntax", error, cx),
             }
             return;
         }
@@ -1764,9 +1794,9 @@ impl RichEditor {
         self.require_mutable("committed input")?;
         let projection = self.require_projection()?.clone();
         let selection = self.state.selection;
-        if let Some((block_index, focused_span)) = self.focused_source_target() {
+        if let Some((block_index, focused_span)) = self.focused_syntax_target() {
             let outcome = self.document.update(cx, |document, _| {
-                crate::input::replace_focused_source(
+                crate::input::replace_focused_syntax(
                     document,
                     &projection,
                     (block_index, focused_span),
@@ -2389,9 +2419,9 @@ impl RichEditor {
         self.require_mutable("marked input")?;
         let projection = self.require_projection()?.clone();
         let selection = self.state.selection;
-        if let Some((block_index, focused_span)) = self.focused_source_target() {
+        if let Some((block_index, focused_span)) = self.focused_syntax_target() {
             let outcome = self.document.update(cx, |document, _| {
-                crate::input::replace_marked_focused_source(
+                crate::input::replace_marked_focused_syntax(
                     document,
                     &projection,
                     (block_index, focused_span),
@@ -2566,9 +2596,9 @@ impl RichEditor {
         self.require_mutable("composition commit")?;
         let projection = self.require_projection()?.clone();
         let selection = self.state.selection;
-        if let Some((block_index, focused_span)) = self.focused_source_target() {
+        if let Some((block_index, focused_span)) = self.focused_syntax_target() {
             let outcome = self.document.update(cx, |document, _| {
-                crate::input::commit_marked_focused_source(
+                crate::input::commit_marked_focused_syntax(
                     document,
                     &projection,
                     block_index,
@@ -2814,11 +2844,11 @@ impl RichEditor {
                 let revision = outcome.revision_after();
                 let should_parse = outcome.should_parse();
                 if outcome.is_changed() {
-                    self.migrate_focused_source_after_transaction(&outcome)?;
+                    self.migrate_focused_syntax_after_transaction(&outcome)?;
                     if let Some(block_index) = self
-                        .focused_source_block
+                        .focused_syntax_region
                         .as_ref()
-                        .map(|focused| focused.block_index)
+                        .map(|focused| focused.owner_block_index)
                     {
                         self.state.invalidate_block_measurement(block_index);
                         self.state.invalidate_block_layout(block_index);
@@ -2884,7 +2914,7 @@ impl RichEditor {
                 selection,
                 anchor_transform,
             } => {
-                if let Some(focused) = self.focused_source_block.as_mut() {
+                if let Some(focused) = self.focused_syntax_region.as_mut() {
                     focused.source_anchor = anchor_transform
                         .transform_anchor(focused.source_anchor)
                         .map_err(crate::projection_map::VisualMapError::from)
@@ -2933,11 +2963,11 @@ impl RichEditor {
         }
     }
 
-    fn migrate_focused_source_after_transaction(
+    fn migrate_focused_syntax_after_transaction(
         &mut self,
         outcome: &umark_document::TransactionOutcome,
     ) -> Result<(), RichEditorError> {
-        let Some(focused) = self.focused_source_block.as_mut() else {
+        let Some(focused) = self.focused_syntax_region.as_mut() else {
             return Ok(());
         };
         focused.source_anchor = outcome
@@ -2983,7 +3013,7 @@ impl RichEditor {
 
     /// Selects the complete canonical document.
     pub fn select_all(&mut self, cx: &mut Context<Self>) {
-        let selection = self.focused_source_target().map_or_else(
+        let selection = self.focused_syntax_target().map_or_else(
             || crate::selection::select_all(self.document.read(cx).len_bytes()),
             |(_, span)| {
                 crate::selection::from_ordered_span(
@@ -3398,7 +3428,7 @@ impl RichEditor {
         })?;
         let projection = self.require_projection()?.clone();
         let selection = self.state.selection;
-        if let Some((block_index, focused_span)) = self.focused_source_target() {
+        if let Some((block_index, focused_span)) = self.focused_syntax_target() {
             let range = if selection.is_collapsed() {
                 let fragment = self.document.read(cx).slice_to_string(focused_span)?;
                 let caret = selection.head.offset;
@@ -3424,7 +3454,7 @@ impl RichEditor {
                 ),
             )?;
             let outcome = self.document.update(cx, |document, _| {
-                crate::input::replace_focused_source(
+                crate::input::replace_focused_syntax(
                     document,
                     &projection,
                     (block_index, focused_span),
@@ -3563,12 +3593,12 @@ impl RichEditor {
     fn try_insert_newline(&mut self, cx: &mut Context<Self>) -> Result<(), RichEditorError> {
         self.require_mutable("insert newline")?;
         self.set_pending_inline_format(None, cx);
-        if let Some((block_index, focused_span)) = self.focused_source_target() {
+        if let Some((block_index, focused_span)) = self.focused_syntax_target() {
             let projection = self.require_projection()?.clone();
             let selection = self.state.selection;
             let line_ending = self.document.read(cx).preferred_line_ending().as_str();
             let outcome = self.document.update(cx, |document, _| {
-                crate::input::replace_focused_source(
+                crate::input::replace_focused_syntax(
                     document,
                     &projection,
                     (block_index, focused_span),
@@ -3824,7 +3854,7 @@ impl RichEditor {
         self.require_mutable("cut")?;
         let projection = self.require_projection()?.clone();
         let selection = self.state.selection;
-        if let Some((block_index, focused_span)) = self.focused_source_target() {
+        if let Some((block_index, focused_span)) = self.focused_syntax_target() {
             let staged =
                 crate::clipboard::stage_copy(self.document.read(cx), &projection, selection)?;
             let Some(staged) = staged else {
@@ -3833,7 +3863,7 @@ impl RichEditor {
             let clipboard = crate::clipboard::GpuiClipboard::new(cx);
             crate::clipboard::write_staged(&clipboard, &staged)?;
             let outcome = self.document.update(cx, |document, _| {
-                crate::input::replace_focused_source(
+                crate::input::replace_focused_syntax(
                     document,
                     &projection,
                     (block_index, focused_span),
@@ -3884,11 +3914,11 @@ impl RichEditor {
         let Some(text) = text else {
             return Ok(());
         };
-        if let Some((block_index, focused_span)) = self.focused_source_target() {
+        if let Some((block_index, focused_span)) = self.focused_syntax_target() {
             let projection = self.require_projection()?.clone();
             let selection = self.state.selection;
             let outcome = self.document.update(cx, |document, _| {
-                crate::input::replace_focused_source(
+                crate::input::replace_focused_syntax(
                     document,
                     &projection,
                     (block_index, focused_span),
@@ -4201,7 +4231,7 @@ impl RichEditor {
                     self.drag_anchor = None;
                     return;
                 }
-                if !Self::block_supports_focused_source(
+                if !Self::block_supports_focused_syntax(
                     self.parsed.as_deref(),
                     layout.block_index,
                     block,
@@ -4235,19 +4265,27 @@ impl RichEditor {
         );
         match result {
             Ok(anchor) => {
-                if let Some(block_index) = hit_block_index
-                    && !self
-                        .focused_source_block
-                        .as_ref()
-                        .is_some_and(|focused| focused.block_index == block_index)
-                {
+                if hit_block_index.is_some() {
                     if self.document.read(cx).composition().is_some() {
-                        self.state.record_error(
-                            "focused block switch",
-                            "input-method composition must commit or cancel before switching blocks",
+                        let requested = crate::focused_syntax::focused_syntax_unit_at_source(
+                            projection,
+                            anchor.offset,
                         );
-                        cx.notify();
-                        return;
+                        let same_unit = requested.is_ok_and(|unit| {
+                            self.focused_syntax_region.as_ref().is_some_and(|focused| {
+                                focused.owner_block_index == unit.owner_block_index
+                                    && focused.source_span == unit.source_span
+                                    && focused.unit_kind == unit.unit_kind
+                            })
+                        });
+                        if !same_unit {
+                            self.state.record_error(
+                                "focused syntax switch",
+                                "input-method composition must commit or cancel before switching syntax units",
+                            );
+                            cx.notify();
+                            return;
+                        }
                     }
                     let viewport_anchor = self.preserved_viewport_anchor(
                         anchor,
@@ -4255,9 +4293,9 @@ impl RichEditor {
                         cx,
                     );
                     if let Err(error) =
-                        self.activate_focused_source_block(block_index, anchor, viewport_anchor, cx)
+                        self.activate_focused_syntax_region(anchor, viewport_anchor, cx)
                     {
-                        self.record_error("focused block activation", error, cx);
+                        self.record_error("focused syntax activation", error, cx);
                         return;
                     }
                 }
@@ -5006,16 +5044,13 @@ impl Element for RichEditorElement {
         let mut structured = RichStructuredPaint::default();
         if failure.is_none() {
             for layout in &mut layouts {
-                if self.editor.read(cx).block_display_mode(layout.block_index)
-                    == crate::focused_source::RichBlockDisplayMode::Rich
-                    && let Err(error) = append_structured_presentation(
-                        self.editor.read(cx),
-                        layout,
-                        bounds,
-                        window,
-                        &mut structured,
-                    )
-                {
+                if let Err(error) = append_structured_presentation(
+                    self.editor.read(cx),
+                    layout,
+                    bounds,
+                    window,
+                    &mut structured,
+                ) {
                     failure = Some(error);
                     break;
                 }
@@ -6116,9 +6151,6 @@ fn shape_block(
         .block(block_index)
         .ok_or(ProjectionError::MissingBlockPrefix { block: block_index })?;
     let map = &block.visual_map;
-    let focused_source = editor.focused_source_block.as_ref().is_some_and(|focused| {
-        focused.block_index == block_index && focused.revision == projection.revision()
-    });
     let text = if crate::virtualization::fallback_for_source_len(block.source_span.len_bytes())
         .is_some()
     {
@@ -6132,39 +6164,29 @@ fn shape_block(
         map.text_for_utf8_range(editor.document.read(cx), range)
             .map_err(ProjectionError::from)?
     };
-    let metrics = if focused_source {
-        &editor.state.theme.typography.markdown.code_block
-    } else {
-        metrics_for_block(&editor.state.theme, block.kind)
-    };
+    let metrics = metrics_for_block(&editor.state.theme, block.kind);
     let mut font = window.text_style().font().clone();
     font.family = crate::theme::font_family(&metrics.font);
     font.weight = crate::theme::font_weight(metrics.weight);
     let palette = crate::theme::RichPalette::new(&editor.state.theme);
-    let color = if focused_source {
-        palette.code_block_text
-    } else {
-        match block.kind {
-            RichBlockKind::Heading(_) => palette.heading,
-            RichBlockKind::BlockQuote => palette.quote_text,
-            RichBlockKind::FencedCode => palette.code_block_text,
-            RichBlockKind::Table => palette.table_text,
-            RichBlockKind::Raw(_) => palette.raw_text,
-            RichBlockKind::Paragraph
-            | RichBlockKind::List { .. }
-            | RichBlockKind::SyntheticEmpty
-                if block.permits_identity_editing() =>
-            {
-                palette.body
-            }
-            RichBlockKind::Paragraph
-            | RichBlockKind::List { .. }
-            | RichBlockKind::ThematicBreak
-            | RichBlockKind::ReadOnlyStructured
-            | RichBlockKind::RawFallback
-            | RichBlockKind::SyntheticEmpty
-            | RichBlockKind::PendingReparse => palette.muted,
+    let color = match block.kind {
+        RichBlockKind::Heading(_) => palette.heading,
+        RichBlockKind::BlockQuote => palette.quote_text,
+        RichBlockKind::FencedCode => palette.code_block_text,
+        RichBlockKind::Table => palette.table_text,
+        RichBlockKind::Raw(_) => palette.raw_text,
+        RichBlockKind::Paragraph | RichBlockKind::List { .. } | RichBlockKind::SyntheticEmpty
+            if block.permits_identity_editing() =>
+        {
+            palette.body
         }
+        RichBlockKind::Paragraph
+        | RichBlockKind::List { .. }
+        | RichBlockKind::ThematicBreak
+        | RichBlockKind::ReadOnlyStructured
+        | RichBlockKind::RawFallback
+        | RichBlockKind::SyntheticEmpty
+        | RichBlockKind::PendingReparse => palette.muted,
     };
     let font_size = window.rem_size() * (metrics.size_points / 16.0);
     let line_height = px(metrics.line_height.max(metrics.size_points));
@@ -6523,8 +6545,8 @@ pub(crate) fn text_runs_for_line(
                         }
                         crate::projection::RichStyleKind::Link => color = palette.link,
                         crate::projection::RichStyleKind::Raw => color = palette.raw_text,
-                        crate::projection::RichStyleKind::SourceMarker => {
-                            color = palette.accent;
+                        crate::projection::RichStyleKind::SyntaxMarker => {
+                            color = palette.syntax_marker;
                         }
                         crate::projection::RichStyleKind::ListMarker => {
                             color = palette.muted;

@@ -247,3 +247,25 @@ most 1 px, accumulated no correction error, retained monotonic non-overlapping
 block origins, and kept scroll inside `0 ... max_scroll`. The temporary
 diagnostic recorded only geometry, block/source identities, and reveal policy;
 no Markdown text was logged, and no high-frequency runtime trace remains.
+
+## V1E Rich typography loss root cause and correction
+
+The V1A–V1D focused path replaced the complete selected top-level projection
+with one `EditableIdentity` source map, replaced its style runs with source
+marker styling, and removed its semantic regions. Exact bytes remained safe,
+but a heading necessarily lost heading metrics, inline styles disappeared, and
+selecting one list item activated the whole top-level list.
+
+V1E removes that whole-block raw replacement from the Edit product path. The
+pure `focused_syntax_unit_at_source` resolver selects the deepest safe
+Paragraph, Heading, ListItem, QuoteParagraph, or FencedCode unit. A local
+`FocusedSyntaxPatch` makes only hidden/atomic source spelling visible, remaps
+the existing Rich style runs, and retains semantic regions and chrome outside
+the exact unit. The active task checkbox and fenced-code language badge are
+suppressed only where the visible source would duplicate them.
+
+The correction preserves the accepted V1C two-pass bounded reflow and V1D
+reveal policies. It adds no second document, block string, synchronous parse,
+AST serialization, or Rich-to-SourceEditor dependency. Stale parse and unsafe
+structure decisions remain explicit; tables, raw/front matter, diagrams, and
+oversized blocks still request Split.

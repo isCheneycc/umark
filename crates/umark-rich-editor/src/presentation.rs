@@ -645,6 +645,7 @@ where
             match &region.kind {
                 RichSemanticRegionKind::List { .. }
                 | RichSemanticRegionKind::ListItem { .. }
+                | RichSemanticRegionKind::QuoteParagraph
                 | RichSemanticRegionKind::FencedCodeInfo(_)
                 | RichSemanticRegionKind::TableCell(_) => {}
                 RichSemanticRegionKind::TaskCheckbox(state) => {

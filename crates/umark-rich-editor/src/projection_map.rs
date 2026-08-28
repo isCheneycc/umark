@@ -884,6 +884,18 @@ impl VisualSourceMapBuilder {
         VisualUtf8Offset::new(self.utf8_cursor)
     }
 
+    /// Appends one existing segment without changing its visual/source
+    /// semantics and returns its range in the rebuilt map.
+    pub(crate) fn push_preserved_segment(
+        &mut self,
+        document: &DocumentBuffer,
+        segment: &VisualSegment,
+    ) -> Result<VisualRange<VisualUtf8Offset>, VisualMapError> {
+        let start = self.current_utf8();
+        append_segment(self, document, segment, segment.source)?;
+        VisualRange::try_new(start, self.current_utf8()).map_err(VisualMapError::from)
+    }
+
     fn from_map(map: VisualSourceMap) -> Self {
         Self {
             segments: map.segments,

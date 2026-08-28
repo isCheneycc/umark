@@ -169,6 +169,8 @@ pub enum RichSemanticRegionKind {
     TaskCheckbox(TaskState),
     /// One quote level.
     BlockQuote,
+    /// One losslessly editable paragraph inside a quote.
+    QuoteParagraph,
     /// A closed exact fenced-code body.
     FencedCode(CodeSemanticDescriptor),
     /// Zero-width presentation anchor for a fenced-code info badge.
@@ -566,7 +568,7 @@ fn project_quote(
         return Ok(None);
     }
     let mut drafts = Vec::new();
-    collect_quote_drafts(parsed, render_blocks, 0, &mut drafts)?;
+    collect_quote_drafts(document, parsed, render_blocks, 0, &mut drafts)?;
     if drafts.len() > MAX_SEMANTIC_REGIONS_PER_BLOCK {
         return Ok(None);
     }
@@ -1139,6 +1141,7 @@ fn plain_inline_zipper(
 }
 
 fn collect_quote_drafts(
+    document: &DocumentBuffer,
     parsed: &ParsedBlock,
     render: &[RenderBlock],
     depth: u32,
@@ -1151,8 +1154,25 @@ fn collect_quote_drafts(
         kind: RichSemanticRegionKind::BlockQuote,
     });
     for (parsed_child, render_child) in parsed.children.iter().zip(render) {
-        if let RenderBlockKind::BlockQuote(quote) = &render_child.kind {
-            collect_quote_drafts(parsed_child, &quote.blocks, depth.saturating_add(1), drafts)?;
+        match &render_child.kind {
+            RenderBlockKind::BlockQuote(quote) => collect_quote_drafts(
+                document,
+                parsed_child,
+                &quote.blocks,
+                depth.saturating_add(1),
+                drafts,
+            )?,
+            RenderBlockKind::Paragraph(_) => {
+                let line = document.utf8_to_line(parsed_child.span.start())?;
+                let line_start = document.line_start_utf8(line)?;
+                drafts.push(RegionDraft {
+                    node_id: parsed_child.id,
+                    source_span: SourceSpan::try_new(line_start, parsed_child.span.end())?,
+                    depth: depth.saturating_add(1),
+                    kind: RichSemanticRegionKind::QuoteParagraph,
+                });
+            }
+            _ => {}
         }
     }
     Ok(())
@@ -1326,44 +1346,52 @@ fn finalize_regions(
     drafts
         .into_iter()
         .map(|draft| {
-            let mut contained = map.segments().iter().filter_map(|segment| {
-                let VisualSource::Span(segment_span) = segment.source() else {
-                    return None;
-                };
-                (draft.source_span.start() <= segment_span.start()
-                    && segment_span.end() <= draft.source_span.end())
-                .then_some(segment.visual_utf8_range())
-            });
-            let first = contained.next();
-            let (start, end) = if let Some(first) = first {
-                contained.fold((first.start(), first.end()), |(start, end), range| {
-                    (start.min(range.start()), end.max(range.end()))
-                })
-            } else {
-                (
-                    map.source_anchor_to_visual_utf8(
-                        document,
-                        TextAnchor::new(draft.source_span.start(), AnchorBias::After),
-                    )?,
-                    map.source_anchor_to_visual_utf8(
-                        document,
-                        TextAnchor::new(draft.source_span.end(), AnchorBias::After),
-                    )?,
-                )
-            };
             Ok(RichSemanticRegion {
                 node_id: draft.node_id,
                 source_span: draft.source_span,
-                visual_range: if start <= end {
-                    VisualRange::try_new(start, end)?
-                } else {
-                    VisualRange::empty_at(start)
-                },
+                visual_range: visual_range_for_source_span(document, map, draft.source_span)?,
                 depth: draft.depth,
                 kind: draft.kind,
             })
         })
         .collect()
+}
+
+/// Recomputes one semantic source span against patched visual geometry.
+pub(crate) fn visual_range_for_source_span(
+    document: &DocumentBuffer,
+    map: &VisualSourceMap,
+    source_span: SourceSpan,
+) -> Result<VisualRange<VisualUtf8Offset>, ProjectionError> {
+    let mut contained = map.segments().iter().filter_map(|segment| {
+        let VisualSource::Span(segment_span) = segment.source() else {
+            return None;
+        };
+        (source_span.start() <= segment_span.start() && segment_span.end() <= source_span.end())
+            .then_some(segment.visual_utf8_range())
+    });
+    let first = contained.next();
+    let (start, end) = if let Some(first) = first {
+        contained.fold((first.start(), first.end()), |(start, end), range| {
+            (start.min(range.start()), end.max(range.end()))
+        })
+    } else {
+        (
+            map.source_anchor_to_visual_utf8(
+                document,
+                TextAnchor::new(source_span.start(), AnchorBias::After),
+            )?,
+            map.source_anchor_to_visual_utf8(
+                document,
+                TextAnchor::new(source_span.end(), AnchorBias::After),
+            )?,
+        )
+    };
+    if start <= end {
+        Ok(VisualRange::try_new(start, end)?)
+    } else {
+        Ok(VisualRange::empty_at(start))
+    }
 }
 
 fn unique_marker(

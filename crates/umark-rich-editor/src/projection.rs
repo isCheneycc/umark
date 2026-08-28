@@ -9,6 +9,9 @@ use umark_document::{
 use umark_markdown::{Editability, ParsedBlockKind, ParsedDocument};
 use umark_render_model::{HeadingLevel, ListKind, RawBlockKind, RenderBlockKind, RenderNodeId};
 
+use crate::focused_syntax::{
+    FocusedSyntaxPatch, FocusedSyntaxSegment, FocusedSyntaxUnit, SyntaxMarkerSegment,
+};
 use crate::heading::project_heading;
 use crate::paragraph::project_paragraph;
 use crate::projection_map::{
@@ -75,8 +78,8 @@ pub enum RichStyleKind {
     Link,
     /// Inert raw-inline presentation.
     Raw,
-    /// Exact Markdown marker shown by the focused source block.
-    SourceMarker,
+    /// Exact Markdown marker shown by the focused syntax unit.
+    SyntaxMarker,
     /// Visible ordered or bullet marker.
     ListMarker,
     /// Atomic task checkbox.
@@ -213,11 +216,18 @@ pub struct RichProjection {
     visual_index: VisualDocumentIndex,
 }
 
-/// Parser-backed presentation temporarily replaced by exact block source.
+/// Parser-backed presentation retained while one unit reveals exact syntax.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct FocusedSourceRestore {
+pub(crate) struct FocusedSyntaxRestore {
     block: RichBlockProjection,
     semantic_regions: Vec<RichSemanticRegion>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct FocusedVisualRemap {
+    original: VisualRange<VisualUtf8Offset>,
+    patched: VisualRange<VisualUtf8Offset>,
+    atomic_source_override: bool,
 }
 
 impl RichProjection {
@@ -546,86 +556,141 @@ impl RichProjection {
         &self.visual_index
     }
 
-    /// Replaces one supported block presentation with one lazy identity map.
+    /// Reveals exact syntax in one unit while retaining Rich presentation.
     ///
-    /// The returned value contains no source bytes and can restore the exact
-    /// parser-backed presentation when focus leaves without a document edit.
-    pub(crate) fn activate_focused_source(
+    /// The patch owns no Markdown bytes. Hidden markers and atomic semantic
+    /// spellings are read lazily from the canonical document, while existing
+    /// style and semantic geometry is remapped onto the patched visual map.
+    pub(crate) fn activate_focused_syntax(
         &mut self,
         document: &DocumentBuffer,
-        block_index: usize,
-    ) -> Result<FocusedSourceRestore, ProjectionError> {
+        unit: FocusedSyntaxUnit,
+    ) -> Result<(FocusedSyntaxRestore, FocusedSyntaxPatch), ProjectionError> {
         self.ensure_document_revision(document)?;
-        let original = self
-            .blocks
-            .get(block_index)
-            .cloned()
-            .ok_or(ProjectionError::MissingBlockPrefix { block: block_index })?;
-        let semantic_regions = self
-            .semantic_regions
-            .get(block_index)
-            .cloned()
-            .ok_or(ProjectionError::MissingBlockPrefix { block: block_index })?;
-        let had_separator = original.visual_map.has_block_separator();
-        let mut builder = crate::projection_map::VisualSourceMapBuilder::new();
-        if original.source_span.is_empty() {
-            builder.push_empty_identity(TextAnchor::after(original.source_span.start()));
-        } else {
-            let _ = builder.push_source(
-                document,
-                original.source_span,
-                VisualSegmentKind::EditableIdentity,
-            )?;
-        }
-        let mut focused_map = builder.finish();
-        if had_separator {
-            focused_map.append_block_separator(TextAnchor::after(original.source_span.end()))?;
-        }
-        let source_start = original.source_span.start().get();
-        let mut marker_styles = Vec::new();
-        for segment in original.visual_map.segments() {
-            if !matches!(
-                segment.kind(),
-                VisualSegmentKind::HiddenMarker | VisualSegmentKind::AtomicSemantic
-            ) {
-                continue;
-            }
-            let VisualSource::Span(span) = segment.source() else {
-                continue;
-            };
-            if span.is_empty()
-                || span.start() < original.source_span.start()
-                || span.end() > original.source_span.end()
-            {
-                continue;
-            }
-            marker_styles.push(RichStyleRun {
-                range: VisualRange::try_new(
-                    VisualUtf8Offset::new(span.start().get() - source_start),
-                    VisualUtf8Offset::new(span.end().get() - source_start),
-                )?,
-                kind: RichStyleKind::SourceMarker,
+        let original = self.blocks.get(unit.owner_block_index).cloned().ok_or(
+            ProjectionError::MissingBlockPrefix {
+                block: unit.owner_block_index,
+            },
+        )?;
+        if unit.source_span.start() < original.source_span.start()
+            || unit.source_span.end() > original.source_span.end()
+        {
+            return Err(ProjectionError::ZipperMismatch {
+                node_id: original.node_id,
+                reason: "focused syntax unit escaped its owner block".to_owned(),
             });
         }
-        let block = self
-            .blocks
-            .get_mut(block_index)
-            .ok_or(ProjectionError::MissingBlockPrefix { block: block_index })?;
+        let semantic_regions = self
+            .semantic_regions
+            .get(unit.owner_block_index)
+            .cloned()
+            .ok_or(ProjectionError::MissingBlockPrefix {
+                block: unit.owner_block_index,
+            })?;
+        let mut builder = crate::projection_map::VisualSourceMapBuilder::new();
+        let mut remaps = Vec::with_capacity(original.visual_map.segments().len());
+        let mut visible_markers = Vec::new();
+        let mut source_overrides = Vec::new();
+        for segment in original.visual_map.segments() {
+            let revealed_span = match segment.source() {
+                VisualSource::Span(span)
+                    if !span.is_empty()
+                        && unit.source_span.start() <= span.start()
+                        && span.end() <= unit.source_span.end()
+                        && matches!(
+                            segment.kind(),
+                            VisualSegmentKind::HiddenMarker | VisualSegmentKind::AtomicSemantic
+                        ) =>
+                {
+                    Some(span)
+                }
+                VisualSource::Span(_) | VisualSource::Anchor(_) => None,
+            };
+            let (patched, atomic_source_override) = if let Some(span) = revealed_span {
+                let range =
+                    builder.push_source(document, span, VisualSegmentKind::EditableIdentity)?;
+                match segment.kind() {
+                    VisualSegmentKind::HiddenMarker => {
+                        visible_markers.push(SyntaxMarkerSegment {
+                            source_span: span,
+                            visual_range: range,
+                        });
+                        (range, false)
+                    }
+                    VisualSegmentKind::AtomicSemantic => {
+                        source_overrides.push(FocusedSyntaxSegment {
+                            source_span: span,
+                            visual_range: range,
+                        });
+                        (range, true)
+                    }
+                    VisualSegmentKind::EditableIdentity
+                    | VisualSegmentKind::BlockSeparator
+                    | VisualSegmentKind::SyntheticReadOnly => unreachable!(
+                        "focused syntax reveal classification admitted a non-revealable segment"
+                    ),
+                }
+            } else {
+                (builder.push_preserved_segment(document, segment)?, false)
+            };
+            if !segment.visual_utf8_range().is_empty() {
+                remaps.push(FocusedVisualRemap {
+                    original: segment.visual_utf8_range(),
+                    patched,
+                    atomic_source_override,
+                });
+            }
+        }
+        let focused_map = builder.finish();
+        let retained_style_runs = remap_focused_styles(&original.style_runs, &remaps)?;
+        let mut patched_styles = retained_style_runs.clone();
+        patched_styles.extend(
+            visible_markers
+                .iter()
+                .map(|marker| RichStyleRun {
+                    range: marker.visual_range,
+                    kind: RichStyleKind::SyntaxMarker,
+                })
+                .chain(
+                    source_overrides
+                        .iter()
+                        .map(|override_segment| RichStyleRun {
+                            range: override_segment.visual_range,
+                            kind: RichStyleKind::SyntaxMarker,
+                        }),
+                ),
+        );
+        let patched_regions =
+            remap_focused_semantic_regions(document, &focused_map, &semantic_regions, unit)?;
+        let block = self.blocks.get_mut(unit.owner_block_index).ok_or(
+            ProjectionError::MissingBlockPrefix {
+                block: unit.owner_block_index,
+            },
+        )?;
         block.visual_map = focused_map;
-        block.style_runs = marker_styles;
-        self.semantic_regions[block_index].clear();
+        block.style_runs = patched_styles;
+        self.semantic_regions[unit.owner_block_index] = patched_regions;
         self.rebuild_visual_index()?;
-        Ok(FocusedSourceRestore {
-            block: original,
-            semantic_regions,
-        })
+        Ok((
+            FocusedSyntaxRestore {
+                block: original,
+                semantic_regions,
+            },
+            FocusedSyntaxPatch {
+                owner_block_index: unit.owner_block_index,
+                source_span: unit.source_span,
+                visible_markers,
+                source_overrides,
+                retained_style_runs,
+            },
+        ))
     }
 
     /// Restores one parser-backed presentation without parsing or mutation.
-    pub(crate) fn restore_focused_source(
+    pub(crate) fn restore_focused_syntax(
         &mut self,
         block_index: usize,
-        restore: FocusedSourceRestore,
+        restore: FocusedSyntaxRestore,
     ) -> Result<(), ProjectionError> {
         let block = self
             .blocks
@@ -950,6 +1015,95 @@ impl RichProjection {
                 && block.visual_map.contains_editable_source_span(insertion)
         })
     }
+}
+
+fn remap_focused_styles(
+    styles: &[RichStyleRun],
+    remaps: &[FocusedVisualRemap],
+) -> Result<Vec<RichStyleRun>, ProjectionError> {
+    let mut patched = Vec::with_capacity(styles.len());
+    for style in styles {
+        for remap in remaps {
+            let start = style.range.start().max(remap.original.start());
+            let end = style.range.end().min(remap.original.end());
+            if start >= end {
+                continue;
+            }
+            let range = if remap.atomic_source_override {
+                remap.patched
+            } else {
+                let translated_start = remap
+                    .patched
+                    .start()
+                    .get()
+                    .checked_add(start.get() - remap.original.start().get())
+                    .ok_or(ProjectionError::VisualIndex(
+                        VisualIndexError::LengthOverflow {
+                            coordinate: "UTF-8",
+                        },
+                    ))?;
+                let translated_end = remap
+                    .patched
+                    .start()
+                    .get()
+                    .checked_add(end.get() - remap.original.start().get())
+                    .ok_or(ProjectionError::VisualIndex(
+                        VisualIndexError::LengthOverflow {
+                            coordinate: "UTF-8",
+                        },
+                    ))?;
+                VisualRange::try_new(
+                    VisualUtf8Offset::new(translated_start),
+                    VisualUtf8Offset::new(translated_end),
+                )?
+            };
+            let run = RichStyleRun {
+                range,
+                kind: style.kind,
+            };
+            if patched.last() != Some(&run) {
+                patched.push(run);
+            }
+        }
+    }
+    Ok(patched)
+}
+
+fn remap_focused_semantic_regions(
+    document: &DocumentBuffer,
+    map: &VisualSourceMap,
+    regions: &[RichSemanticRegion],
+    unit: FocusedSyntaxUnit,
+) -> Result<Vec<RichSemanticRegion>, ProjectionError> {
+    regions
+        .iter()
+        .filter(|region| {
+            let inside_unit = unit.source_span.start() <= region.source_span.start()
+                && region.source_span.end() <= unit.source_span.end();
+            !(inside_unit
+                && matches!(
+                    region.kind,
+                    crate::semantic_projection::RichSemanticRegionKind::TaskCheckbox(_)
+                        | crate::semantic_projection::RichSemanticRegionKind::Image(_)
+                ))
+        })
+        .map(|region| {
+            let mut remapped = region.clone();
+            remapped.visual_range = crate::semantic_projection::visual_range_for_source_span(
+                document,
+                map,
+                region.source_span,
+            )?;
+            if let crate::semantic_projection::RichSemanticRegionKind::FencedCode(code) =
+                &mut remapped.kind
+                && unit.source_span.start() <= region.source_span.start()
+                && region.source_span.end() <= unit.source_span.end()
+            {
+                code.language = None;
+            }
+            Ok(remapped)
+        })
+        .collect()
 }
 
 fn synthetic_empty_block(offset: Utf8Offset) -> RichBlockProjection {

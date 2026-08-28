@@ -1,0 +1,295 @@
+use umark_document::{DocumentBuffer, TextAnchor, Utf8Offset};
+use umark_markdown::{MarkdownOptions, parse_snapshot};
+
+use crate::focused_syntax::{FocusedSyntaxUnitKind, focused_syntax_unit_at_source};
+use crate::projection::{RichBlockKind, RichProjection, RichStyleKind};
+use crate::projection_map::VisualSegmentKind;
+use crate::semantic_projection::RichSemanticRegionKind;
+use crate::visual_text_index::{VisualRange, VisualUtf8Offset};
+
+fn project(source: &str) -> (DocumentBuffer, RichProjection) {
+    let document = DocumentBuffer::from_text(source);
+    let parsed = parse_snapshot(&document.snapshot(), &MarkdownOptions::default())
+        .unwrap_or_else(|error| panic!("focused syntax test parse: {error}"));
+    let projection = RichProjection::build(&document, &parsed)
+        .unwrap_or_else(|error| panic!("focused syntax test projection: {error}"));
+    (document, projection)
+}
+
+fn block_text(
+    document: &DocumentBuffer,
+    projection: &RichProjection,
+    block_index: usize,
+) -> String {
+    let block = projection
+        .block(block_index)
+        .unwrap_or_else(|| panic!("focused syntax test block {block_index}"));
+    let visible_end = block
+        .visual_map
+        .segments()
+        .iter()
+        .filter(|segment| segment.kind() != VisualSegmentKind::BlockSeparator)
+        .map(|segment| segment.visual_utf8_range().end())
+        .max()
+        .unwrap_or(VisualUtf8Offset::new(0));
+    block
+        .visual_map
+        .text_for_utf8_range(
+            document,
+            VisualRange::try_new(VisualUtf8Offset::new(0), visible_end)
+                .unwrap_or_else(|error| panic!("focused syntax visual range: {error}")),
+        )
+        .unwrap_or_else(|error| panic!("focused syntax text: {error}"))
+}
+
+fn offset(source: &str, needle: &str) -> Utf8Offset {
+    Utf8Offset::new(
+        source
+            .find(needle)
+            .unwrap_or_else(|| panic!("missing focused syntax needle {needle:?}")),
+    )
+}
+
+#[test]
+fn heading_reveal_retains_heading_kind_and_styles() {
+    let source = "## Heading **bold**\n";
+    let (document, mut projection) = project(source);
+    let before = projection
+        .block(0)
+        .unwrap_or_else(|| panic!("heading before"))
+        .clone();
+    let unit = focused_syntax_unit_at_source(&projection, offset(source, "Heading"))
+        .unwrap_or_else(|error| panic!("heading unit: {error}"));
+    assert_eq!(unit.unit_kind, FocusedSyntaxUnitKind::Heading);
+    let (_restore, patch) = projection
+        .activate_focused_syntax(&document, unit)
+        .unwrap_or_else(|error| panic!("heading syntax patch: {error}"));
+    let after = projection
+        .block(0)
+        .unwrap_or_else(|| panic!("heading after"));
+
+    assert_eq!(after.kind, before.kind);
+    assert!(matches!(after.kind, RichBlockKind::Heading(_)));
+    assert_eq!(block_text(&document, &projection, 0), source.trim_end());
+    assert!(!patch.visible_markers.is_empty());
+    assert!(
+        after
+            .style_runs
+            .iter()
+            .any(|run| matches!(run.kind, RichStyleKind::Heading(_)))
+    );
+    assert!(
+        after
+            .style_runs
+            .iter()
+            .any(|run| run.kind == RichStyleKind::Strong)
+    );
+    assert!(
+        after
+            .style_runs
+            .iter()
+            .any(|run| run.kind == RichStyleKind::SyntaxMarker)
+    );
+}
+
+#[test]
+fn inline_reveal_keeps_semantic_styles_and_exact_source_spelling() {
+    let source = "**bold** *italic* ~~strike~~ `code` [link](dest)\\* &amp;\n";
+    let (document, mut projection) = project(source);
+    let unit = focused_syntax_unit_at_source(&projection, offset(source, "bold"))
+        .unwrap_or_else(|error| panic!("paragraph unit: {error}"));
+    let (_restore, patch) = projection
+        .activate_focused_syntax(&document, unit)
+        .unwrap_or_else(|error| panic!("inline syntax patch: {error}"));
+    let block = projection
+        .block(0)
+        .unwrap_or_else(|| panic!("inline block"));
+
+    assert_eq!(block_text(&document, &projection, 0), source.trim_end());
+    for kind in [
+        RichStyleKind::Strong,
+        RichStyleKind::Emphasis,
+        RichStyleKind::Strikethrough,
+        RichStyleKind::InlineCode,
+        RichStyleKind::Link,
+    ] {
+        assert!(
+            block.style_runs.iter().any(|run| run.kind == kind),
+            "missing retained {kind:?} style"
+        );
+    }
+    assert!(!patch.visible_markers.is_empty());
+    assert!(!patch.source_overrides.is_empty());
+    assert_eq!(document.materialize_text(), source);
+}
+
+#[test]
+fn list_reveal_is_limited_to_the_deepest_selected_item() {
+    let source = "- first **bold**\n- second `code`\n";
+    let (document, mut projection) = project(source);
+    let unit = focused_syntax_unit_at_source(&projection, offset(source, "second"))
+        .unwrap_or_else(|error| panic!("list item unit: {error}"));
+    assert_eq!(unit.unit_kind, FocusedSyntaxUnitKind::ListItem);
+    assert!(
+        !unit
+            .source_span
+            .contains_inclusive_end(offset(source, "first"))
+    );
+    let (_restore, _patch) = projection
+        .activate_focused_syntax(&document, unit)
+        .unwrap_or_else(|error| panic!("list syntax patch: {error}"));
+    let text = block_text(&document, &projection, 0);
+    let block = projection.block(0).unwrap_or_else(|| panic!("list block"));
+
+    assert!(
+        text.contains("• first bold"),
+        "first item must stay Rich: {text:?}"
+    );
+    assert!(
+        text.contains("- second `code`"),
+        "selected item must reveal syntax: {text:?}"
+    );
+    assert!(!text.contains("- first **bold**"));
+    assert!(
+        block
+            .style_runs
+            .iter()
+            .any(|run| run.kind == RichStyleKind::InlineCode)
+    );
+}
+
+#[test]
+fn task_reveal_suppresses_only_the_active_native_checkbox() {
+    let source = "- [ ] first\n- [x] second\n";
+    let (document, mut projection) = project(source);
+    let unit = focused_syntax_unit_at_source(&projection, offset(source, "second"))
+        .unwrap_or_else(|error| panic!("task item unit: {error}"));
+    let (_restore, _patch) = projection
+        .activate_focused_syntax(&document, unit)
+        .unwrap_or_else(|error| panic!("task syntax patch: {error}"));
+    let text = block_text(&document, &projection, 0);
+    let task_regions = projection
+        .semantic_regions(0)
+        .into_iter()
+        .flatten()
+        .filter(|region| matches!(region.kind, RichSemanticRegionKind::TaskCheckbox(_)))
+        .count();
+
+    assert!(
+        text.contains("☐ first"),
+        "inactive task must stay native: {text:?}"
+    );
+    assert!(
+        text.contains("- [x] second"),
+        "active task source: {text:?}"
+    );
+    assert_eq!(task_regions, 1);
+}
+
+#[test]
+fn quote_reveal_keeps_quote_regions_and_limits_source_to_one_paragraph() {
+    let source = "> first\n>\n> second\n";
+    let (document, mut projection) = project(source);
+    let unit = focused_syntax_unit_at_source(&projection, offset(source, "second"))
+        .unwrap_or_else(|error| panic!("quote paragraph unit: {error}"));
+    assert_eq!(unit.unit_kind, FocusedSyntaxUnitKind::QuoteParagraph);
+    let (_restore, _patch) = projection
+        .activate_focused_syntax(&document, unit)
+        .unwrap_or_else(|error| panic!("quote syntax patch: {error}"));
+    let text = block_text(&document, &projection, 0);
+
+    assert!(
+        text.contains("│first"),
+        "inactive quote paragraph: {text:?}"
+    );
+    assert!(
+        text.contains("> second"),
+        "active quote paragraph: {text:?}"
+    );
+    assert!(
+        projection
+            .semantic_regions(0)
+            .into_iter()
+            .flatten()
+            .any(|region| matches!(region.kind, RichSemanticRegionKind::BlockQuote))
+    );
+}
+
+#[test]
+fn fenced_code_reveal_keeps_code_style_and_removes_duplicate_language_badge() {
+    let source = "```rust\nlet value = 1;\n```\n";
+    let (document, mut projection) = project(source);
+    let unit = focused_syntax_unit_at_source(&projection, offset(source, "value"))
+        .unwrap_or_else(|error| panic!("fenced code unit: {error}"));
+    assert_eq!(unit.unit_kind, FocusedSyntaxUnitKind::FencedCode);
+    let (_restore, _patch) = projection
+        .activate_focused_syntax(&document, unit)
+        .unwrap_or_else(|error| panic!("fenced syntax patch: {error}"));
+    let block = projection
+        .block(0)
+        .unwrap_or_else(|| panic!("fenced code block"));
+
+    assert_eq!(block_text(&document, &projection, 0), source.trim_end());
+    assert!(
+        block
+            .style_runs
+            .iter()
+            .any(|run| run.kind == RichStyleKind::CodeBlock)
+    );
+    assert!(
+        projection
+            .semantic_regions(0)
+            .into_iter()
+            .flatten()
+            .any(|region| matches!(
+                &region.kind,
+                RichSemanticRegionKind::FencedCode(code) if code.language.is_none()
+            ))
+    );
+}
+
+#[test]
+fn fifty_activate_restore_cycles_do_not_drift_projection_or_document() {
+    let source = "## Heading\n\nParagraph **bold**.\n";
+    let (document, mut projection) = project(source);
+    let original = projection.clone();
+    for index in 0..50 {
+        let target = if index % 2 == 0 {
+            "Heading"
+        } else {
+            "Paragraph"
+        };
+        let unit = focused_syntax_unit_at_source(&projection, offset(source, target))
+            .unwrap_or_else(|error| panic!("cycle unit {index}: {error}"));
+        let (restore, _patch) = projection
+            .activate_focused_syntax(&document, unit)
+            .unwrap_or_else(|error| panic!("cycle activation {index}: {error}"));
+        projection
+            .restore_focused_syntax(unit.owner_block_index, restore)
+            .unwrap_or_else(|error| panic!("cycle restore {index}: {error}"));
+        assert_eq!(projection, original, "projection drift after cycle {index}");
+    }
+    assert_eq!(document.materialize_text(), source);
+    assert_eq!(document.undo_history().undo_len(), 0);
+}
+
+#[test]
+fn focused_unit_resolution_is_revision_local_and_uses_no_render_identity() {
+    let source = "Paragraph\n";
+    let (_document, projection) = project(source);
+    let unit = focused_syntax_unit_at_source(&projection, offset(source, "Paragraph"))
+        .unwrap_or_else(|error| panic!("paragraph unit: {error}"));
+    assert_eq!(unit.owner_block_index, 0);
+    assert_eq!(unit.unit_kind, FocusedSyntaxUnitKind::Paragraph);
+    assert_eq!(
+        unit.source_span,
+        projection
+            .block(0)
+            .unwrap_or_else(|| panic!("paragraph block"))
+            .source_span
+    );
+    assert_eq!(
+        TextAnchor::before(unit.source_span.start()).offset,
+        unit.source_span.start()
+    );
+}

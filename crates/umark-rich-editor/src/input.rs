@@ -247,7 +247,7 @@ pub(crate) fn replace_committed(
 /// Unlike ordinary Rich input this deliberately permits Markdown markers.
 /// The owning top-level span, revision, scalar boundaries, and grapheme edges
 /// are still revalidated immediately before the unified transaction.
-pub(crate) fn replace_focused_source(
+pub(crate) fn replace_focused_syntax(
     document: &mut DocumentBuffer,
     projection: &RichProjection,
     focused_target: (usize, SourceSpan),
@@ -264,7 +264,7 @@ pub(crate) fn replace_focused_source(
         current_selection,
     )?;
     let range = selection.ordered_span();
-    authorize_focused_source_span(
+    authorize_focused_syntax_span(
         document,
         projection,
         owning_block_index,
@@ -536,8 +536,8 @@ pub(crate) fn replace_marked(
     }
 }
 
-/// Applies transient marked text inside the exact focused source block.
-pub(crate) fn replace_marked_focused_source(
+/// Applies transient marked text inside the exact focused syntax unit.
+pub(crate) fn replace_marked_focused_syntax(
     document: &mut DocumentBuffer,
     projection: &RichProjection,
     focused_target: (usize, SourceSpan),
@@ -586,7 +586,7 @@ pub(crate) fn replace_marked_focused_source(
                 )?
                 .ordered_span()
             };
-            authorize_focused_source_span(
+            authorize_focused_syntax_span(
                 document,
                 projection,
                 owning_block_index,
@@ -668,8 +668,8 @@ pub(crate) fn commit_marked(
     })
 }
 
-/// Commits the active composition inside the exact focused source block.
-pub(crate) fn commit_marked_focused_source(
+/// Commits the active composition inside the exact focused syntax unit.
+pub(crate) fn commit_marked_focused_syntax(
     document: &mut DocumentBuffer,
     projection: &RichProjection,
     owning_block_index: usize,
@@ -688,7 +688,7 @@ pub(crate) fn commit_marked_focused_source(
             .map(|composition| composition.current_range())
             .ok_or(RichInputError::NoActiveComposition)?,
     };
-    authorize_focused_source_span(
+    authorize_focused_syntax_span(
         document,
         projection,
         owning_block_index,
@@ -722,7 +722,7 @@ pub(crate) fn commit_marked_focused_source(
     })
 }
 
-fn authorize_focused_source_span(
+fn authorize_focused_syntax_span(
     document: &DocumentBuffer,
     projection: &RichProjection,
     owning_block_index: usize,
@@ -739,7 +739,8 @@ fn authorize_focused_source_span(
     let Some(block) = projection.block(owning_block_index) else {
         return Err(RichInputError::SourceSpanNotEditable { span: requested });
     };
-    if block.source_span != focused_span
+    if focused_span.start() < block.source_span.start()
+        || focused_span.end() > block.source_span.end()
         || !focused_span.contains_inclusive_end(requested.start())
         || !focused_span.contains_inclusive_end(requested.end())
         || crate::virtualization::fallback_for_source_len(focused_span.len_bytes()).is_some()

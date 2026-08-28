@@ -169,7 +169,7 @@ environment remains Blocked.
 
 | ID | Check | Status | Notes |
 |---:|---|---|---|
-| 74 | Edit focused-block layout and viewport | Failed | V1C fixed first-frame overlap, but manual review found focused activation aligned the clicked block to the viewport top. The V1D local candidate requires re-validation. |
+| 74 | Edit focused-block layout and viewport | Pending | V1D corrected the reported viewport jump. V1E keeps that geometry path while replacing whole-block source typography; the exact V1E candidate requires user validation. |
 | 75 | Preview | Pending | |
 | 76 | Split mode displays editable Source pane | Passed | V1A/V1B manual follow-up confirmed the Source pane is visible and editable; V1C keeps the same entity and transaction path. |
 | 77 | Split Source clipping / overflow | Failed | V1C baseline `a20febf`: text overlapped the gutter and long lines crossed the Split divider. New local candidate requires re-validation. |
@@ -203,6 +203,34 @@ the exact `editor-scroll-fix` candidate:
 10. Delete a newline; the viewport does not jump.
 11. Alternate blocks 50 times; no correction error or overlap accumulates.
 12. Click an Outline row; the requested Heading still aligns intentionally.
+
+### Step 16C-V1E Focused Syntax Reveal check
+
+These 18 checks are the V1E acceptance subset. They do not change the numbered
+150-item matrix and remain **Pending** until the user tests the exact
+`editor-syntax-reveal` candidate:
+
+1. Click an H2; its size and weight do not change.
+2. The active H2 adds only its exact `##` marker.
+3. The active H2 keeps its before/after spacing.
+4. Click a formatted paragraph; bold content remains bold.
+5. The exact `**` markers are visible and editable.
+6. Inline Code keeps its code typography/background when backticks appear.
+7. A Link label keeps Link styling while its destination becomes visible.
+8. Click one List Item; only that item reveals source markers.
+9. Other List Items retain semantic bullets.
+10. A Quote retains its quote bar and indentation.
+11. Fenced Code retains its background, border, and monospace presentation.
+12. Escape restores Rich presentation without a viewport jump.
+13. Activating another unit restores the former unit; only one stays active.
+14. Committed input updates Preview and Outline through the normal debounce.
+15. Undo/Redo restore text, selection, and Rich reconciliation correctly.
+16. Chinese IME commit/cancel and candidate placement behave normally.
+17. Fifty alternating activations cause no style leak, overlap, or drift.
+18. Syntax markers remain readable but subordinate in Light and Macchiato.
+
+Only after all 18 pass may the result be recorded as
+`Focused Syntax Reveal = Passed`.
 
 ## Save and safety
 

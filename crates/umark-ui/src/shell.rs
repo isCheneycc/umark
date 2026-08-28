@@ -17459,7 +17459,7 @@ mod tests {
             });
         rich.update(cx, |editor, cx| {
             assert!(matches!(
-                editor.focus_source_block_at(TextAnchor::after(Utf8Offset::new(2)), cx),
+                editor.focus_syntax_at(TextAnchor::after(Utf8Offset::new(2)), cx),
                 Ok(true)
             ));
             let selection = umark_rich_editor::selection::from_ordered_span(
@@ -17510,7 +17510,7 @@ mod tests {
                 ready
                     .rich_editor()
                     .read(cx)
-                    .focused_source_block()
+                    .focused_syntax_region()
                     .is_some()
             );
         });

@@ -66,6 +66,8 @@ pub struct RichPalette {
     pub divider: Hsla,
     /// Link and primary action accent.
     pub accent: Hsla,
+    /// Markdown syntax revealed inside the active Rich editing unit.
+    pub syntax_marker: Hsla,
     /// Link-label text.
     pub link: Hsla,
     /// Inline-code text.
@@ -121,6 +123,7 @@ impl RichPalette {
             muted: color_to_hsla(theme.chrome.text_secondary),
             divider: color_to_hsla(theme.chrome.border_subtle),
             accent: color_to_hsla(theme.chrome.accent),
+            syntax_marker: color_to_hsla(theme.syntax.punctuation),
             link: color_to_hsla(theme.markdown.link),
             inline_code_text: color_to_hsla(theme.markdown.inline_code_text),
             inline_code_background: color_to_hsla(theme.markdown.inline_code_background),

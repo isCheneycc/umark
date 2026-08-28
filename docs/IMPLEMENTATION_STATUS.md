@@ -2,11 +2,32 @@
 
 ## Current milestone
 
-M0 — Step 16C-R startup identity correction and private RC2 verification —
-**exact Hosted RC2 startup passed; 149 manual items remain Pending and macOS
-14 runtime is Blocked**
+M0 — Step 16C-V1E Focused Syntax Reveal — **implementation and local automated
+verification complete; exact local candidate and 18-item user manual validation
+remain the completion boundary**
 
 ## Outcome
+
+> **Step 16C-V1E retires Edit mode's whole-block `FocusedSource` identity
+> replacement. The active Paragraph, Heading, ListItem, QuoteParagraph, or
+> FencedCode now retains Rich typography, spacing, indentation, styles, and
+> semantic chrome while exact Markdown markers/source spelling become visible
+> and editable. A pure resolver selects the deepest safe unit; one local
+> projection patch remaps existing style/source regions without owning Markdown
+> text. V1C bounded reflow and V1D viewport policies remain authoritative.
+> Tables, raw/front matter, Mermaid/PlantUML, ambiguous structures, and oversized
+> blocks still request Split. No second DocumentBuffer, AST reserialization,
+> SourceEditor dependency, global theme change, Quick Look CSS change, Hosted
+> RC3, Tag, Release, or Step 16D is included. Native Light/Macchiato and 18-item
+> interaction QA remain user-manual.**
+
+The current architecture, decision, QA subset, and independent handoff are
+recorded in `docs/FOCUSED_SYNTAX_REVEAL.md`,
+`docs/adr/047-rich-syntax-reveal-presentation.md`,
+`docs/STEP_16_MANUAL_QA.md`, and `docs/STEP_16C_V1E_HANDOFF.md`.
+
+The accepted private RC2 evidence below remains release history; V1E does not
+create or alter a Hosted candidate.
 
 > **Step 16C-R proves the startup abort report came from a same-version local
 > staging App rather than Hosted RC1 by comparing Mach-O UUIDs. Exact Hosted

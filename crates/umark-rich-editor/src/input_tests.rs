@@ -191,7 +191,7 @@ fn projected_block_text(
 }
 
 #[gpui::test]
-fn focused_source_reveals_exact_markdown_and_restores_rich_without_history(
+fn focused_syntax_reveals_exact_markdown_and_restores_rich_without_history(
     cx: &mut TestAppContext,
 ) {
     let source = "## 标题 😀\n\nThis is **bold** and [link](dest).\n";
@@ -220,13 +220,13 @@ fn focused_source_reveals_exact_markdown_and_restores_rich_without_history(
                 Some((index, block.kind, block.editability))
             });
             let focused_result =
-                editor.focus_source_block_at(TextAnchor::after(Utf8Offset::new(anchor)), cx);
+                editor.focus_syntax_at(TextAnchor::after(Utf8Offset::new(anchor)), cx);
             assert!(
                 matches!(focused_result, Ok(true)),
                 "focus result for block {position} {classification:?}: {focused_result:?}"
             );
             let focused = editor
-                .focused_source_block()
+                .focused_syntax_region()
                 .unwrap_or_else(|| panic!("focused block {position}"));
             assert_eq!(focused.revision, revision);
             let projection = editor
@@ -248,8 +248,8 @@ fn focused_source_reveals_exact_markdown_and_restores_rich_without_history(
     }
 
     editor.update(cx, |editor, cx| {
-        assert!(matches!(editor.clear_focused_source_block(cx), Ok(true)));
-        assert!(editor.focused_source_block().is_none());
+        assert!(matches!(editor.clear_focused_syntax(cx), Ok(true)));
+        assert!(editor.focused_syntax_region().is_none());
         let heading = editor
             .projection()
             .map(|projection| projected_block_text(projection, editor.document().read(cx), 0))
@@ -266,7 +266,7 @@ fn focused_source_reveals_exact_markdown_and_restores_rich_without_history(
 }
 
 #[gpui::test]
-fn focused_source_reveals_lossless_list_quote_and_code_markers(cx: &mut TestAppContext) {
+fn focused_syntax_reveals_lossless_list_quote_and_code_markers(cx: &mut TestAppContext) {
     for (source, anchor_text) in [
         ("- item\n", "item"),
         ("> quote\n", "quote"),
@@ -283,11 +283,11 @@ fn focused_source_reveals_lossless_list_quote_and_code_markers(cx: &mut TestAppC
                 .find(anchor_text)
                 .unwrap_or_else(|| panic!("marker source anchor"));
             assert!(matches!(
-                editor.focus_source_block_at(TextAnchor::after(Utf8Offset::new(anchor)), cx),
+                editor.focus_syntax_at(TextAnchor::after(Utf8Offset::new(anchor)), cx),
                 Ok(true)
             ));
             let focused = editor
-                .focused_source_block()
+                .focused_syntax_region()
                 .unwrap_or_else(|| panic!("focused marker block"));
             let block = editor
                 .projection()
@@ -305,14 +305,90 @@ fn focused_source_reveals_lossless_list_quote_and_code_markers(cx: &mut TestAppC
                 block
                     .style_runs
                     .iter()
-                    .any(|run| run.kind == crate::projection::RichStyleKind::SourceMarker)
+                    .any(|run| run.kind == crate::projection::RichStyleKind::SyntaxMarker)
             );
         });
     }
 }
 
 #[gpui::test]
-fn focused_source_marker_edit_reconciles_and_undo_restores_one_transaction(
+fn focused_syntax_switches_between_items_in_one_list_without_history(cx: &mut TestAppContext) {
+    let source = "- first\n- second\n";
+    let first = source.find("first").unwrap_or_else(|| panic!("first item"));
+    let second = source
+        .find("second")
+        .unwrap_or_else(|| panic!("second item"));
+    let (editor, cx) = cx.add_window_view(|window, cx| {
+        let document = cx.new(|_| DocumentBuffer::from_text(source));
+        let parsed = Arc::new(parse(document.read(cx)));
+        crate::editor::RichEditor::new(document, parsed, umark_theme::umark_light(), window, cx)
+            .unwrap_or_else(|error| panic!("focused list switch editor: {error}"))
+    });
+    let (revision, undo_len) = editor.read_with(cx, |editor, cx| {
+        (
+            editor.document().read(cx).revision(),
+            editor.document().read(cx).undo_history().undo_len(),
+        )
+    });
+
+    editor.update(cx, |editor, cx| {
+        assert!(matches!(
+            editor.focus_syntax_at(TextAnchor::after(Utf8Offset::new(first)), cx),
+            Ok(true)
+        ));
+        let active = editor
+            .focused_syntax_region()
+            .unwrap_or_else(|| panic!("first focused item"));
+        assert!(
+            active
+                .source_span
+                .contains_inclusive_end(Utf8Offset::new(first))
+        );
+        assert!(
+            !active
+                .source_span
+                .contains_inclusive_end(Utf8Offset::new(second))
+        );
+
+        assert!(matches!(
+            editor.focus_syntax_at(TextAnchor::after(Utf8Offset::new(second)), cx),
+            Ok(true)
+        ));
+        let active = editor
+            .focused_syntax_region()
+            .unwrap_or_else(|| panic!("second focused item"));
+        assert_eq!(active.unit_kind, crate::FocusedSyntaxUnitKind::ListItem);
+        assert!(
+            active
+                .source_span
+                .contains_inclusive_end(Utf8Offset::new(second))
+        );
+        assert!(
+            !active
+                .source_span
+                .contains_inclusive_end(Utf8Offset::new(first))
+        );
+        let text = projected_block_text(
+            editor
+                .projection()
+                .unwrap_or_else(|| panic!("list projection")),
+            editor.document().read(cx),
+            active.block_index(),
+        );
+        assert!(text.contains("• first"));
+        assert!(text.contains("- second"));
+    });
+    editor.read_with(cx, |editor, cx| {
+        assert_eq!(editor.document().read(cx).revision(), revision);
+        assert_eq!(
+            editor.document().read(cx).undo_history().undo_len(),
+            undo_len
+        );
+    });
+}
+
+#[gpui::test]
+fn focused_syntax_marker_edit_reconciles_and_undo_restores_one_transaction(
     cx: &mut TestAppContext,
 ) {
     let source = "This is **bold** and [link](dest).";
@@ -339,7 +415,7 @@ fn focused_source_marker_edit_reconciles_and_undo_restores_one_transaction(
 
     editor.update(cx, |editor, cx| {
         assert!(matches!(
-            editor.focus_source_block_at(TextAnchor::after(Utf8Offset::new(bold_start)), cx),
+            editor.focus_syntax_at(TextAnchor::after(Utf8Offset::new(bold_start)), cx),
             Ok(true)
         ));
         let selection = crate::selection::from_ordered_span(
@@ -365,7 +441,7 @@ fn focused_source_marker_edit_reconciles_and_undo_restores_one_transaction(
             "This is **中文** and [link](dest)."
         );
         assert_eq!(editor.document().read(cx).undo_history().undo_len(), 1);
-        assert!(editor.focused_source_block().is_some());
+        assert!(editor.focused_syntax_region().is_some());
     });
     assert!(
         events
@@ -378,7 +454,7 @@ fn focused_source_marker_edit_reconciles_and_undo_restores_one_transaction(
     editor.update(cx, |editor, cx| {
         assert!(matches!(editor.set_parsed_document(parsed, cx), Ok(true)));
         let focused = editor
-            .focused_source_block()
+            .focused_syntax_region()
             .unwrap_or_else(|| panic!("focused block after parse"));
         assert_eq!(
             projected_block_text(
@@ -396,12 +472,12 @@ fn focused_source_marker_edit_reconciles_and_undo_restores_one_transaction(
     });
     editor.read_with(cx, |editor, cx| {
         assert_eq!(editor.document().read(cx).materialize_text(), source);
-        assert!(editor.focused_source_block().is_some());
+        assert!(editor.focused_syntax_region().is_some());
     });
 }
 
 #[gpui::test]
-fn focused_source_ime_cancel_and_commit_keep_exact_candidate_geometry(cx: &mut TestAppContext) {
+fn focused_syntax_ime_cancel_and_commit_keep_exact_candidate_geometry(cx: &mut TestAppContext) {
     let source = "段落";
     let (editor, cx) = cx.add_window_view(|window, cx| {
         let document = cx.new(|_| DocumentBuffer::from_text(source));
@@ -411,7 +487,7 @@ fn focused_source_ime_cancel_and_commit_keep_exact_candidate_geometry(cx: &mut T
     });
     editor.update(cx, |editor, cx| {
         assert!(matches!(
-            editor.focus_source_block_at(TextAnchor::after(Utf8Offset::new(source.len())), cx),
+            editor.focus_syntax_at(TextAnchor::after(Utf8Offset::new(source.len())), cx),
             Ok(true)
         ));
         let visual = editor
@@ -485,15 +561,15 @@ fn focused_source_ime_cancel_and_commit_keep_exact_candidate_geometry(cx: &mut T
     });
     editor.read_with(cx, |editor, cx| {
         assert_eq!(editor.document().read(cx).materialize_text(), source);
-        assert!(editor.focused_source_block().is_some());
+        assert!(editor.focused_syntax_region().is_some());
     });
     editor.update(cx, |editor, cx| {
-        assert!(matches!(editor.clear_focused_source_block(cx), Ok(true)));
+        assert!(matches!(editor.clear_focused_syntax(cx), Ok(true)));
     });
 }
 
 #[gpui::test]
-fn focused_source_rejects_stale_parse_and_exits_when_the_block_becomes_raw(
+fn focused_syntax_rejects_stale_parse_and_exits_when_the_block_becomes_raw(
     cx: &mut TestAppContext,
 ) {
     let source = "plain paragraph";
@@ -514,11 +590,11 @@ fn focused_source_rejects_stale_parse_and_exits_when_the_block_becomes_raw(
     });
     editor.update(cx, |editor, cx| {
         assert!(matches!(
-            editor.focus_source_block_at(TextAnchor::after(Utf8Offset::new(1)), cx),
+            editor.focus_syntax_at(TextAnchor::after(Utf8Offset::new(1)), cx),
             Ok(true)
         ));
         let focused = editor
-            .focused_source_block()
+            .focused_syntax_region()
             .unwrap_or_else(|| panic!("focused stale block"));
         let visual = editor
             .projection()
@@ -544,12 +620,12 @@ fn focused_source_rejects_stale_parse_and_exits_when_the_block_becomes_raw(
                 crate::projection::ProjectionError::RevisionMismatch { .. }
             ))
         ));
-        assert!(editor.focused_source_block().is_some());
+        assert!(editor.focused_syntax_region().is_some());
     });
     let accepted = editor.read_with(cx, |editor, cx| Arc::new(parse(editor.document().read(cx))));
     editor.update(cx, |editor, cx| {
         assert!(matches!(editor.set_parsed_document(accepted, cx), Ok(true)));
-        assert!(editor.focused_source_block().is_none());
+        assert!(editor.focused_syntax_region().is_none());
         assert!(matches!(
             editor
                 .projection()
@@ -561,7 +637,7 @@ fn focused_source_rejects_stale_parse_and_exits_when_the_block_becomes_raw(
 }
 
 #[gpui::test]
-fn focused_source_rejects_table_and_raw_blocks_with_split_requests(cx: &mut TestAppContext) {
+fn focused_syntax_rejects_table_and_raw_blocks_with_split_requests(cx: &mut TestAppContext) {
     for source in [
         "| A |\n|---|\n| B |",
         "<div>raw</div>",
@@ -593,7 +669,7 @@ fn focused_source_rejects_table_and_raw_blocks_with_split_requests(cx: &mut Test
             }
         });
         editor.update(cx, |editor, cx| {
-            let result = editor.focus_source_block_at(TextAnchor::after(Utf8Offset::new(0)), cx);
+            let result = editor.focus_syntax_at(TextAnchor::after(Utf8Offset::new(0)), cx);
             assert!(
                 matches!(
                     result,
@@ -601,14 +677,14 @@ fn focused_source_rejects_table_and_raw_blocks_with_split_requests(cx: &mut Test
                 ),
                 "unsupported focused source fixture {source:?}: {result:?}"
             );
-            assert!(editor.focused_source_block().is_none());
+            assert!(editor.focused_syntax_region().is_none());
         });
         assert_eq!(split_requests.get(), 1);
     }
 }
 
 #[gpui::test]
-fn focused_source_rejects_a_giant_block_without_mounting_a_second_editor(cx: &mut TestAppContext) {
+fn focused_syntax_rejects_a_giant_block_without_mounting_a_second_editor(cx: &mut TestAppContext) {
     let source = "x".repeat(crate::virtualization::MAX_INTERACTIVE_BLOCK_BYTES + 1);
     let (editor, cx) = cx.add_window_view(|window, cx| {
         let document = cx.new(|_| DocumentBuffer::from_text(&source));
@@ -633,10 +709,10 @@ fn focused_source_rejects_a_giant_block_without_mounting_a_second_editor(cx: &mu
     });
     editor.update(cx, |editor, cx| {
         assert!(matches!(
-            editor.focus_source_block_at(TextAnchor::after(Utf8Offset::new(0)), cx),
+            editor.focus_syntax_at(TextAnchor::after(Utf8Offset::new(0)), cx),
             Err(crate::RichEditorError::UnsupportedStructure { .. })
         ));
-        assert!(editor.focused_source_block().is_none());
+        assert!(editor.focused_syntax_region().is_none());
     });
     assert_eq!(split_requests.get(), 1);
 }
@@ -684,7 +760,7 @@ fn rich_editor_root_assigns_a_nonzero_custom_element_viewport(cx: &mut TestAppCo
 
 #[gpui::test]
 fn focused_multiline_list_reflows_in_its_first_visible_frame(cx: &mut TestAppContext) {
-    let source = "- item one\n- item two\n- item three\n\n## Following heading\n";
+    let source = "- item one\n- item two\n- item three\n## Following heading\n";
     let (editor, cx) = cx.add_window_view(|window, cx| {
         let document = cx.new(|_| DocumentBuffer::from_text(source));
         let parsed = Arc::new(parse(document.read(cx)));
@@ -702,7 +778,7 @@ fn focused_multiline_list_reflows_in_its_first_visible_frame(cx: &mut TestAppCon
             .projection()
             .and_then(|projection| projection.block(0))
             .map(|block| (block.kind, block.editability));
-        let focus = editor.focus_source_block_at(TextAnchor::after(Utf8Offset::new(2)), cx);
+        let focus = editor.focus_syntax_at(TextAnchor::after(Utf8Offset::new(2)), cx);
         assert!(
             matches!(focus, Ok(true)),
             "focused list activation {classification:?}: {focus:?}"
@@ -774,7 +850,7 @@ fn focused_viewport_fixture() -> (String, usize, usize, usize) {
 }
 
 #[gpui::test]
-fn visible_focused_source_activation_and_escape_preserve_anchor_y(cx: &mut TestAppContext) {
+fn visible_focused_syntax_activation_and_escape_preserve_anchor_y(cx: &mut TestAppContext) {
     let (source, navigation, first, _) = focused_viewport_fixture();
     let first_anchor = TextAnchor::after(Utf8Offset::new(first));
     let (editor, cx) = cx.add_window_view(|window, cx| {
@@ -821,10 +897,7 @@ fn visible_focused_source_activation_and_escape_preserve_anchor_y(cx: &mut TestA
             )
         });
     editor.update(cx, |editor, cx| {
-        assert!(matches!(
-            editor.focus_source_block_at(first_anchor, cx),
-            Ok(true)
-        ));
+        assert!(matches!(editor.focus_syntax_at(first_anchor, cx), Ok(true)));
     });
     assert_eq!(
         reveal_requests.get(),
@@ -868,7 +941,7 @@ fn visible_focused_source_activation_and_escape_preserve_anchor_y(cx: &mut TestA
     });
 
     editor.update(cx, |editor, cx| {
-        assert!(matches!(editor.clear_focused_source_block(cx), Ok(true)));
+        assert!(matches!(editor.clear_focused_syntax(cx), Ok(true)));
     });
     cx.update(|window, cx| window.draw(cx).clear(cx));
     let restored_y = editor.read_with(cx, |editor, cx| anchor_window_y(editor, first_anchor, cx));
@@ -903,7 +976,7 @@ fn fifty_focused_block_switches_do_not_drift_or_overlap(cx: &mut TestAppContext)
         let anchor = anchors[index % anchors.len()];
         let before = editor.read_with(cx, |editor, cx| anchor_window_y(editor, anchor, cx));
         editor.update(cx, |editor, cx| {
-            let result = editor.focus_source_block_at(anchor, cx);
+            let result = editor.focus_syntax_at(anchor, cx);
             assert!(matches!(result, Ok(true)), "switch {index}: {result:?}");
         });
         cx.update(|window, cx| window.draw(cx).clear(cx));
