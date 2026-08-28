@@ -906,11 +906,22 @@ impl NativePreview {
         let Some(block) = self.document.blocks.get(index) else {
             return div().h(px(0.0)).into_any_element();
         };
+        let content_padding = if matches!(block.kind, RenderBlockKind::CodeBlock(_)) {
+            CONTENT_HORIZONTAL_PADDING
+                - self
+                    .theme
+                    .typography
+                    .markdown
+                    .code_block_layout
+                    .outer_margin_x
+        } else {
+            CONTENT_HORIZONTAL_PADDING
+        };
         div()
             .w_full()
             .max_w(px(CONTENT_MAX_WIDTH))
             .mx_auto()
-            .px(px(CONTENT_HORIZONTAL_PADDING))
+            .px(px(content_padding))
             .pb(px(top_level_spacing(block, &self.theme)))
             .text_color(color_to_hsla(self.theme.markdown.body_text))
             .text_size(px(self.theme.typography.markdown.paragraph.size_points))

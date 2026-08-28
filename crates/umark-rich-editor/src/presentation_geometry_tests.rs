@@ -8,11 +8,14 @@ use crate::presentation::{
     RichPresentationPrimitive, plan_structured_presentation,
 };
 use crate::presentation_geometry::{
-    GeometryError, ResolvedGridAxis, ResolvedPresentationPrimitive, apply_structured_layout_insets,
-    resolve_structured_presentation,
+    GeometryError, ResolvedCodeBlock, ResolvedGridAxis, ResolvedPresentationPrimitive,
+    apply_resolved_code_line_bounds, apply_structured_layout_insets,
+    resolve_structured_presentation, touched_line_range,
 };
 use crate::projection::RichProjection;
-use crate::selection_geometry::{TextBoundaryIndex, logical_line_slices};
+use crate::selection_geometry::{
+    TextBoundaryIndex, caret_bounds, logical_line_slices, visual_utf16_for_point,
+};
 use crate::visual_text_index::{VisualRange, VisualUtf8Offset, VisualUtf16Offset};
 
 fn fixture(source: &str) -> (crate::RichStructuredPresentationPlan, LaidOutRichBlock) {
@@ -59,12 +62,25 @@ fn fixture(source: &str) -> (crate::RichStructuredPresentationPlan, LaidOutRichB
             ),
             boundaries: TextBoundaryIndex::new(line_text),
             origin: point(px(100.0), px(200.0 + index as f32 * 20.0)),
+            text_inset_x: crate::selection_geometry::TEXT_INSET_X,
+            text_clip_bounds: None,
+            interaction_bounds: None,
+            horizontal_scroll_owner: None,
             shaped: ShapedLine::default().with_len(line_text.len()),
             height: px(20.0),
         });
     }
     let block_height = lines.len().max(1) as f32 * 20.0;
-    let metrics = match RichPresentationMetrics::try_new(320.0, block_height, 20.0) {
+    let metrics = match RichPresentationMetrics::try_new(
+        320.0,
+        block_height,
+        20.0,
+        umark_theme::umark_light()
+            .typography
+            .markdown
+            .code_block_layout,
+        umark_theme::umark_light().typography.markdown.list_indent,
+    ) {
         Ok(metrics) => metrics,
         Err(error) => panic!("geometry metrics must be valid: {error}"),
     };
@@ -108,6 +124,157 @@ fn viewport() -> gpui::Bounds<gpui::Pixels> {
     gpui::Bounds::new(point(px(100.0), px(190.0)), size(px(320.0), px(240.0)))
 }
 
+fn resolved_code(
+    plan: &crate::RichStructuredPresentationPlan,
+    layout: &LaidOutRichBlock,
+) -> (
+    crate::presentation_geometry::ResolvedStructuredPresentation,
+    ResolvedCodeBlock,
+) {
+    let resolved = resolve_structured_presentation(plan, layout, viewport(), px(0.0))
+        .unwrap_or_else(|error| panic!("code geometry must resolve: {error}"));
+    let code = resolved
+        .primitives
+        .iter()
+        .find_map(|primitive| match primitive {
+            ResolvedPresentationPrimitive::CodeBlock(code) => Some(code.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("fixture must resolve fenced-code chrome"));
+    (resolved, code)
+}
+
+#[test]
+fn top_level_code_uses_shared_box_padding_and_input_geometry() {
+    let (plan, mut layout) = fixture("```rust\nlet value = 1;\n```\n");
+    let (resolved, code) = resolved_code(&plan, &layout);
+    let metrics = umark_theme::umark_light()
+        .typography
+        .markdown
+        .code_block_layout;
+    assert_eq!(code.paint.bounds.x, 120.0);
+    assert_eq!(code.paint.bounds.x + code.paint.bounds.width, 400.0);
+    assert_eq!(code.layout, metrics);
+    assert_eq!(code.corner_radius, metrics.corner_radius);
+
+    let (first, last) = touched_line_range(&layout, code.visual_range)
+        .unwrap_or_else(|error| panic!("code lines must resolve: {error}"));
+    let first_line = &layout.lines[first];
+    let last_line = &layout.lines[last];
+    assert_eq!(
+        f32::from(first_line.origin.x + first_line.text_inset_x),
+        code.paint.bounds.x + metrics.padding_x
+    );
+    assert!(
+        code.paint.bounds.y + code.paint.bounds.height
+            - f32::from(last_line.origin.y + last_line.height)
+            >= metrics.padding_bottom
+    );
+    let badge = code
+        .language_badge
+        .as_ref()
+        .unwrap_or_else(|| panic!("language-bearing code needs a badge"));
+    assert_eq!(
+        badge.paint.bounds.y,
+        code.paint.bounds.y + metrics.badge_top
+    );
+    assert_eq!(
+        badge.paint.bounds.x + badge.paint.bounds.width,
+        code.paint.bounds.x + code.paint.bounds.width - metrics.badge_right
+    );
+
+    apply_resolved_code_line_bounds(&resolved, &mut layout)
+        .unwrap_or_else(|error| panic!("code input bounds must install: {error}"));
+    let line = &layout.lines[first];
+    let clip = line
+        .text_clip_bounds
+        .unwrap_or_else(|| panic!("code text must have an inner clip"));
+    assert_eq!(
+        f32::from(clip.origin.x),
+        code.paint.bounds.x + metrics.padding_x
+    );
+    assert_eq!(
+        f32::from(clip.size.width),
+        code.paint.bounds.width - metrics.padding_x * 2.0
+    );
+    let interaction = line
+        .interaction_bounds
+        .unwrap_or_else(|| panic!("code must expose exact interaction bounds"));
+    assert_eq!(f32::from(interaction.origin.x), code.paint.bounds.x);
+    assert_eq!(f32::from(interaction.size.width), code.paint.bounds.width);
+
+    let caret = caret_bounds(&[layout.clone()], line.visual_utf16_start)
+        .unwrap_or_else(|| panic!("code caret must resolve"));
+    assert_eq!(caret.origin.x, clip.origin.x);
+    let mid_y = line.origin.y + line.height / 2.0;
+    assert_eq!(
+        visual_utf16_for_point(
+            &[layout.clone()],
+            point(interaction.origin.x + px(2.0), mid_y)
+        ),
+        Some(line.visual_utf16_start)
+    );
+    assert_eq!(
+        visual_utf16_for_point(
+            &[layout.clone()],
+            point(
+                interaction.origin.x + interaction.size.width - px(2.0),
+                mid_y
+            ),
+        ),
+        Some(line.content_visual_utf16_end())
+    );
+    assert_eq!(
+        visual_utf16_for_point(&[layout], point(interaction.origin.x - px(1.0), mid_y)),
+        None
+    );
+}
+
+#[test]
+fn no_language_code_keeps_top_and_bottom_padding() {
+    let (plan, layout) = fixture("```\ncode\n```\n");
+    let (_, code) = resolved_code(&plan, &layout);
+    let metrics = code.layout;
+    assert!(code.language_badge.is_none());
+    let (first, last) = touched_line_range(&layout, code.visual_range)
+        .unwrap_or_else(|error| panic!("plain code lines must resolve: {error}"));
+    assert!(f32::from(layout.lines[first].origin.y) - code.paint.bounds.y >= metrics.padding_top);
+    assert!(
+        code.paint.bounds.y + code.paint.bounds.height
+            - f32::from(layout.lines[last].origin.y + layout.lines[last].height)
+            >= metrics.padding_bottom
+    );
+}
+
+#[test]
+fn semantic_parent_indent_keeps_nested_code_bounded() {
+    let (mut plan, mut layout) = fixture("```rust\ncode\n```\n");
+    let parent_indent = umark_theme::umark_light().typography.markdown.list_indent;
+    let planned_code = plan
+        .primitives
+        .iter_mut()
+        .find_map(|primitive| match primitive {
+            RichPresentationPrimitive::CodeBlock(code) => Some(code),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("fixture must retain code geometry"));
+    planned_code.parent_indent_x = parent_indent;
+    let (first, last) = touched_line_range(&layout, planned_code.visual_range)
+        .unwrap_or_else(|error| panic!("nested code lines must resolve: {error}"));
+    for line in &mut layout.lines[first..=last] {
+        line.text_inset_x += px(parent_indent);
+    }
+    let (_, code) = resolved_code(&plan, &layout);
+    let theme = umark_theme::umark_light();
+    let expected_left = 100.0
+        + theme.typography.markdown.code_block_layout.outer_margin_x
+        + theme.typography.markdown.list_indent;
+    assert_eq!(code.paint.bounds.x, expected_left);
+    assert_eq!(code.paint.bounds.x + code.paint.bounds.width, 400.0);
+    assert!(code.paint.bounds.x > 120.0);
+    assert!(code.paint.bounds.width > code.layout.padding_x * 2.0);
+}
+
 #[test]
 fn code_chrome_uses_only_its_visual_range_and_resolves_badge() {
     let (plan, mut layout) = fixture("```rust\nlet value = 1;\n```\n");
@@ -123,6 +290,10 @@ fn code_chrome_uses_only_its_visual_range_and_resolves_badge() {
         next_visual_utf16_start: VisualUtf16Offset::new(extra_utf16 + 4),
         boundaries: TextBoundaryIndex::new("tail"),
         origin: point(px(100.0), px(200.0 + f32::from(layout.height))),
+        text_inset_x: crate::selection_geometry::TEXT_INSET_X,
+        text_clip_bounds: None,
+        interaction_bounds: None,
+        horizontal_scroll_owner: None,
         shaped: ShapedLine::default().with_len(4),
         height: px(20.0),
     });

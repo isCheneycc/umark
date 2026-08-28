@@ -48,8 +48,8 @@ pub use markdown::MarkdownTheme;
 pub use quicklook::QuickLookTheme;
 pub use syntax::SyntaxTheme;
 pub use typography::{
-    ChromeTypography, EditorTypography, FontRole, MarkdownTypography, TextMetrics, TextWeight,
-    UmarkTypography,
+    ChromeTypography, CodeBlockMetrics, EditorTypography, FontRole, MarkdownTypography,
+    TextMetrics, TextWeight, UmarkTypography,
 };
 
 /// The unique identifier of a theme.

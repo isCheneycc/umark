@@ -1494,8 +1494,17 @@ fn quote_presentation_replaces_only_atomic_bars_and_keeps_body_text() {
     let plan = crate::presentation::plan_structured_presentation(
         &projection,
         0,
-        crate::presentation::RichPresentationMetrics::try_new(320.0, 48.0, 20.0)
-            .unwrap_or_else(|error| panic!("metrics: {error}")),
+        crate::presentation::RichPresentationMetrics::try_new(
+            320.0,
+            48.0,
+            20.0,
+            umark_theme::umark_light()
+                .typography
+                .markdown
+                .code_block_layout,
+            umark_theme::umark_light().typography.markdown.list_indent,
+        )
+        .unwrap_or_else(|error| panic!("metrics: {error}")),
         |text, _| text.len() as f32 * 8.0,
         |_| crate::presentation::ImagePresentationState::NotRequested,
     )
@@ -1621,6 +1630,22 @@ fn code_language_badge_inset_is_used_for_ime_candidate_geometry(cx: &mut TestApp
         candidate.origin.y >= gpui::px(24.0),
         "language badge header must move candidate below chrome: {candidate:?}"
     );
+    assert!(
+        candidate.origin.x >= gpui::px(36.0),
+        "IME candidate must follow outer margin and inner padding: {candidate:?}"
+    );
+    editor.read_with(cx, |editor, _| {
+        let line =
+            crate::selection_geometry::line_for_visual_utf16(&editor.state_ref().layouts, visual)
+                .unwrap_or_else(|| panic!("code line must remain mounted"));
+        let selection = crate::selection_geometry::selection_bounds(line, 0, 1)
+            .unwrap_or_else(|| panic!("code selection must use shaped geometry"));
+        let clip = line
+            .text_clip_bounds
+            .unwrap_or_else(|| panic!("code line must retain its inner clip"));
+        assert_eq!(selection.origin.x, clip.origin.x);
+        assert_eq!(f32::from(line.text_inset_x), 36.0);
+    });
 }
 
 #[gpui::test]

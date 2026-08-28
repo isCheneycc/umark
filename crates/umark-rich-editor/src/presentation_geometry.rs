@@ -11,6 +11,7 @@ use core::fmt;
 use gpui::{Bounds, Pixels};
 use umark_document::SourceSpan;
 use umark_render_model::{RenderNodeId, TableAlignment, TaskState};
+use umark_theme::CodeBlockMetrics;
 
 use crate::editor_state::{LaidOutRichBlock, LaidOutRichLine};
 use crate::presentation::{
@@ -23,7 +24,6 @@ use crate::visual_text_index::{VisualRange, VisualUtf8Offset};
 
 const MIN_PAINT_EXTENT: f32 = 1.0;
 const TABLE_TEXT_PADDING_X: f32 = 12.0;
-const CODE_BODY_GAP: f32 = 4.0;
 const MAX_GEOMETRY_COORDINATE: f32 = 1_000_000_000.0;
 const MAX_RESOLVED_TABLE_COLUMNS: usize = 128;
 const MAX_RESOLVED_TABLE_ROWS: usize = 1_024;
@@ -144,6 +144,8 @@ pub struct ResolvedCodeBadge {
 pub struct ResolvedCodeBlock {
     /// Exact canonical source range.
     pub source_span: SourceSpan,
+    /// Exact block-local visual body range.
+    pub visual_range: VisualRange<VisualUtf8Offset>,
     /// Chrome geometry and clip.
     pub paint: ResolvedPaintBounds,
     /// Background palette token.
@@ -156,6 +158,8 @@ pub struct ResolvedCodeBlock {
     pub border_width: f32,
     /// Corner radius.
     pub corner_radius: f32,
+    /// Shared renderer-neutral box geometry.
+    pub layout: CodeBlockMetrics,
     /// Optional language badge kept inside the resolved code bounds.
     pub language_badge: Option<ResolvedCodeBadge>,
 }
@@ -427,76 +431,136 @@ pub fn apply_structured_layout_insets(
     }
     validate_layout(layout)?;
 
-    let mut headers = plan
+    let mut code_blocks = plan
         .primitives
         .iter()
         .filter_map(|primitive| match primitive {
-            RichPresentationPrimitive::CodeBlock(code) => {
-                code.language_badge.as_ref().map(|badge| {
-                    (
-                        code.visual_range,
-                        badge.bounds.y + badge.bounds.height + CODE_BODY_GAP,
-                    )
-                })
-            }
+            RichPresentationPrimitive::CodeBlock(code) => Some(code),
             _ => None,
         })
         .collect::<Vec<_>>();
-    headers.sort_by_key(|(range, _)| (range.start(), range.end()));
+    code_blocks.sort_by_key(|code| (code.visual_range.start(), code.visual_range.end()));
 
     let mut added_height = 0.0_f32;
-    for (range, header_height) in headers {
-        if !extent_is_valid(header_height) || header_height <= 0.0 {
+    for code in code_blocks {
+        let header_height = code
+            .language_badge
+            .as_ref()
+            .map_or(0.0, |badge| code.layout.badge_top + badge.bounds.height);
+        let before = checked_add(header_height, code.layout.padding_top)?;
+        let after = code.layout.padding_bottom;
+        if !extent_is_valid(before)
+            || !extent_is_valid(after)
+            || !extent_is_valid(code.layout.outer_margin_x)
+            || !extent_is_valid(code.layout.padding_x)
+        {
             return Err(GeometryError::InvalidLayoutGeometry);
         }
-        let global_start = layout
-            .visual_utf8_start
-            .get()
-            .checked_add(range.start().get())
-            .ok_or(GeometryError::CoordinateOverflow)?;
-        let global_end = layout
-            .visual_utf8_start
-            .get()
-            .checked_add(range.end().get())
-            .ok_or(GeometryError::CoordinateOverflow)?;
-        let available_end = layout
-            .lines
-            .last()
-            .and_then(line_content_end)
-            .ok_or(GeometryError::InvalidLayoutGeometry)?;
-        if global_start > available_end || global_end > available_end || global_end < global_start {
-            return Err(GeometryError::VisualRangeOutsideLayout {
-                start: range.start().get(),
-                end: range.end().get(),
-            });
+        let (first_touched, last_touched) = touched_line_range(layout, code.visual_range)?;
+        let text_inset = checked_add(
+            checked_add(code.layout.outer_margin_x, code.parent_indent_x)?,
+            code.layout.padding_x,
+        )?;
+        for line in &mut layout.lines[first_touched..=last_touched] {
+            line.text_inset_x = gpui::px(text_inset);
         }
-        let first_touched = layout.lines.iter().enumerate().find_map(|(index, line)| {
-            let line_start = line.visual_utf8_start.get();
-            let content_end = line_content_end(line)?;
-            let ownership_end = layout
-                .lines
-                .get(index.saturating_add(1))
-                .map_or(content_end, |next| next.visual_utf8_start.get());
-            let touches = if global_start == global_end {
-                line_start <= global_start && global_start <= ownership_end
-            } else {
-                global_start < ownership_end && global_end > line_start
-            };
-            touches.then_some(index)
-        });
-        let Some(first_touched) = first_touched else {
-            return Err(GeometryError::VisualRangeOutsideLayout {
-                start: range.start().get(),
-                end: range.end().get(),
-            });
-        };
         for line in &mut layout.lines[first_touched..] {
-            line.origin.y += gpui::px(header_height);
+            line.origin.y += gpui::px(before);
         }
-        added_height = checked_add(added_height, header_height)?;
+        for line in &mut layout.lines[last_touched.saturating_add(1)..] {
+            line.origin.y += gpui::px(after);
+        }
+        added_height = checked_add(added_height, checked_add(before, after)?)?;
     }
     layout.height += gpui::px(added_height);
     Ok(())
+}
+
+/// Installs final fenced-code clipping and pointer bounds on the exact shaped
+/// lines used by paint, caret, selection, hit testing, and IME.
+pub fn apply_resolved_code_line_bounds(
+    resolved: &ResolvedStructuredPresentation,
+    layout: &mut LaidOutRichBlock,
+) -> Result<(), GeometryError> {
+    if resolved.block_index != layout.block_index {
+        return Err(GeometryError::PlanLayoutMismatch);
+    }
+    for primitive in &resolved.primitives {
+        let ResolvedPresentationPrimitive::CodeBlock(code) = primitive else {
+            continue;
+        };
+        let (first, last) = touched_line_range(layout, code.visual_range)?;
+        let bounds = code.paint.bounds;
+        let inner_left = checked_add(bounds.x, code.layout.padding_x)?;
+        let inner_right = checked_sub(bounds.right()?, code.layout.padding_x)?;
+        if inner_right <= inner_left {
+            return Err(GeometryError::InvalidLayoutGeometry);
+        }
+        let interaction = Bounds::new(
+            gpui::point(gpui::px(bounds.x), gpui::px(bounds.y)),
+            gpui::size(gpui::px(bounds.width), gpui::px(bounds.height)),
+        );
+        for line in &mut layout.lines[first..=last] {
+            line.interaction_bounds = Some(interaction);
+            line.text_clip_bounds = Some(Bounds::new(
+                gpui::point(gpui::px(inner_left), line.origin.y),
+                gpui::size(gpui::px(inner_right - inner_left), line.height),
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn touched_line_range(
+    layout: &LaidOutRichBlock,
+    range: VisualRange<VisualUtf8Offset>,
+) -> Result<(usize, usize), GeometryError> {
+    let global_start = layout
+        .visual_utf8_start
+        .get()
+        .checked_add(range.start().get())
+        .ok_or(GeometryError::CoordinateOverflow)?;
+    let global_end = layout
+        .visual_utf8_start
+        .get()
+        .checked_add(range.end().get())
+        .ok_or(GeometryError::CoordinateOverflow)?;
+    let available_end = layout
+        .lines
+        .last()
+        .and_then(line_content_end)
+        .ok_or(GeometryError::InvalidLayoutGeometry)?;
+    if global_start > available_end || global_end > available_end || global_end < global_start {
+        return Err(GeometryError::VisualRangeOutsideLayout {
+            start: range.start().get(),
+            end: range.end().get(),
+        });
+    }
+    let mut first = None;
+    let mut last = None;
+    for (index, line) in layout.lines.iter().enumerate() {
+        let line_start = line.visual_utf8_start.get();
+        let content_end = line_content_end(line).ok_or(GeometryError::InvalidLayoutGeometry)?;
+        let ownership_end = layout
+            .lines
+            .get(index.saturating_add(1))
+            .map_or(content_end, |next| next.visual_utf8_start.get());
+        let touches = if global_start == global_end {
+            line_start <= global_start && global_start <= ownership_end
+        } else {
+            global_start < ownership_end && global_end > line_start
+        };
+        if touches {
+            first.get_or_insert(index);
+            last = Some(index);
+        }
+    }
+    first
+        .zip(last)
+        .ok_or(GeometryError::VisualRangeOutsideLayout {
+            start: range.start().get(),
+            end: range.end().get(),
+        })
 }
 
 fn resolve_primitive(
@@ -527,36 +591,44 @@ fn resolve_primitive(
         }
         RichPresentationPrimitive::CodeBlock(code) => {
             let range = resolve_visual_range(layout, code.visual_range)?;
-            let local = code.bounds;
-            let x = checked_add(viewport.x, local.x)?;
-            let width = local.width.min(viewport.width).max(MIN_PAINT_EXTENT);
-            let header_height = code.language_badge.as_ref().map_or(0.0, |badge| {
-                badge.bounds.y + badge.bounds.height + CODE_BODY_GAP
-            });
-            let chrome_top = checked_sub(range.top, header_height)?;
+            let minimum_x = checked_add(
+                checked_add(viewport.x, code.layout.outer_margin_x)?,
+                code.parent_indent_x,
+            )?;
+            let content_x = checked_sub(range.left, code.layout.padding_x)?;
+            let x = minimum_x.max(content_x);
+            let right = checked_sub(viewport.right()?, code.layout.outer_margin_x)?;
+            let width = checked_sub(right, x)?.max(MIN_PAINT_EXTENT);
+            let header_height = code
+                .language_badge
+                .as_ref()
+                .map_or(0.0, |badge| code.layout.badge_top + badge.bounds.height);
+            let before = checked_add(header_height, code.layout.padding_top)?;
+            let chrome_top = checked_sub(range.top, before)?;
             let bounds = ResolvedPresentationRect::try_new(
                 x,
                 chrome_top,
                 width,
-                (range.bottom - range.top + header_height).max(MIN_PAINT_EXTENT),
+                checked_add(
+                    checked_add(range.bottom - range.top, before)?,
+                    code.layout.padding_bottom,
+                )?
+                .max(MIN_PAINT_EXTENT),
             )?;
             let language_badge = code
                 .language_badge
                 .as_ref()
                 .map(|badge| {
-                    let desired = translate_rect(badge.bounds, viewport.x, chrome_top)?;
-                    let right = bounds.right()?;
-                    let badge_right = desired.right()?;
-                    let shifted_x = if badge_right > right {
-                        (right - desired.width).max(bounds.x)
-                    } else {
-                        desired.x.max(bounds.x)
-                    };
+                    let desired_x = checked_sub(
+                        checked_sub(bounds.right()?, code.layout.badge_right)?,
+                        badge.bounds.width,
+                    )?
+                    .max(bounds.x);
                     let badge_bounds = ResolvedPresentationRect::try_new(
-                        shifted_x,
-                        desired.y,
-                        desired.width.min(bounds.width),
-                        desired.height,
+                        desired_x,
+                        checked_add(chrome_top, code.layout.badge_top)?,
+                        badge.bounds.width.min(bounds.width),
+                        badge.bounds.height,
                     )?;
                     Ok(ResolvedCodeBadge {
                         label: badge.label.clone(),
@@ -569,12 +641,14 @@ fn resolve_primitive(
             Ok(ResolvedPresentationPrimitive::CodeBlock(
                 ResolvedCodeBlock {
                     source_span: code.source_span,
+                    visual_range: code.visual_range,
                     paint: ResolvedPaintBounds::try_new(bounds, viewport)?,
                     background: code.background,
                     border: code.border,
                     text: code.text,
                     border_width: code.border_width,
                     corner_radius: code.corner_radius,
+                    layout: code.layout,
                     language_badge,
                 },
             ))
@@ -865,11 +939,11 @@ fn resolve_visual_range(
             return Err(GeometryError::InvalidLayoutGeometry);
         }
         let line_left = checked_add(
-            checked_add(f32::from(line.origin.x), f32::from(TEXT_INSET_X))?,
+            checked_add(f32::from(line.origin.x), f32::from(line.text_inset_x))?,
             f32::from(line.shaped.x_for_index(x_index)),
         )?;
         let line_right = checked_add(
-            checked_add(f32::from(line.origin.x), f32::from(TEXT_INSET_X))?,
+            checked_add(f32::from(line.origin.x), f32::from(line.text_inset_x))?,
             f32::from(line.shaped.x_for_index(local_end)),
         )?;
         left = Some(left.map_or(line_left, |left| left.min(line_left)));

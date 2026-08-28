@@ -20,7 +20,16 @@ fn must_project(document: &DocumentBuffer) -> RichProjection {
 }
 
 fn metrics() -> RichPresentationMetrics {
-    match RichPresentationMetrics::try_new(320.0, 48.0, 20.0) {
+    match RichPresentationMetrics::try_new(
+        320.0,
+        48.0,
+        20.0,
+        umark_theme::umark_light()
+            .typography
+            .markdown
+            .code_block_layout,
+        umark_theme::umark_light().typography.markdown.list_indent,
+    ) {
         Ok(metrics) => metrics,
         Err(error) => panic!("fixture metrics must be valid: {error}"),
     }
@@ -258,7 +267,16 @@ fn standalone_image_reserves_placeholder_height() {
 #[test]
 fn planner_rejects_invalid_metrics_measurements_and_image_dimensions() {
     assert!(matches!(
-        RichPresentationMetrics::try_new(f32::NAN, 1.0, 1.0),
+        RichPresentationMetrics::try_new(
+            f32::NAN,
+            1.0,
+            1.0,
+            umark_theme::umark_light()
+                .typography
+                .markdown
+                .code_block_layout,
+            umark_theme::umark_light().typography.markdown.list_indent,
+        ),
         Err(PresentationError::InvalidMetrics)
     ));
     let document = DocumentBuffer::from_text("| a |\n| --- |\n| b |");

@@ -2,12 +2,31 @@
 
 ## Current milestone
 
-M0 — Step 16C-V1F/V2A scroll arbitration and visual scale — **implementation
-and functional regression verification complete; one unrelated Markdown
-source-map performance gate remains explicitly open, and the exact local
-candidate plus 18-item user manual validation remain the completion boundary**
+M0 — Step 16C-V1G/V2B-1 interaction intent and fenced-code geometry —
+**implementation verification in progress; paired source-map attribution,
+the exact local candidate, and 16-item user manual validation remain the
+completion boundary**
 
 ## Outcome
+
+> **Step 16C-V1G separates semantic misses from unsupported structures, so a
+> normal Rich single click cannot change the document mode. Mounted exact-row
+> geometry handles List Item whitespace and deepest nesting; unsupported
+> Table/Raw/Mermaid requires double click or an explicit command. Step
+> 16C-V2B-1 gives Rich and Native Preview one validated fenced-code geometry:
+> 20 px outer margins, 16 px horizontal inner padding, 14/16 px body vertical
+> padding, 10/12 px badge offsets, and one radius. Paint, scroll, caret,
+> selection, hit testing, and IME consume final mounted geometry. Finder Quick
+> Look CSS, Markdown semantics, one-buffer ownership, thresholds, and release
+> state remain unchanged. The exact 16-item visual/interaction result remains
+> user-manual. No Hosted RC3, Tag, Release, or Step 16D is included.**
+
+The current contracts and independent handoffs are recorded in
+`docs/RICH_EDITOR_ACTIVATION.md`, `docs/MARKDOWN_BLOCK_GEOMETRY.md`,
+`docs/STEP_16C_V1G_HANDOFF.md`, and
+`docs/STEP_16C_V2B_1_HANDOFF.md`.
+
+The V1F/V2A record below remains accepted history.
 
 > **Step 16C-V1F prevents horizontal Code/Table lanes from consuming dominant
 > vertical gestures or blocked mixed gestures. Step 16C-V2A establishes the

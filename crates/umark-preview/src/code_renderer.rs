@@ -5,7 +5,7 @@ use gpui::{
     StatefulInteractiveElement as _, Styled as _, div, px,
 };
 use umark_render_model::{CodeBlock, RenderNodeId};
-use umark_theme::UmarkTheme;
+use umark_theme::{CodeBlockMetrics, UmarkTheme};
 
 use crate::inline_renderer::color_to_hsla;
 use crate::preview::NativePreview;
@@ -36,6 +36,40 @@ pub enum PreviewCodeLineCount {
     AtLeast(usize),
     /// The byte threshold already required fallback, so no line scan was performed.
     NotCountedByteLimit,
+}
+
+/// Pure horizontal geometry shared by Preview assertions and renderer styles.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PreviewCodeGeometry {
+    /// Code chrome left relative to its semantic parent content bounds.
+    pub box_left: f32,
+    /// Code chrome right relative to its semantic parent content bounds.
+    pub box_right: f32,
+    /// Code text left relative to its semantic parent content bounds.
+    pub text_left: f32,
+    /// Width available to the no-wrap code body.
+    pub text_width: f32,
+}
+
+impl PreviewCodeGeometry {
+    /// Resolves finite code geometry for one parent width.
+    pub fn try_new(parent_width: f32, metrics: CodeBlockMetrics) -> Result<Self, &'static str> {
+        if !parent_width.is_finite() || parent_width <= 0.0 || metrics.validate().is_err() {
+            return Err("preview code geometry requires finite validated metrics");
+        }
+        let box_right = parent_width - metrics.outer_margin_x;
+        let box_left = metrics.outer_margin_x;
+        let text_width = box_right - box_left - metrics.padding_x * 2.0;
+        if box_right <= box_left || text_width <= 0.0 {
+            return Err("preview code geometry has no positive content width");
+        }
+        Ok(Self {
+            box_left,
+            box_right,
+            text_left: box_left + metrics.padding_x,
+            text_width,
+        })
+    }
 }
 
 /// Renderer-owned code-block presentation.
@@ -115,12 +149,14 @@ pub(crate) fn render_code(
     cx: &gpui::Context<NativePreview>,
 ) -> AnyElement {
     let presentation = PreviewCodeBlock::from_model(node_id, code);
+    let layout = theme.typography.markdown.code_block_layout;
     let mut header = div()
         .flex()
         .items_center()
         .justify_between()
-        .px(px(12.0))
-        .py(px(7.0))
+        .px(px(layout.badge_right))
+        .pt(px(layout.badge_top))
+        .pb(px(layout.padding_top / 2.0))
         .border_b_1()
         .border_color(color_to_hsla(theme.markdown.code_border))
         .text_size(px(11.0))
@@ -184,7 +220,7 @@ pub(crate) fn render_code(
         .aria_label("Markdown code block")
         .w_full()
         .overflow_hidden()
-        .rounded(px(7.0))
+        .rounded(px(layout.corner_radius))
         .border_1()
         .border_color(color_to_hsla(theme.markdown.code_border))
         .bg(color_to_hsla(theme.markdown.code_background))
@@ -194,7 +230,9 @@ pub(crate) fn render_code(
             div()
                 .id(("preview-code-scroll", node_id.get()))
                 .overflow_x_scroll()
-                .p(px(theme.typography.markdown.code_padding))
+                .px(px(layout.padding_x))
+                .pt(px(layout.padding_top))
+                .pb(px(layout.padding_bottom))
                 .font_family("Menlo")
                 .text_size(px(theme.typography.markdown.code_block.size_points))
                 .line_height(px(theme.typography.markdown.code_block.line_height))
@@ -204,14 +242,18 @@ pub(crate) fn render_code(
     if presentation.display == PreviewCodeDisplay::BoundedExcerpt {
         container = container.child(
             div()
-                .px(px(12.0))
-                .pb(px(10.0))
+                .px(px(layout.padding_x))
+                .pb(px(layout.padding_bottom))
                 .text_size(px(11.0))
                 .text_color(color_to_hsla(theme.chrome.text_muted))
                 .child("Large code block — view in Source"),
         );
     }
-    container.into_any_element()
+    div()
+        .w_full()
+        .px(px(layout.outer_margin_x))
+        .child(container)
+        .into_any_element()
 }
 
 fn capped_line_count(source: &str, cap: usize) -> PreviewCodeLineCount {
@@ -316,5 +358,19 @@ mod tests {
         let preview = PreviewCodeBlock::from_model(id(), &metadata_heavy);
         assert_eq!(preview.display, PreviewCodeDisplay::BoundedExcerpt);
         assert!(preview.info.len() <= CODE_INFO_EXCERPT_BYTES);
+    }
+
+    #[test]
+    fn shared_metrics_resolve_preview_box_and_text_columns() {
+        let metrics = umark_theme::umark_light()
+            .typography
+            .markdown
+            .code_block_layout;
+        let geometry = PreviewCodeGeometry::try_new(400.0, metrics)
+            .unwrap_or_else(|error| panic!("preview code geometry: {error}"));
+        assert_eq!(geometry.box_left, 20.0);
+        assert_eq!(geometry.box_right, 380.0);
+        assert_eq!(geometry.text_left, 36.0);
+        assert_eq!(geometry.text_width, 328.0);
     }
 }

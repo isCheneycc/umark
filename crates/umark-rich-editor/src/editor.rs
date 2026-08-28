@@ -4449,45 +4449,51 @@ impl RichEditor {
                     .projection
                     .as_ref()
                     .and_then(|projection| projection.block(layout.block_index))?;
-                let target_kind = match block.kind {
-                    RichBlockKind::FencedCode => crate::scrolling::RichScrollTargetKind::FencedCode,
-                    RichBlockKind::Table => crate::scrolling::RichScrollTargetKind::Table,
-                    _ => crate::scrolling::RichScrollTargetKind::Other,
-                };
-                let node_id = if matches!(
-                    target_kind,
-                    crate::scrolling::RichScrollTargetKind::FencedCode
-                        | crate::scrolling::RichScrollTargetKind::Table
-                ) {
-                    block.node_id
-                } else {
-                    None
-                };
                 let viewport_width = self
                     .state
                     .viewport_bounds
                     .map_or(Pixels::ZERO, |bounds| bounds.size.width.max(px(1.0)));
-                let (widest, available, current) =
-                    node_id.map_or((Pixels::ZERO, viewport_width, Pixels::ZERO), |node_id| {
-                        if matches!(block.kind, RichBlockKind::Table) {
-                            (
-                                self.state.presentation_horizontal_extent_for(node_id),
-                                viewport_width,
-                                self.state.horizontal_scroll_for(node_id),
-                            )
-                        } else {
-                            (
-                                layout
-                                    .lines
-                                    .iter()
-                                    .map(|line| line.shaped.width())
-                                    .fold(Pixels::ZERO, Pixels::max),
-                                (viewport_width - crate::selection_geometry::TEXT_INSET_X * 2.0)
-                                    .max(px(1.0)),
-                                self.state.horizontal_scroll_for(node_id),
-                            )
-                        }
-                    });
+                let code_line = layout.lines.iter().find(|line| {
+                    line.horizontal_scroll_owner.is_some()
+                        && line
+                            .interaction_bounds
+                            .is_some_and(|bounds| bounds.contains(&event.position))
+                });
+                let (target_kind, node_id, widest, available, current) =
+                    if let Some(code_line) = code_line {
+                        let node_id = code_line.horizontal_scroll_owner?;
+                        (
+                            crate::scrolling::RichScrollTargetKind::FencedCode,
+                            Some(node_id),
+                            layout
+                                .lines
+                                .iter()
+                                .filter(|line| line.horizontal_scroll_owner == Some(node_id))
+                                .map(|line| line.shaped.width())
+                                .fold(Pixels::ZERO, Pixels::max),
+                            code_line
+                                .text_clip_bounds
+                                .map_or(px(1.0), |bounds| bounds.size.width.max(px(1.0))),
+                            self.state.horizontal_scroll_for(node_id),
+                        )
+                    } else if matches!(block.kind, RichBlockKind::Table) {
+                        let node_id = block.node_id?;
+                        (
+                            crate::scrolling::RichScrollTargetKind::Table,
+                            Some(node_id),
+                            self.state.presentation_horizontal_extent_for(node_id),
+                            viewport_width,
+                            self.state.horizontal_scroll_for(node_id),
+                        )
+                    } else {
+                        (
+                            crate::scrolling::RichScrollTargetKind::Other,
+                            None,
+                            Pixels::ZERO,
+                            viewport_width,
+                            Pixels::ZERO,
+                        )
+                    };
                 Some((
                     target_kind,
                     node_id,
@@ -4887,7 +4893,31 @@ fn shape_rich_layout_pass(
     let mut layouts = Vec::new();
     for block_index in plan.indices() {
         match shape_block(editor.read(cx), block_index, bounds, window, cx) {
-            Ok(layout) => layouts.push(layout),
+            Ok(mut layout) => {
+                match structured_presentation_plan(editor.read(cx), &layout, bounds, window) {
+                    Ok(Some(structured)) => {
+                        if let Err(error) =
+                            crate::presentation_geometry::apply_structured_layout_insets(
+                                &structured,
+                                &mut layout,
+                            )
+                        {
+                            return RichLayoutPass {
+                                layouts,
+                                failure: Some(error.to_string()),
+                            };
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        return RichLayoutPass {
+                            layouts,
+                            failure: Some(error),
+                        };
+                    }
+                }
+                layouts.push(layout);
+            }
             Err(error) => {
                 return RichLayoutPass {
                     layouts,
@@ -5482,21 +5512,20 @@ fn paint_shaped_fragment(
     }
     let (_, suffix) = line.shaped.split_at(range.start);
     let (fragment, _) = suffix.split_at(range.end - range.start);
-    fragment
-        .paint(
-            point(
-                line.origin.x
-                    + crate::selection_geometry::TEXT_INSET_X
-                    + line.shaped.x_for_index(range.start),
-                line.origin.y,
-            ),
-            line.height,
-            TextAlign::Left,
-            None,
-            window,
-            cx,
-        )
-        .map_err(|error| format!("{error:#}"))
+    let origin = point(
+        line.origin.x + line.text_inset_x + line.shaped.x_for_index(range.start),
+        line.origin.y,
+    );
+    let paint = |window: &mut Window, cx: &mut App| {
+        fragment.paint(origin, line.height, TextAlign::Left, None, window, cx)
+    };
+    match line.text_clip_bounds {
+        Some(bounds) => {
+            window.with_content_mask(Some(ContentMask { bounds }), |window| paint(window, cx))
+        }
+        None => paint(window, cx),
+    }
+    .map_err(|error| format!("{error:#}"))
 }
 
 fn append_structured_presentation(
@@ -5519,8 +5548,6 @@ fn append_structured_presentation(
     let block = projection
         .block(layout.block_index)
         .ok_or_else(|| String::from("structured presentation block disappeared"))?;
-    crate::presentation_geometry::apply_structured_layout_insets(&plan, layout)
-        .map_err(|error| error.to_string())?;
     record_replaced_visual_ranges(&plan, block, layout, paint)?;
     let horizontal_scroll = if matches!(block.kind, RichBlockKind::Table) {
         let maximum = (px(plan.horizontal_extent) - viewport.size.width).max(Pixels::ZERO);
@@ -5538,13 +5565,24 @@ fn append_structured_presentation(
     } else {
         Pixels::ZERO
     };
-    let resolved = crate::presentation_geometry::resolve_structured_presentation(
+    let mut resolved = crate::presentation_geometry::resolve_structured_presentation(
         &plan,
         layout,
         viewport,
         horizontal_scroll,
     )
     .map_err(|error| error.to_string())?;
+    if clamp_code_horizontal_scroll(editor, &resolved, layout, paint)? {
+        resolved = crate::presentation_geometry::resolve_structured_presentation(
+            &plan,
+            layout,
+            viewport,
+            horizontal_scroll,
+        )
+        .map_err(|error| error.to_string())?;
+    }
+    crate::presentation_geometry::apply_resolved_code_line_bounds(&resolved, layout)
+        .map_err(|error| error.to_string())?;
 
     let resolved_bottom = resolved
         .primitives
@@ -5556,6 +5594,49 @@ fn append_structured_presentation(
         .max((resolved_bottom - f32::from(layout.origin.y)).max(0.0));
     layout.height = layout.height.max(px(presentation_height));
     append_resolved_structured_paint(editor, &resolved, window, paint)
+}
+
+fn clamp_code_horizontal_scroll(
+    editor: &RichEditor,
+    resolved: &crate::presentation_geometry::ResolvedStructuredPresentation,
+    layout: &mut crate::editor_state::LaidOutRichBlock,
+    paint: &mut RichStructuredPaint,
+) -> Result<bool, String> {
+    let mut changed = false;
+    for primitive in &resolved.primitives {
+        let crate::presentation_geometry::ResolvedPresentationPrimitive::CodeBlock(code) =
+            primitive
+        else {
+            continue;
+        };
+        let (first, last) =
+            crate::presentation_geometry::touched_line_range(layout, code.visual_range)
+                .map_err(|error| error.to_string())?;
+        let owner = layout.lines[first..=last]
+            .iter()
+            .find_map(|line| line.horizontal_scroll_owner)
+            .ok_or_else(|| String::from("fenced-code geometry has no semantic scroll owner"))?;
+        let widest = layout.lines[first..=last]
+            .iter()
+            .filter(|line| line.horizontal_scroll_owner == Some(owner))
+            .map(|line| line.shaped.width())
+            .fold(Pixels::ZERO, Pixels::max);
+        let available = px((code.paint.bounds.width - code.layout.padding_x * 2.0).max(1.0));
+        let requested = editor.state.horizontal_scroll_for(owner);
+        let applied = requested.min((widest - available).max(Pixels::ZERO));
+        if applied != requested {
+            let correction = requested - applied;
+            for line in &mut layout.lines {
+                if line.horizontal_scroll_owner == Some(owner) {
+                    line.origin.x += correction;
+                }
+            }
+            changed = true;
+        }
+        paint.horizontal_extents.insert(owner, widest);
+        paint.applied_horizontal_scroll.insert(owner, applied);
+    }
+    Ok(changed)
 }
 
 fn structured_presentation_plan(
@@ -5578,6 +5659,8 @@ fn structured_presentation_plan(
             .lines
             .first()
             .map_or(1.0, |line| f32::from(line.height).max(1.0)),
+        editor.state.theme.typography.markdown.code_block_layout,
+        editor.state.theme.typography.markdown.list_indent,
     )
     .map_err(|error| error.to_string())?;
     let palette = crate::theme::RichPalette::new(&editor.state.theme);
@@ -6180,9 +6263,14 @@ fn focused_syntax_hit_targets_for_layouts(
                 if range_start >= line_end || range_end <= line_start {
                     continue;
                 }
-                let left = (line.origin.x + crate::selection_geometry::TEXT_INSET_X)
-                    .max(viewport.origin.x);
-                if left >= viewport_right {
+                let left = line.interaction_bounds.map_or_else(
+                    || (line.origin.x + line.text_inset_x).max(viewport.origin.x),
+                    |bounds| bounds.origin.x.max(viewport.origin.x),
+                );
+                let right = line.interaction_bounds.map_or(viewport_right, |bounds| {
+                    (bounds.origin.x + bounds.size.width).min(viewport_right)
+                });
+                if left >= right {
                     continue;
                 }
                 targets.push(crate::focused_syntax::FocusedSyntaxHitTarget {
@@ -6192,7 +6280,7 @@ fn focused_syntax_hit_targets_for_layouts(
                     depth: region.depth,
                     bounds: Bounds::new(
                         point(left, line.origin.y),
-                        size(viewport_right - left, line.height),
+                        size(right - left, line.height),
                     ),
                 });
             }
@@ -6374,6 +6462,7 @@ fn shape_block(
         .block(block_index)
         .ok_or(ProjectionError::MissingBlockPrefix { block: block_index })?;
     let map = &block.visual_map;
+    let semantic_regions = projection.semantic_regions(block_index).unwrap_or(&[]);
     let text = if crate::virtualization::fallback_for_source_len(block.source_span.len_bytes())
         .is_some()
     {
@@ -6418,11 +6507,8 @@ fn shape_block(
         .block_viewport
         .block_top(block_index)
         .map_or(0.0, core::convert::identity);
-    let horizontal_scroll = block.node_id.map_or(Pixels::ZERO, |node_id| {
-        editor.state.horizontal_scroll_for(node_id)
-    });
     let block_origin = point(
-        bounds.origin.x - horizontal_scroll,
+        bounds.origin.x,
         bounds.origin.y + px(top) - editor.state.scroll_y,
     );
     let wrap_width =
@@ -6431,8 +6517,23 @@ fn shape_block(
     let mut lines = Vec::with_capacity(slices.len());
     for slice in slices {
         let line_text = &text[slice.content_start_utf8..slice.content_end_utf8];
-        let soft_slices = if matches!(block.kind, RichBlockKind::FencedCode | RichBlockKind::Table)
-        {
+        let code_owner = semantic_regions
+            .iter()
+            .filter(|region| {
+                matches!(
+                    region.kind,
+                    crate::semantic_projection::RichSemanticRegionKind::FencedCode(_)
+                ) && if slice.content_start_utf8 == slice.content_end_utf8 {
+                    region.visual_range.start().get() <= slice.content_start_utf8
+                        && slice.content_start_utf8 <= region.visual_range.end().get()
+                } else {
+                    region.visual_range.start().get() < slice.content_end_utf8
+                        && region.visual_range.end().get() > slice.content_start_utf8
+                }
+            })
+            .max_by_key(|region| region.depth)
+            .map(|region| region.node_id);
+        let soft_slices = if code_owner.is_some() || matches!(block.kind, RichBlockKind::Table) {
             vec![SoftWrappedSlice {
                 start_utf8: 0,
                 end_utf8: line_text.len(),
@@ -6536,9 +6637,16 @@ fn shape_block(
                 ),
                 boundaries: crate::selection_geometry::TextBoundaryIndex::new(soft_text),
                 origin: point(
-                    block_origin.x + indent,
+                    block_origin.x + indent
+                        - code_owner.map_or(Pixels::ZERO, |node_id| {
+                            editor.state.horizontal_scroll_for(node_id)
+                        }),
                     block_origin.y + line_height * lines.len() as f32,
                 ),
+                text_inset_x: crate::selection_geometry::TEXT_INSET_X,
+                text_clip_bounds: None,
+                interaction_bounds: None,
+                horizontal_scroll_owner: code_owner,
                 shaped,
                 height: line_height,
             });

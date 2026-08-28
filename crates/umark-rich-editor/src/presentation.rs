@@ -9,6 +9,7 @@ use core::fmt;
 
 use umark_document::{DocumentRevision, SourceSpan};
 use umark_render_model::{RenderNodeId, TableAlignment, TaskState};
+use umark_theme::CodeBlockMetrics;
 
 use crate::projection::{RichBlockKind, RichProjection};
 use crate::projection_map::VisualSegmentKind;
@@ -32,7 +33,6 @@ const TABLE_CELL_PADDING_Y: f32 = 7.0;
 const TABLE_GRID_WIDTH: f32 = 1.0;
 const QUOTE_BAR_WIDTH: f32 = 2.0;
 const QUOTE_NESTING_INDENT: f32 = 8.0;
-const BLOCK_CORNER_RADIUS: f32 = 6.0;
 const BLOCK_BORDER_WIDTH: f32 = 1.0;
 const BLOCK_HORIZONTAL_INSET: f32 = 8.0;
 const BADGE_PADDING_X: f32 = 7.0;
@@ -133,6 +133,10 @@ pub struct RichPresentationMetrics {
     pub block_height: f32,
     /// Active text line height.
     pub line_height: f32,
+    /// Shared renderer-neutral fenced-code geometry.
+    pub code_block_layout: CodeBlockMetrics,
+    /// Horizontal indentation for one semantic list nesting level.
+    pub list_indent: f32,
 }
 
 impl RichPresentationMetrics {
@@ -142,6 +146,8 @@ impl RichPresentationMetrics {
         viewport_width: f32,
         block_height: f32,
         line_height: f32,
+        code_block_layout: CodeBlockMetrics,
+        list_indent: f32,
     ) -> Result<Self, PresentationError> {
         if !viewport_width.is_finite()
             || !block_height.is_finite()
@@ -149,6 +155,9 @@ impl RichPresentationMetrics {
             || viewport_width <= 0.0
             || block_height < 0.0
             || line_height <= 0.0
+            || !list_indent.is_finite()
+            || list_indent < 0.0
+            || code_block_layout.validate().is_err()
         {
             return Err(PresentationError::InvalidMetrics);
         }
@@ -156,6 +165,8 @@ impl RichPresentationMetrics {
             viewport_width,
             block_height,
             line_height,
+            code_block_layout,
+            list_indent,
         })
     }
 }
@@ -224,6 +235,10 @@ pub struct CodeBlockPresentation {
     pub border_width: f32,
     /// Corner radius.
     pub corner_radius: f32,
+    /// Shared renderer-neutral box geometry.
+    pub layout: CodeBlockMetrics,
+    /// Semantic parent indentation already consumed by a containing list.
+    pub parent_indent_x: f32,
     /// Optional bounded language badge.
     pub language_badge: Option<CodeLanguageBadgePresentation>,
 }
@@ -619,6 +634,8 @@ fn validate_metrics(metrics: RichPresentationMetrics) -> Result<(), Presentation
         metrics.viewport_width,
         metrics.block_height,
         metrics.line_height,
+        metrics.code_block_layout,
+        metrics.list_indent,
     )
     .map(|_| ())
 }
@@ -678,25 +695,23 @@ where
                     ));
                 }
                 RichSemanticRegionKind::FencedCode(code) => {
+                    let code_layout = self.metrics.code_block_layout;
+                    let parent_indent_x = (region.depth / 2) as f32 * self.metrics.list_indent;
+                    let code_width = (self.metrics.viewport_width
+                        - parent_indent_x
+                        - code_layout.outer_margin_x * 2.0)
+                        .max(1.0);
                     let language_badge = match &code.language {
                         Some(language) if !language.as_str().is_empty() => {
                             let measured = self.measure(
                                 language.as_str(),
                                 PresentationTextRole::CodeLanguageBadge,
                             )?;
-                            let width = (measured + BADGE_PADDING_X * 2.0).min(
-                                (self.metrics.viewport_width - BLOCK_HORIZONTAL_INSET * 2.0)
-                                    .max(1.0),
-                            );
+                            let width = (measured + BADGE_PADDING_X * 2.0)
+                                .min((code_width - code_layout.badge_right * 2.0).max(1.0));
                             Some(CodeLanguageBadgePresentation {
                                 label: language.clone(),
-                                bounds: PresentationRect::new(
-                                    (self.metrics.viewport_width - width - BLOCK_HORIZONTAL_INSET)
-                                        .max(BLOCK_HORIZONTAL_INSET),
-                                    BLOCK_HORIZONTAL_INSET,
-                                    width,
-                                    BADGE_HEIGHT,
-                                ),
+                                bounds: PresentationRect::new(0.0, 0.0, width, BADGE_HEIGHT),
                                 text: RichPaletteToken::CodeText,
                                 background: RichPaletteToken::CodeBorder,
                             })
@@ -708,16 +723,18 @@ where
                             source_span: region.source_span,
                             visual_range: region.visual_range,
                             bounds: PresentationRect::new(
+                                code_layout.outer_margin_x,
                                 0.0,
-                                0.0,
-                                self.metrics.viewport_width,
+                                code_width,
                                 self.metrics.block_height.max(self.metrics.line_height),
                             ),
                             background: RichPaletteToken::CodeBackground,
                             border: RichPaletteToken::CodeBorder,
                             text: RichPaletteToken::CodeText,
                             border_width: BLOCK_BORDER_WIDTH,
-                            corner_radius: BLOCK_CORNER_RADIUS,
+                            corner_radius: code_layout.corner_radius,
+                            layout: code_layout,
+                            parent_indent_x,
                             language_badge,
                         },
                     ));

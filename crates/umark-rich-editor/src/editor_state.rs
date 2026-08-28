@@ -28,6 +28,14 @@ pub struct LaidOutRichLine {
     pub boundaries: TextBoundaryIndex,
     /// Window-coordinate text origin.
     pub origin: Point<Pixels>,
+    /// Horizontal text inset from `origin`, shared by paint and input geometry.
+    pub text_inset_x: Pixels,
+    /// Optional horizontal text clip for a fenced-code body.
+    pub text_clip_bounds: Option<Bounds<Pixels>>,
+    /// Optional complete fenced-code box accepted by pointer hit testing.
+    pub interaction_bounds: Option<Bounds<Pixels>>,
+    /// Semantic fenced-code owner for independent horizontal scrolling.
+    pub horizontal_scroll_owner: Option<umark_render_model::RenderNodeId>,
     /// Shaped logical line.
     pub shaped: gpui::ShapedLine,
     /// Allocated logical-line height.

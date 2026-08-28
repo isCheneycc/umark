@@ -149,7 +149,10 @@ pub fn caret_bounds(
         // so their legal geometry is the preceding shaped-line end.
         line.boundaries.len_utf8()
     };
-    let x = line.origin.x + TEXT_INSET_X + line.shaped.x_for_index(local_utf8);
+    let mut x = line.origin.x + line.text_inset_x + line.shaped.x_for_index(local_utf8);
+    if let Some(clip) = line.text_clip_bounds {
+        x = x.clamp(clip.origin.x, clip.origin.x + clip.size.width);
+    }
     Some(Bounds::new(
         point(x, line.origin.y),
         size(px(1.5), line.height),
@@ -168,8 +171,16 @@ pub fn selection_bounds(
     }
     let start = line.boundaries.utf16_to_utf8(local_start_utf16)?;
     let end = line.boundaries.utf16_to_utf8(local_end_utf16)?;
-    let left = line.origin.x + TEXT_INSET_X + line.shaped.x_for_index(start);
-    let right = line.origin.x + TEXT_INSET_X + line.shaped.x_for_index(end);
+    let mut left = line.origin.x + line.text_inset_x + line.shaped.x_for_index(start);
+    let mut right = line.origin.x + line.text_inset_x + line.shaped.x_for_index(end);
+    if let Some(clip) = line.text_clip_bounds {
+        let clip_right = clip.origin.x + clip.size.width;
+        left = left.clamp(clip.origin.x, clip_right);
+        right = right.clamp(clip.origin.x, clip_right);
+    }
+    if right <= left {
+        return None;
+    }
     Some(Bounds::new(
         point(left, line.origin.y),
         size((right - left).max(px(1.0)), line.height),
@@ -232,17 +243,49 @@ pub fn visual_utf16_for_point(
         .lines
         .iter()
         .find(|line| point.y >= line.origin.y && point.y <= line.origin.y + line.height)
-        .or_else(|| block.lines.last())?;
-    let local_x = point.x - line.origin.x - TEXT_INSET_X;
-    let scalar_utf8 = match line.shaped.index_for_x(local_x) {
-        Some(index) => index.min(line.boundaries.len_utf8()),
-        None => 0,
+        .or_else(|| {
+            block
+                .lines
+                .iter()
+                .filter(|line| {
+                    line.interaction_bounds
+                        .is_some_and(|bounds| bounds.contains(&point))
+                })
+                .min_by(|left, right| {
+                    vertical_distance(point.y, left).total_cmp(&vertical_distance(point.y, right))
+                })
+        })?;
+    if line
+        .interaction_bounds
+        .is_some_and(|bounds| !bounds.contains(&point))
+    {
+        return None;
+    }
+    let local_x = point.x - line.origin.x - line.text_inset_x;
+    let scalar_utf8 = if local_x <= Pixels::ZERO {
+        0
+    } else if local_x >= line.shaped.width() {
+        line.boundaries.len_utf8()
+    } else {
+        line.shaped
+            .index_for_x(local_x)?
+            .min(line.boundaries.len_utf8())
     };
     let local_utf8 = line.boundaries.nearest_grapheme_utf8(scalar_utf8)?;
     let local_utf16 = line.boundaries.utf8_to_utf16(local_utf8)?;
     Some(VisualUtf16Offset::new(
         line.visual_utf16_start.get().checked_add(local_utf16)?,
     ))
+}
+
+fn vertical_distance(point_y: Pixels, line: &LaidOutRichLine) -> f32 {
+    if point_y < line.origin.y {
+        f32::from(line.origin.y - point_y)
+    } else if point_y > line.origin.y + line.height {
+        f32::from(point_y - (line.origin.y + line.height))
+    } else {
+        0.0
+    }
 }
 
 /// One logical-line slice within block-local visual text.

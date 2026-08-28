@@ -274,19 +274,27 @@ Only the user may promote this set to Passed.
 
 ### Step 16C-V1G explicit activation check
 
-These checks remain **Pending** for the combined
+These combined V1G/V2B-1 checks remain **Pending** for the exact
 `editor-interaction-code-style` candidate:
 
-1. Single-click a List Item and confirm only that item reveals syntax.
-2. Single-click the same row's right-side blank area; Edit mode remains active.
-3. Click between items, outside the List, and after its final item; Edit mode
-   remains active and the current valid focused item is retained.
-4. Single-click Table, Raw HTML, and Mermaid; none switches mode.
-5. Double-click Table and confirm it requests Split exactly once.
-6. Repeat ordinary clicks rapidly; revision, Undo, viewport, and mode remain
-   stable.
+1. Single-click a List Item; only that item reveals syntax.
+2. Click the List Item row's right-side blank; mode does not switch to Split.
+3. Click the vertical gap between List Items; mode does not switch to Split.
+4. Single-click Table; mode does not switch to Split.
+5. Double-click Table; it requests Split exactly once.
+6. Single-click Raw HTML and Mermaid; neither switches to Split.
+7. Code Block left edge aligns with the body content column.
+8. Code Block right edge retains the same outer margin.
+9. The last code line has visible space above the bottom border.
+10. A code block without language has correct top and bottom padding.
+11. A language-bearing block has balanced badge/body spacing.
+12. A long code line still scrolls horizontally.
+13. Vertical scrolling remains continuous over a Code Block.
+14. Edit and Preview code-block proportions are coordinated.
+15. Umark Light and Catppuccin Macchiato both render normally.
+16. Chinese IME, caret, and selection align inside the padded code body.
 
-Only the user may promote this set to Passed.
+Only the user may promote any item or the combined set to Passed.
 
 ## Save and safety
 

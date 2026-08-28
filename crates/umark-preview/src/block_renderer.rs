@@ -498,8 +498,10 @@ fn estimate_block_height(block: &RenderBlock, width: f32, theme: &UmarkTheme, de
                 .count()
                 .saturating_add(1);
             visible_lines as f32 * typography.code_block.line_height
-                + typography.code_padding * 2.0
-                + 36.0
+                + typography.code_block_layout.padding_top
+                + typography.code_block_layout.padding_bottom
+                + typography.code_block_layout.badge_top
+                + typography.code_block.line_height
         }
         RenderBlockKind::Table(table) => {
             let rows = table.body.len().min(100).saturating_add(1);

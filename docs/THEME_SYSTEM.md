@@ -70,7 +70,10 @@ renderer. `TextMetrics` carries `font`, `size_points`, `line_height`, and
 `ChromeTypography` (title bar, sidebar, status bar, control, caption),
 `EditorTypography` (text, line number, `tab_width`), and `MarkdownTypography`
 (paragraph, H1–H6, inline code, code block, table, quote, plus spacing,
-indents, and padding values).
+indents, and padding values). Step 16C-V2B-1 adds `CodeBlockMetrics` as the
+directional fenced-code geometry contract: 20 px outer margins, 16 px inner
+horizontal padding, 14/16 px body top/bottom padding, 10/12 px badge offsets,
+and a shared 7 px radius. Every field is independently validated.
 
 Validation requires: all `f32` values finite; font sizes ≥ 4.0 pt; line height
 ≥ font size; H1–H6 sizes non-increasing; spacing/indent/padding ≥ 0; and
@@ -82,6 +85,12 @@ Step 16C-V2A raises the formal default scale to Chrome 14-point primary and
 uses 16/26. Both built-ins intentionally share identical geometry. Existing
 spacing, indentation, and padding values remain unchanged. The complete
 before/after table is `docs/VISUAL_SCALE.md`.
+
+Step 16C-V2B-1 keeps that text scale and replaces renderer-private fenced-code
+box numbers with the shared metrics above. Light and Macchiato remain
+geometrically identical. `code_padding` is retained only by the unchanged
+Finder Quick Look CSS adapter; Rich and Native Preview use
+`code_block_layout`.
 
 ## Built-in themes
 
@@ -116,9 +125,10 @@ Registry-level id uniqueness is a registry test (`builtin_theme_ids_are_unique`)
 
 ## Test coverage
 
-34 unit tests plus one doc-test cover color hex/alpha/luminance/contrast,
+35 unit tests plus one doc-test cover color hex/alpha/luminance/contrast,
 both built-in validations, id lookup and uniqueness, heading scale, syntax and
 Quick Look token completeness/opaqueness, `Send + Sync` (including a
 cross-thread move), clone independence, typography failure modes, and weight
-values. The zero-dependency property is verified per step with
+values. They also cover exact fenced-code geometry equality and every invalid
+directional field. The zero-dependency property is verified per step with
 `cargo tree -p umark-theme --locked`.

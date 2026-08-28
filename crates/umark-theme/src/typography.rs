@@ -137,6 +137,52 @@ macro_rules! validate_metrics {
     };
 }
 
+/// Renderer-neutral fenced-code box geometry in logical pixels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CodeBlockMetrics {
+    /// Horizontal space between the parent content bounds and code chrome.
+    pub outer_margin_x: f32,
+    /// Horizontal space between code chrome and code text.
+    pub padding_x: f32,
+    /// Vertical space between header chrome and the first code line.
+    pub padding_top: f32,
+    /// Vertical space between the last code line and the bottom border.
+    pub padding_bottom: f32,
+    /// Language badge offset from the code box top.
+    pub badge_top: f32,
+    /// Language badge offset from the code box right.
+    pub badge_right: f32,
+    /// Shared code-box corner radius.
+    pub corner_radius: f32,
+}
+
+impl CodeBlockMetrics {
+    /// Validates every fenced-code box dimension.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first non-finite or negative semantic metric.
+    pub fn validate(&self) -> Result<(), ThemeValidationError> {
+        validate_non_negative(
+            self.outer_margin_x,
+            "markdown.code_block_layout.outer_margin_x",
+        )?;
+        validate_non_negative(self.padding_x, "markdown.code_block_layout.padding_x")?;
+        validate_non_negative(self.padding_top, "markdown.code_block_layout.padding_top")?;
+        validate_non_negative(
+            self.padding_bottom,
+            "markdown.code_block_layout.padding_bottom",
+        )?;
+        validate_non_negative(self.badge_top, "markdown.code_block_layout.badge_top")?;
+        validate_non_negative(self.badge_right, "markdown.code_block_layout.badge_right")?;
+        validate_non_negative(
+            self.corner_radius,
+            "markdown.code_block_layout.corner_radius",
+        )?;
+        Ok(())
+    }
+}
+
 /// Typography for rendered Markdown content.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MarkdownTypography {
@@ -158,6 +204,8 @@ pub struct MarkdownTypography {
     pub inline_code: TextMetrics,
     /// Fenced code blocks.
     pub code_block: TextMetrics,
+    /// Fenced-code outer margin, directional padding, badge, and radius.
+    pub code_block_layout: CodeBlockMetrics,
     /// Table cell text.
     pub table: TextMetrics,
     /// Block quote text.
@@ -195,6 +243,7 @@ impl MarkdownTypography {
         validate_metrics!(self.heading_6, "markdown.heading_6");
         validate_metrics!(self.inline_code, "markdown.inline_code");
         validate_metrics!(self.code_block, "markdown.code_block");
+        self.code_block_layout.validate()?;
         validate_metrics!(self.table, "markdown.table");
         validate_metrics!(self.quote, "markdown.quote");
 
@@ -360,6 +409,15 @@ pub fn default_typography() -> UmarkTypography {
             heading_6: TextMetrics::system_ui(16.0, 24.0, TextWeight::Semibold),
             inline_code: TextMetrics::system_monospace(14.0, 22.0, TextWeight::Regular),
             code_block: TextMetrics::system_monospace(14.0, 22.0, TextWeight::Regular),
+            code_block_layout: CodeBlockMetrics {
+                outer_margin_x: 20.0,
+                padding_x: 16.0,
+                padding_top: 14.0,
+                padding_bottom: 16.0,
+                badge_top: 10.0,
+                badge_right: 12.0,
+                corner_radius: 7.0,
+            },
             table: TextMetrics::system_ui(14.0, 22.0, TextWeight::Regular),
             quote: TextMetrics::system_ui(16.0, 26.0, TextWeight::Regular),
             paragraph_spacing: 12.0,
