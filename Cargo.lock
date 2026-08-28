@@ -7400,6 +7400,7 @@ dependencies = [
  "async-channel",
  "gpui",
  "gpui-component",
+ "gpui-component-assets",
  "gpui_platform",
  "semver",
  "serde",
@@ -7536,6 +7537,7 @@ name = "umark-ui"
 version = "0.1.0"
 dependencies = [
  "gpui",
+ "gpui-base",
  "gpui-component",
  "serde",
  "serde_json",

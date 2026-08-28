@@ -3,11 +3,10 @@
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, App, ClickEvent, InteractiveElement as _, IntoElement as _, KeyDownEvent,
-    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
-    px,
+    AnyElement, App, InteractiveElement as _, IntoElement as _, KeyDownEvent, ParentElement as _,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
-use gpui_component::{StyledExt as _, button::Button, h_flex, v_flex};
+use gpui_component::v_flex;
 
 use crate::{empty_state::render_panel_empty_state, theme_adapter::ShellPalette};
 
@@ -39,31 +38,12 @@ pub fn render_workspace_outline_sidebar(
     palette: &ShellPalette,
     status: OutlineSidebarStatus,
     content: Option<AnyElement>,
-    on_collapse: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
     let panel = v_flex()
         .size_full()
         .min_h_0()
         .bg(palette.sidebar_background)
-        .text_color(palette.text_primary)
-        .child(
-            h_flex()
-                .h(px(36.0))
-                .w_full()
-                .flex_none()
-                .items_center()
-                .justify_between()
-                .px_3()
-                .border_b_1()
-                .border_color(palette.border_subtle)
-                .child(div().text_sm().font_semibold().child("Outline"))
-                .child(
-                    Button::new("collapse-outline-sidebar")
-                        .label("Hide")
-                        .tooltip("Collapse Outline Sidebar")
-                        .on_click(on_collapse),
-                ),
-        );
+        .text_color(palette.text_primary);
 
     match (status, content) {
         (OutlineSidebarStatus::Ready, Some(content)) => panel
@@ -198,5 +178,14 @@ mod tests {
             OutlineSidebarStatus::ParseError,
             OutlineSidebarStatus::ErrorWithLastGood
         );
+    }
+
+    #[test]
+    fn outline_content_starts_directly_below_the_shared_title_bar() {
+        let source = include_str!("outline_sidebar.rs");
+        assert!(!source.contains(".child(\"Outline\")"));
+        assert!(!source.contains(concat!(".h(px(36", ".0))")));
+        assert!(!source.contains(concat!("collapse-outline-", "sidebar")));
+        assert!(!source.contains("label(\"Hide\")"));
     }
 }

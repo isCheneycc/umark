@@ -104,12 +104,20 @@ impl SidebarState {
     /// Creates the default right outline-sidebar state.
     #[must_use]
     pub const fn right() -> Self {
-        Self::expanded(RIGHT_SIDEBAR_DEFAULT_WIDTH)
+        Self::collapsed(RIGHT_SIDEBAR_DEFAULT_WIDTH)
     }
 
     const fn expanded(width: f32) -> Self {
         Self {
             visible: true,
+            width,
+            previous_expanded_width: width,
+        }
+    }
+
+    const fn collapsed(width: f32) -> Self {
+        Self {
+            visible: false,
             width,
             previous_expanded_width: width,
         }
@@ -230,7 +238,7 @@ impl Default for ShellUiPreferences {
             theme_preference: ThemePreference::System,
             left_sidebar_visible: true,
             left_sidebar_width: LEFT_SIDEBAR_DEFAULT_WIDTH,
-            right_sidebar_visible: true,
+            right_sidebar_visible: false,
             right_sidebar_width: RIGHT_SIDEBAR_DEFAULT_WIDTH,
         }
     }
@@ -392,6 +400,7 @@ mod tests {
         assert_eq!(state.resolved_theme.id, umark_light().id);
         assert_eq!(state.left_sidebar, SidebarState::left());
         assert_eq!(state.right_sidebar, SidebarState::right());
+        assert!(!state.right_sidebar.visible);
         assert_eq!(state.active_surface, ShellSurface::Welcome);
         assert!(!state.settings_open);
     }
@@ -446,6 +455,18 @@ mod tests {
         assert_eq!(sidebar.width, SIDEBAR_MIN_WIDTH);
         assert_eq!(sidebar.resize(900.0), Ok(SIDEBAR_MAX_WIDTH));
         assert_eq!(sidebar.width, SIDEBAR_MAX_WIDTH);
+    }
+
+    #[test]
+    fn default_outline_is_collapsed_and_first_toggle_restores_its_width() {
+        let mut sidebar = SidebarState::right();
+        assert!(!sidebar.visible);
+        assert_eq!(sidebar.width, RIGHT_SIDEBAR_DEFAULT_WIDTH);
+
+        sidebar.toggle();
+
+        assert!(sidebar.visible);
+        assert_eq!(sidebar.width, RIGHT_SIDEBAR_DEFAULT_WIDTH);
     }
 
     #[test]

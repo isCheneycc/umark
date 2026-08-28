@@ -6,8 +6,8 @@ use gpui::{
     App, AppContext as _, Entity, Task, WindowBounds, WindowHandle, WindowKind, WindowOptions, px,
     size,
 };
-use gpui_component::{Root, TitleBar};
-use umark_ui::shell::UmarkRoot;
+use gpui_component::Root;
+use umark_ui::{shell::UmarkRoot, title_bar::umark_title_bar_window_options};
 
 /// The native window handle and the formal Umark shell hosted inside it.
 pub struct OpenedUmarkWindow {
@@ -20,7 +20,7 @@ pub fn open(cx: &mut App) -> Task<Result<OpenedUmarkWindow>> {
         window_bounds: Some(WindowBounds::centered(size(px(1120.), px(760.)), cx)),
         window_min_size: Some(size(px(840.), px(560.))),
         kind: WindowKind::Normal,
-        ..TitleBar::window_options()
+        ..umark_title_bar_window_options()
     };
 
     let root_slot = Rc::new(RefCell::new(None));

@@ -14,7 +14,7 @@ The selected gpui-component workspace declares its Zed dependencies using an unq
 
 Umark pins `gpui-component` and `gpui-base` to the same exact longbridge commit. Umark uses the same Zed Git source declaration as that longbridge workspace and commits the resolved Zed revision in `Cargo.lock`.
 
-Only `umark-app` and `umark-ui` receive GPUI dependencies in this step. `umark-app` uses `gpui`, `gpui_platform`, and gpui-component. `umark-ui` uses `gpui` and gpui-component. gpui-base remains a transitive implementation dependency because the current baseline does not call it directly.
+Only `umark-app` and `umark-ui` receive GPUI dependencies. `umark-app` uses `gpui`, `gpui_platform`, and gpui-component. `umark-ui` uses `gpui`, gpui-component, and the pinned gpui-base value-transition primitive for interruptible, reduced-motion-aware native sidebar animation. No gpui-base type crosses a renderer-neutral crate boundary.
 
 ## Selected Revisions
 

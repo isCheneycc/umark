@@ -30,12 +30,16 @@ pub struct ShellLayout {
     pub left_visible: bool,
     /// Effective file-sidebar width, or zero while hidden.
     pub left_width: f32,
+    /// Validated expanded file-sidebar width, including while hidden.
+    pub left_expanded_width: f32,
     /// Whether the file sidebar was temporarily hidden by responsive layout.
     pub left_auto_collapsed: bool,
     /// Effective outline-sidebar visibility.
     pub right_visible: bool,
     /// Effective outline-sidebar width, or zero while hidden.
     pub right_width: f32,
+    /// Validated expanded outline-sidebar width, including while hidden.
+    pub right_expanded_width: f32,
     /// Whether the outline was temporarily hidden by responsive layout.
     pub right_auto_collapsed: bool,
     /// Non-negative width left for the document surface.
@@ -121,9 +125,11 @@ impl ShellLayout {
             input_width_was_finite,
             left_visible,
             left_width,
+            left_expanded_width: requested_left_width,
             left_auto_collapsed,
             right_visible,
             right_width,
+            right_expanded_width: requested_right_width,
             right_auto_collapsed,
             center_width,
             tab_bar_width: center_width,
@@ -163,9 +169,15 @@ fn available_center_width(
 mod tests {
     use super::*;
 
+    fn expanded_right_sidebar() -> SidebarState {
+        let mut right = SidebarState::right();
+        right.show();
+        right
+    }
+
     #[test]
     fn standard_window_keeps_three_aligned_columns() {
-        let layout = ShellLayout::resolve(1120.0, &SidebarState::left(), &SidebarState::right());
+        let layout = ShellLayout::resolve(1120.0, &SidebarState::left(), &expanded_right_sidebar());
         assert!(layout.left_visible);
         assert!(layout.right_visible);
         assert!(!layout.left_auto_collapsed);
@@ -177,7 +189,7 @@ mod tests {
 
     #[test]
     fn minimum_window_collapses_outline_before_file_sidebar() {
-        let layout = ShellLayout::resolve(840.0, &SidebarState::left(), &SidebarState::right());
+        let layout = ShellLayout::resolve(840.0, &SidebarState::left(), &expanded_right_sidebar());
         assert!(layout.left_visible);
         assert!(!layout.right_visible);
         assert!(!layout.left_auto_collapsed);
@@ -187,7 +199,7 @@ mod tests {
 
     #[test]
     fn very_narrow_window_then_collapses_file_sidebar() {
-        let layout = ShellLayout::resolve(640.0, &SidebarState::left(), &SidebarState::right());
+        let layout = ShellLayout::resolve(640.0, &SidebarState::left(), &expanded_right_sidebar());
         assert!(!layout.left_visible);
         assert!(!layout.right_visible);
         assert!(layout.left_auto_collapsed);
@@ -198,7 +210,7 @@ mod tests {
     #[test]
     fn automatic_collapse_never_mutates_manual_state() {
         let left = SidebarState::left();
-        let right = SidebarState::right();
+        let right = expanded_right_sidebar();
         let left_before = left;
         let right_before = right;
 
@@ -216,6 +228,7 @@ mod tests {
     #[test]
     fn manually_hidden_sidebar_is_not_reported_as_auto_collapsed() {
         let mut right = SidebarState::right();
+        right.show();
         right.hide();
         let layout = ShellLayout::resolve(840.0, &SidebarState::left(), &right);
         assert!(layout.left_visible);
@@ -240,6 +253,7 @@ mod tests {
         let mut left = SidebarState::left();
         left.width = 1.0;
         let mut right = SidebarState::right();
+        right.show();
         right.width = 900.0;
         let layout = ShellLayout::resolve(1400.0, &left, &right);
         assert_eq!(layout.left_width, SIDEBAR_MIN_WIDTH);
@@ -248,15 +262,15 @@ mod tests {
 
     #[test]
     fn negative_and_non_finite_inputs_never_produce_negative_geometry() {
-        let negative = ShellLayout::resolve(-50.0, &SidebarState::left(), &SidebarState::right());
+        let right = expanded_right_sidebar();
+        let negative = ShellLayout::resolve(-50.0, &SidebarState::left(), &right);
         assert!(negative.input_width_was_finite);
         assert_eq!(negative.window_width, 0.0);
         assert_eq!(negative.center_width, 0.0);
         assert_eq!(negative.tab_bar_width, 0.0);
         assert_eq!(negative.titlebar_content_width, 0.0);
 
-        let non_finite =
-            ShellLayout::resolve(f32::NAN, &SidebarState::left(), &SidebarState::right());
+        let non_finite = ShellLayout::resolve(f32::NAN, &SidebarState::left(), &right);
         assert!(!non_finite.input_width_was_finite);
         assert_eq!(non_finite.window_width, 0.0);
         assert_eq!(non_finite.center_width, 0.0);
@@ -264,21 +278,34 @@ mod tests {
 
     #[test]
     fn traffic_light_safe_area_never_overflows_window() {
-        let wide = ShellLayout::resolve(1120.0, &SidebarState::left(), &SidebarState::right());
+        let right = expanded_right_sidebar();
+        let wide = ShellLayout::resolve(1120.0, &SidebarState::left(), &right);
         assert_eq!(wide.traffic_light_safe_area, TRAFFIC_LIGHT_SAFE_AREA);
         assert_eq!(wide.titlebar_content_width, 1040.0);
 
-        let narrow = ShellLayout::resolve(60.0, &SidebarState::left(), &SidebarState::right());
+        let narrow = ShellLayout::resolve(60.0, &SidebarState::left(), &right);
         assert_eq!(narrow.traffic_light_safe_area, 60.0);
         assert_eq!(narrow.titlebar_content_width, 0.0);
     }
 
     #[test]
     fn central_and_tab_widths_are_identical_and_non_negative() {
+        let right = expanded_right_sidebar();
         for width in [0.0, 200.0, 640.0, 840.0, 1120.0, 1600.0] {
-            let layout = ShellLayout::resolve(width, &SidebarState::left(), &SidebarState::right());
+            let layout = ShellLayout::resolve(width, &SidebarState::left(), &right);
             assert!(layout.center_width >= 0.0);
             assert_eq!(layout.tab_bar_width, layout.center_width);
         }
+    }
+
+    #[test]
+    fn default_layout_keeps_outline_collapsed_but_retains_expand_width() {
+        let layout = ShellLayout::resolve(1120.0, &SidebarState::left(), &SidebarState::right());
+        assert!(layout.left_visible);
+        assert!(!layout.right_visible);
+        assert!(!layout.right_auto_collapsed);
+        assert_eq!(layout.right_width, 0.0);
+        assert_eq!(layout.right_expanded_width, RIGHT_SIDEBAR_DEFAULT_WIDTH);
+        assert_eq!(layout.center_width, 883.0);
     }
 }

@@ -59,7 +59,7 @@ Umark directly requests:
 - `gpui`: `profiler`, matching the selected longbridge workspace declaration.
 - `gpui_platform`: `font-kit`, required for native macOS text rendering.
 - `gpui-component`: default features only.
-- `gpui-base`: default features only, resolved transitively through gpui-component; Umark does not directly depend on it from a member crate in this step.
+- `gpui-base`: default features only. `umark-ui` directly uses its keyed value-transition primitive for interruptible sidebar width animation and automatic reduced-motion handling; the package source and revision remain identical to gpui-component's locked dependency.
 
 The selected longbridge workspace also enables `runtime_shaders`, `x11`, and
 `wayland` on its shared `gpui_platform` dependency. Cargo unifies those

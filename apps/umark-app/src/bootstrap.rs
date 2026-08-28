@@ -25,6 +25,8 @@ use umark_ui::actions::{
 };
 use url::Url;
 
+use crate::assets::UmarkAssets;
+
 const MAX_PENDING_OPEN_URL_BATCHES: usize = 64;
 
 pub(crate) fn set_application_menus(cx: &mut App, update_busy: bool) {
@@ -146,7 +148,7 @@ fn paths_from_platform_urls(urls: Vec<String>) -> (Vec<PathBuf>, Vec<String>) {
 }
 
 pub fn run() {
-    let application = gpui_platform::application();
+    let application = gpui_platform::application().with_assets(UmarkAssets::default());
     let (open_url_sender, open_url_receiver) = async_channel::bounded(MAX_PENDING_OPEN_URL_BATCHES);
     application.on_open_urls(move |urls| {
         if let Err(error) = open_url_sender.try_send(urls) {

@@ -17,12 +17,13 @@ use gpui::prelude::FluentBuilder as _;
 use gpui::{
     App, AppContext as _, ClickEvent, Context, DefiniteLength, DragMoveEvent, Entity, EventEmitter,
     ExternalPaths, Focusable as _, InteractiveElement as _, IntoElement, MouseButton,
-    ParentElement as _, PathPromptOptions, PromptLevel, Render, ScrollHandle, ScrollStrategy,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
-    UniformListScrollHandle, Window, WindowAppearance, deferred, div, px, uniform_list,
+    ParentElement as _, PathPromptOptions, PromptLevel, Render, ScrollStrategy, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, UniformListScrollHandle,
+    Window, WindowAppearance, deferred, div, px, uniform_list,
 };
+use gpui_base::{Transition, transition};
 use gpui_component::{
-    StyledExt as _, WindowExt as _,
+    Root, StyledExt as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{
@@ -116,15 +117,11 @@ use crate::{
         NameStrategySelectionHandler, SettingsHandlers, ThemeSelectionHandler,
         render_settings_content,
     },
-    shell_layout::ShellLayout,
+    shell_layout::{SIDEBAR_DIVIDER_WIDTH, ShellLayout},
     shell_state::{AppShellState, ShellSurface, SystemAppearance, ThemePreference},
     source_editor_demo::{SourceEditorDemo, SourceEditorDevelopmentViewMode},
     split_layout::{
         EffectiveDocumentLayout, MIN_SPLIT_PANE_WIDTH, SPLIT_DIVIDER_WIDTH, resolve_document_layout,
-    },
-    tab_bar::{
-        DocumentTabHandlers, DocumentTabState, DocumentTabVisualState, render_document_tab,
-        render_document_tab_bar, render_surface_tab,
     },
     theme_adapter::{ShellPalette, ShellTypography, sync_component_theme},
     title_bar::{TitleBarHandlers, render_workspace_title_bar},
@@ -180,6 +177,12 @@ pub const DEVELOPER_ACTIONS_ENABLED: bool = cfg!(debug_assertions);
 
 const FILE_WATCH_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const FILE_WATCH_RETRY_INTERVAL: Duration = Duration::from_secs(1);
+/// Direct, non-bouncy sidebar reveal duration. `gpui-base` makes this
+/// transition interruptible and automatically resolves it immediately when
+/// macOS Reduce Motion is enabled.
+const SIDEBAR_REVEAL_DURATION: Duration = Duration::from_millis(260);
+const SIDEBAR_REVEAL_EPSILON: f32 = 0.001;
+const SIDEBAR_DIVIDER_REVEAL_START: f32 = 0.88;
 
 /// Exact diagnostic shown when the native cancellable-termination safety gate
 /// prevents real-file mutation.
@@ -1074,7 +1077,6 @@ pub struct UmarkRoot {
     tree_focus: gpui::FocusHandle,
     tree_scroll: UniformListScrollHandle,
     outline_scroll: UniformListScrollHandle,
-    tab_scroll: ScrollHandle,
     demo_document: Entity<DocumentBuffer>,
     source_editor_demo: Entity<SourceEditorDemo>,
     #[cfg(debug_assertions)]
@@ -1220,7 +1222,6 @@ impl UmarkRoot {
         let tree_focus = cx.focus_handle().tab_stop(true);
         let tree_scroll = UniformListScrollHandle::new();
         let outline_scroll = UniformListScrollHandle::new();
-        let tab_scroll = ScrollHandle::new();
         shell_focus.focus(window, cx);
         let appearance_subscription =
             cx.observe_window_appearance(window, Self::window_appearance_changed);
@@ -1286,7 +1287,6 @@ impl UmarkRoot {
             tree_focus,
             tree_scroll,
             outline_scroll,
-            tab_scroll,
             demo_document,
             source_editor_demo,
             #[cfg(debug_assertions)]
@@ -3666,22 +3666,22 @@ impl UmarkRoot {
 
     fn toggle_left_sidebar(&mut self, cx: &mut Context<Self>) {
         self.state.toggle_left_sidebar();
+        eprintln!(
+            "Umark sidebar: file target_visible={}",
+            self.state.left_sidebar.visible
+        );
         self.mark_shell_preferences_changed(cx);
         cx.notify();
     }
 
     fn toggle_right_sidebar(&mut self, cx: &mut Context<Self>) {
         self.state.toggle_right_sidebar();
+        eprintln!(
+            "Umark sidebar: outline target_visible={}",
+            self.state.right_sidebar.visible
+        );
         self.mark_shell_preferences_changed(cx);
         cx.notify();
-    }
-
-    fn toggle_left_click(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
-        self.toggle_left_sidebar(cx);
-    }
-
-    fn toggle_right_click(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
-        self.toggle_right_sidebar(cx);
     }
 
     fn toggle_left_action(
@@ -4017,10 +4017,16 @@ impl UmarkRoot {
     }
 
     fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.state.settings_open || window.has_active_dialog(cx) {
+        if self.state.settings_open {
+            eprintln!("Umark settings: open request ignored because Settings is already open");
+            return;
+        }
+        if window.has_active_dialog(cx) {
+            eprintln!("Umark settings: open request blocked by another active dialog");
             return;
         }
 
+        eprintln!("Umark settings: opening dialog");
         self.state.open_settings();
         self.invalidate_pending_restore(cx);
         let shell = cx.weak_entity();
@@ -5669,15 +5675,6 @@ impl UmarkRoot {
     fn refresh_workspace_action(
         &mut self,
         _: &RefreshWorkspace,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.refresh_workspace(window, cx);
-    }
-
-    fn refresh_workspace_click(
-        &mut self,
-        _: &ClickEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -14141,20 +14138,6 @@ impl UmarkRoot {
         cx.notify();
     }
 
-    fn surface_label(&self) -> &'static str {
-        #[cfg(debug_assertions)]
-        if let Some(surface) = self.developer_surface {
-            return match surface {
-                DeveloperSurface::ImeSpike => "Dev: IME Spike",
-                DeveloperSurface::LowLevelInputSpike => "Dev: Low-Level Input Spike",
-                DeveloperSurface::PerformanceLab => "Dev: Performance Lab",
-                DeveloperSurface::RichEditor => "Dev: Rich Editor",
-            };
-        }
-
-        surface_label(self.state.active_surface)
-    }
-
     fn mode_switcher_state(&self, _cx: &Context<Self>) -> ModeSwitcherState {
         #[cfg(debug_assertions)]
         if self.developer_surface.is_some() {
@@ -14275,7 +14258,7 @@ impl UmarkRoot {
             DocumentAnalysisState::Unparsed => ("Preparing preview…", false),
             DocumentAnalysisState::Pending { .. } if has_last_good => ("Updating preview…", false),
             DocumentAnalysisState::Pending { .. } => ("Preparing preview…", false),
-            DocumentAnalysisState::Ready { .. } => ("NATIVE PREVIEW · READ-ONLY", false),
+            DocumentAnalysisState::Ready { .. } => ("", false),
             DocumentAnalysisState::Failed {
                 last_good: Some(_), ..
             } => ("Latest parse failed · showing last good preview", false),
@@ -14289,34 +14272,43 @@ impl UmarkRoot {
         };
         let preview_for_menu = preview.clone();
         let mut surface = v_flex()
+            .relative()
             .size_full()
             .min_h_0()
             .bg(palette.content_background)
-            .text_color(palette.text_primary)
-            .child(
-                h_flex()
-                    .h(px(36.0))
-                    .w_full()
-                    .flex_none()
-                    .items_center()
-                    .justify_between()
-                    .px_3()
-                    .border_b_1()
-                    .border_color(palette.border_subtle)
-                    .child(div().text_xs().text_color(palette.text_muted).child(label))
-                    .when(retry_available, |bar| {
-                        bar.child(
+            .text_color(palette.text_primary);
+        if has_last_good {
+            if let Some(preview) = preview {
+                surface = surface.child(div().min_h_0().flex_1().overflow_hidden().child(preview));
+            }
+            if retry_available {
+                surface = surface.child(
+                    h_flex()
+                        .absolute()
+                        .top_2()
+                        .right_2()
+                        .items_center()
+                        .gap_2()
+                        .px_3()
+                        .py_2()
+                        .rounded_md()
+                        .bg(palette.window_background)
+                        .border_1()
+                        .border_color(palette.border_subtle)
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(palette.text_muted)
+                                .child("Latest parse failed · showing last good preview"),
+                        )
+                        .child(
                             gpui_component::button::Button::new("retry-preview-analysis")
                                 .label("Retry")
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.retry_document_analysis(id, cx);
                                 })),
-                        )
-                    }),
-            );
-        if has_last_good {
-            if let Some(preview) = preview {
-                surface = surface.child(div().min_h_0().flex_1().overflow_hidden().child(preview));
+                        ),
+                );
             }
         } else {
             surface = surface.child(
@@ -15116,150 +15108,6 @@ impl UmarkRoot {
         )
     }
 
-    fn render_tab_bar(&self, palette: &ShellPalette, cx: &mut Context<Self>) -> gpui::AnyElement {
-        #[cfg(debug_assertions)]
-        if self.developer_surface.is_some() {
-            return render_surface_tab(self.surface_label(), palette);
-        }
-        if self.state.active_surface == ShellSurface::SourceEditorDevelopment {
-            return render_surface_tab(self.surface_label(), palette);
-        }
-        if self.showing_welcome {
-            return render_surface_tab("Welcome", palette);
-        }
-        if self.tabs.is_empty() {
-            return render_surface_tab(
-                if self.workspace_ui.root().is_some() {
-                    "Workspace"
-                } else {
-                    "Welcome"
-                },
-                palette,
-            );
-        }
-
-        let weak = cx.weak_entity();
-        let tabs = self
-            .tabs
-            .tabs()
-            .iter()
-            .map(|descriptor| {
-                let id = descriptor.id;
-                let title: SharedString = descriptor.title.to_string_lossy().into_owned().into();
-                let full_path: SharedString = descriptor
-                    .path()
-                    .map_or_else(
-                        || String::from("Unsaved document · Recovery protected"),
-                        |path| path.to_string_lossy().into_owned(),
-                    )
-                    .into();
-                let visual_state = match self.sessions.get(&id).map(|session| &session.load_state) {
-                    Some(DocumentLoadState::Loading(_)) | None => DocumentTabVisualState::Loading,
-                    Some(DocumentLoadState::Ready { session, .. }) => {
-                        DocumentTabVisualState::from_persistence_and_external(
-                            session.persistence().state(),
-                            session.persistence().external_file_state(),
-                        )
-                        .unwrap_or(DocumentTabVisualState::SaveFailed)
-                    }
-                    Some(DocumentLoadState::Failed { .. }) => DocumentTabVisualState::LoadFailed,
-                };
-                let operations_enabled = !self.file_operation_active
-                    && self.save_as_interaction.is_none()
-                    && self.sessions.get(&id).is_some_and(|session| {
-                        matches!(&session.load_state, DocumentLoadState::Ready { .. })
-                    });
-                let file_backed = descriptor.path().is_some();
-                let activate_weak = weak.clone();
-                let close_weak = weak.clone();
-                let menu_close_weak = weak.clone();
-                let menu_others_weak = weak.clone();
-                let menu_right_weak = weak.clone();
-                let menu_save_weak = weak.clone();
-                let menu_save_as_weak = weak.clone();
-                let menu_reveal_weak = weak.clone();
-                let menu_trash_weak = weak.clone();
-                render_document_tab(
-                    format!("document-tab-{}", id.get()).into(),
-                    title,
-                    full_path,
-                    DocumentTabState {
-                        active: self.tabs.active() == Some(id),
-                        visual: visual_state,
-                        operations_enabled,
-                        file_backed,
-                    },
-                    palette,
-                    DocumentTabHandlers {
-                        activate: Rc::new(move |_, window, cx| {
-                            if let Some(shell) = activate_weak.upgrade() {
-                                shell.update(cx, |this, cx| this.activate_tab(id, window, cx));
-                            }
-                        }),
-                        close: Rc::new(move |_, window, cx| {
-                            if let Some(shell) = close_weak.upgrade() {
-                                shell.update(cx, |this, cx| this.close_tab(id, window, cx));
-                            }
-                        }),
-                        close_from_menu: Rc::new(move |window, cx| {
-                            if let Some(shell) = menu_close_weak.upgrade() {
-                                shell.update(cx, |this, cx| this.close_tab(id, window, cx));
-                            }
-                        }),
-                        close_others: Rc::new(move |window, cx| {
-                            if let Some(shell) = menu_others_weak.upgrade() {
-                                shell.update(cx, |this, cx| {
-                                    this.close_other_tabs(id, window, cx);
-                                });
-                            }
-                        }),
-                        close_right: Rc::new(move |window, cx| {
-                            if let Some(shell) = menu_right_weak.upgrade() {
-                                shell.update(cx, |this, cx| {
-                                    this.close_tabs_to_right(id, window, cx);
-                                });
-                            }
-                        }),
-                        save: Rc::new(move |window, cx| {
-                            if let Some(shell) = menu_save_weak.upgrade() {
-                                shell.update(cx, |this, cx| {
-                                    this.save_document_by_id(id, window, cx);
-                                });
-                            }
-                        }),
-                        save_as: Rc::new(move |window, cx| {
-                            if let Some(shell) = menu_save_as_weak.upgrade() {
-                                shell.update(cx, |this, cx| {
-                                    this.save_document_as_by_id(id, window, cx);
-                                });
-                            }
-                        }),
-                        reveal: Rc::new(move |_, cx| {
-                            if let Some(shell) = menu_reveal_weak.upgrade() {
-                                shell.update(cx, |this, cx| {
-                                    this.reveal_document_in_finder(id, cx);
-                                });
-                            }
-                        }),
-                        trash: Rc::new(move |window, cx| {
-                            if let Some(shell) = menu_trash_weak.upgrade() {
-                                shell.update(cx, |this, cx| {
-                                    this.request_trash_document(id, window, cx);
-                                });
-                            }
-                        }),
-                    },
-                )
-            })
-            .collect();
-        if let Some(active) = self.tabs.active()
-            && let Some(index) = self.tabs.tabs().iter().position(|tab| tab.id == active)
-        {
-            self.tab_scroll.scroll_to_item(index);
-        }
-        render_document_tab_bar(tabs, palette, &self.tab_scroll)
-    }
-
     fn render_workspace_tree(
         &mut self,
         palette: &ShellPalette,
@@ -15611,6 +15459,7 @@ impl UmarkRoot {
 impl Render for UmarkRoot {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.start_pending_relative_link_navigation(window, cx);
+        let dialog_layer = Root::render_dialog_layer(window, cx);
         let palette = ShellPalette::from_theme(&self.state.resolved_theme);
         let typography = ShellTypography::from_theme(&self.state.resolved_theme);
         let layout = ShellLayout::resolve(
@@ -15618,23 +15467,31 @@ impl Render for UmarkRoot {
             &self.state.left_sidebar,
             &self.state.right_sidebar,
         );
-
-        let workspace_title: SharedString = self
-            .tabs
-            .active()
-            .and_then(|id| self.tabs.descriptor(id))
-            .map(|tab| tab.title.to_string_lossy().into_owned())
-            .or_else(|| {
-                self.workspace_ui.root().map(|root| {
-                    root.display_path()
-                        .file_name()
-                        .unwrap_or_else(|| root.display_path().as_os_str())
-                        .to_string_lossy()
-                        .into_owned()
-                })
-            })
-            .unwrap_or_else(|| String::from("No workspace"))
-            .into();
+        let sidebar_transition = Transition::new(SIDEBAR_REVEAL_DURATION);
+        let left_reveal = transition(
+            ("umark-shell-sidebar", "left-reveal"),
+            if layout.left_visible { 1.0_f32 } else { 0.0 },
+            sidebar_transition.clone(),
+            window,
+            cx,
+        );
+        let right_reveal = transition(
+            ("umark-shell-sidebar", "right-reveal"),
+            if layout.right_visible { 1.0_f32 } else { 0.0 },
+            sidebar_transition,
+            window,
+            cx,
+        );
+        let left_expanded_total = layout.left_expanded_width + SIDEBAR_DIVIDER_WIDTH;
+        let right_expanded_total = layout.right_expanded_width + SIDEBAR_DIVIDER_WIDTH;
+        let animated_left_total = left_expanded_total * left_reveal;
+        let animated_right_total = right_expanded_total * right_reveal;
+        let animated_center_width =
+            (layout.window_width - animated_left_total - animated_right_total).max(0.0);
+        let left_is_transitioning = layout.left_visible || left_reveal > SIDEBAR_REVEAL_EPSILON;
+        let right_is_transitioning = layout.right_visible || right_reveal > SIDEBAR_REVEAL_EPSILON;
+        let left_divider_opacity = sidebar_divider_opacity(layout.left_visible, left_reveal);
+        let right_divider_opacity = sidebar_divider_opacity(layout.right_visible, right_reveal);
         let root_name = self.workspace_ui.root().map(|root| {
             root.display_path()
                 .file_name()
@@ -15650,21 +15507,21 @@ impl Render for UmarkRoot {
         let preview_mode_weak = edit_mode_weak.clone();
         let split_mode_weak = edit_mode_weak.clone();
         let mode_handlers = ModeSwitcherHandlers {
-            edit: Rc::new(move |_, window, cx| {
+            edit: Rc::new(move |window, cx| {
                 if let Some(shell) = edit_mode_weak.upgrade() {
                     shell.update(cx, |this, cx| {
                         this.set_active_view_mode(DocumentViewMode::Edit, window, cx);
                     });
                 }
             }),
-            preview: Rc::new(move |_, window, cx| {
+            preview: Rc::new(move |window, cx| {
                 if let Some(shell) = preview_mode_weak.upgrade() {
                     shell.update(cx, |this, cx| {
                         this.set_active_view_mode(DocumentViewMode::Preview, window, cx);
                     });
                 }
             }),
-            split: Rc::new(move |_, window, cx| {
+            split: Rc::new(move |window, cx| {
                 if let Some(shell) = split_mode_weak.upgrade() {
                     shell.update(cx, |this, cx| {
                         this.set_active_view_mode(DocumentViewMode::Split, window, cx);
@@ -15672,21 +15529,32 @@ impl Render for UmarkRoot {
                 }
             }),
         };
+        let toggle_left_weak = cx.weak_entity();
+        let toggle_right_weak = toggle_left_weak.clone();
         let title_bar = render_workspace_title_bar(
             &palette,
-            workspace_title,
             layout.left_visible,
             layout.right_visible,
+            animated_left_total,
+            animated_right_total,
+            left_divider_opacity,
+            right_divider_opacity,
             mode_state,
             mode_handlers,
             TitleBarHandlers {
-                toggle_left: Rc::new(cx.listener(Self::toggle_left_click)),
-                open_settings: Rc::new(cx.listener(Self::open_settings_click)),
-                toggle_right: Rc::new(cx.listener(Self::toggle_right_click)),
+                toggle_left: Rc::new(move |_, cx| {
+                    if let Some(shell) = toggle_left_weak.upgrade() {
+                        shell.update(cx, |this, cx| this.toggle_left_sidebar(cx));
+                    }
+                }),
+                toggle_right: Rc::new(move |_, cx| {
+                    if let Some(shell) = toggle_right_weak.upgrade() {
+                        shell.update(cx, |this, cx| this.toggle_right_sidebar(cx));
+                    }
+                }),
             },
         );
-        let surface = self.render_surface(&palette, layout.center_width, cx);
-        let tab_bar = self.render_tab_bar(&palette, cx);
+        let surface = self.render_surface(&palette, animated_center_width, cx);
         let workspace_tree = self.render_workspace_tree(&palette, cx);
         let outline_status = self.outline_status(cx);
         let outline_content = self.render_outline_content(outline_status, &palette, cx);
@@ -15790,14 +15658,12 @@ impl Render for UmarkRoot {
                     .flex_1()
                     .w_full()
                     .overflow_hidden()
-                    .children(layout.left_visible.then(|| {
+                    .children(left_is_transitioning.then(|| {
                         let sidebar = render_workspace_file_sidebar(
                             &palette,
                             root_name,
                             workspace_tree,
                             WorkspaceSidebarHandlers {
-                                open_folder: Rc::new(cx.listener(Self::open_folder_click)),
-                                refresh: Rc::new(cx.listener(Self::refresh_workspace_click)),
                                 reveal_root: {
                                     let captured = reveal_root_identity.clone();
                                     Rc::new(cx.listener(move |this, _, _, cx| {
@@ -15814,49 +15680,77 @@ impl Render for UmarkRoot {
                                         );
                                     }))
                                 },
-                                collapse: Rc::new(cx.listener(Self::toggle_left_click)),
                             },
                         );
                         h_flex()
                             .h_full()
-                            .w(px(layout.left_width))
+                            .min_w_0()
+                            .w(px(animated_left_total))
                             .flex_none()
-                            .child(sidebar)
+                            .flex_basis(px(animated_left_total))
+                            .overflow_hidden()
+                            .child(
+                                h_flex()
+                                    .h_full()
+                                    .w(px(left_expanded_total))
+                                    .flex_none()
+                                    .child(
+                                        h_flex()
+                                            .h_full()
+                                            .w(px(layout.left_expanded_width))
+                                            .flex_none()
+                                            .child(sidebar),
+                                    )
+                                    .child(render_sidebar_divider(
+                                        SidebarSide::Left,
+                                        &palette,
+                                        left_divider_opacity,
+                                    )),
+                            )
                             .into_any_element()
                     }))
-                    .children(
-                        layout
-                            .left_visible
-                            .then(|| render_sidebar_divider(SidebarSide::Left, &palette)),
-                    )
                     .child(
-                        v_flex()
+                        div()
                             .min_w_0()
                             .min_h_0()
                             .flex_1()
                             .h_full()
                             .overflow_hidden()
                             .bg(palette.content_background)
-                            .child(tab_bar)
-                            .child(div().min_h_0().flex_1().overflow_hidden().child(surface)),
+                            .child(surface),
                     )
-                    .children(
-                        layout
-                            .right_visible
-                            .then(|| render_sidebar_divider(SidebarSide::Right, &palette)),
-                    )
-                    .children(layout.right_visible.then(|| {
+                    .children(right_is_transitioning.then(|| {
                         let sidebar = render_workspace_outline_sidebar(
                             &palette,
                             outline_status,
                             outline_content,
-                            cx.listener(Self::toggle_right_click),
                         );
                         h_flex()
                             .h_full()
-                            .w(px(layout.right_width))
+                            .min_w_0()
+                            .w(px(animated_right_total))
                             .flex_none()
-                            .child(sidebar)
+                            .flex_basis(px(animated_right_total))
+                            .justify_end()
+                            .overflow_hidden()
+                            .child(
+                                h_flex()
+                                    .h_full()
+                                    .w(px(right_expanded_total))
+                                    .flex_none()
+                                    .child(render_sidebar_divider(
+                                        SidebarSide::Right,
+                                        &palette,
+                                        right_divider_opacity,
+                                    ))
+                                    .child(
+                                        h_flex()
+                                            .h_full()
+                                            .w(px(layout.right_expanded_width))
+                                            .flex_none()
+                                            .child(sidebar),
+                                    ),
+                            )
                             .into_any_element()
                     })),
             )
@@ -15899,7 +15793,8 @@ impl Render for UmarkRoot {
                     .text_sm()
                     .child(message)
             }))
-            .children(rich_link_overlay);
+            .children(rich_link_overlay)
+            .children(dialog_layer);
 
         #[cfg(debug_assertions)]
         let root = {
@@ -16969,15 +16864,29 @@ fn result_label<T, E: std::fmt::Display>(result: &Result<T, E>) -> String {
     }
 }
 
-fn render_sidebar_divider(side: SidebarSide, palette: &ShellPalette) -> gpui::AnyElement {
-    deferred(
-        div()
-            .relative()
-            .h_full()
-            .w(px(1.0))
-            .flex_none()
-            .bg(palette.border_subtle)
-            .child(
+fn sidebar_divider_opacity(target_visible: bool, reveal: f32) -> f32 {
+    if !target_visible {
+        return 0.0;
+    }
+
+    ((reveal - SIDEBAR_DIVIDER_REVEAL_START) / (1.0 - SIDEBAR_DIVIDER_REVEAL_START)).clamp(0.0, 1.0)
+}
+
+fn render_sidebar_divider(
+    side: SidebarSide,
+    palette: &ShellPalette,
+    opacity: f32,
+) -> gpui::AnyElement {
+    let interactive = opacity >= 1.0 - SIDEBAR_REVEAL_EPSILON;
+    let divider = div()
+        .relative()
+        .h_full()
+        .w(px(1.0))
+        .flex_none()
+        .bg(palette.border_subtle)
+        .opacity(opacity)
+        .when(interactive, |divider| {
+            divider.child(
                 div()
                     .id(match side {
                         SidebarSide::Left => "left-sidebar-resize-handle",
@@ -16994,9 +16903,10 @@ fn render_sidebar_divider(side: SidebarSide, palette: &ShellPalette) -> gpui::An
                         cx.stop_propagation();
                         cx.new(|_| dragged.clone())
                     }),
-            ),
-    )
-    .into_any_element()
+            )
+        });
+
+    deferred(divider).into_any_element()
 }
 
 fn render_split_divider(session_id: DocumentSessionId, palette: &ShellPalette) -> gpui::AnyElement {
@@ -17033,6 +16943,7 @@ const fn map_window_appearance(appearance: WindowAppearance) -> SystemAppearance
     }
 }
 
+#[cfg(test)]
 const fn surface_label(surface: ShellSurface) -> &'static str {
     match surface {
         ShellSurface::Welcome => "Welcome",
@@ -17086,6 +16997,68 @@ mod tests {
         SourceEditorCopy, SourceEditorCut, SourceEditorFindOpen, SourceEditorPaste,
         SourceEditorRedo, SourceEditorSelectAll, SourceEditorUndo,
     };
+
+    #[test]
+    fn formal_shell_mounts_the_gpui_dialog_layer() {
+        let source = include_str!("shell.rs");
+        assert!(source.contains("Root::render_dialog_layer(window, cx)"));
+        assert!(source.contains(".children(dialog_layer)"));
+    }
+
+    #[test]
+    fn formal_shell_does_not_render_a_duplicate_current_file_strip() {
+        let source = include_str!("shell.rs");
+        assert!(!source.contains(concat!("let tab_", "bar =")));
+        assert!(!source.contains(concat!(".child(tab_", "bar)")));
+    }
+
+    #[test]
+    fn native_preview_does_not_reserve_a_persistent_status_strip() {
+        let source = include_str!("shell.rs");
+        let preview_surface = source
+            .split("fn render_native_preview_surface")
+            .nth(1)
+            .and_then(|source| source.split("fn outline_status").next())
+            .unwrap_or_else(|| panic!("native preview surface renderer must exist"));
+        assert!(!preview_surface.contains("NATIVE PREVIEW · READ-ONLY"));
+        assert!(!preview_surface.contains(".h(px(36.0))"));
+        assert!(preview_surface.contains("Latest parse failed · showing last good preview"));
+        assert!(preview_surface.contains("retry-preview-analysis"));
+    }
+
+    #[test]
+    fn sidebar_motion_owns_an_explicit_zero_minimum_flex_basis() {
+        let source = include_str!("shell.rs");
+        for width in ["animated_left_total", "animated_right_total"] {
+            let width_marker = format!(".w(px({width}))");
+            let basis_marker = format!(".flex_basis(px({width}))");
+            let width_index = source
+                .find(&width_marker)
+                .unwrap_or_else(|| panic!("missing animated sidebar width for {width}"));
+            let basis_index = source[width_index..]
+                .find(&basis_marker)
+                .map(|index| index + width_index)
+                .unwrap_or_else(|| panic!("missing explicit flex basis for {width}"));
+            let container_start = width_index.saturating_sub(160);
+            assert!(source[container_start..width_index].contains(".min_w_0()"));
+            assert!(basis_index - width_index < 160);
+        }
+    }
+
+    #[test]
+    fn sidebar_divider_appears_only_at_the_end_of_opening() {
+        assert_eq!(sidebar_divider_opacity(true, 0.0), 0.0);
+        assert_eq!(sidebar_divider_opacity(true, 0.88), 0.0);
+        assert!((sidebar_divider_opacity(true, 0.94) - 0.5).abs() < f32::EPSILON * 8.0);
+        assert_eq!(sidebar_divider_opacity(true, 1.0), 1.0);
+    }
+
+    #[test]
+    fn sidebar_divider_disappears_as_soon_as_closing_starts() {
+        assert_eq!(sidebar_divider_opacity(false, 1.0), 0.0);
+        assert_eq!(sidebar_divider_opacity(false, 0.5), 0.0);
+        assert_eq!(sidebar_divider_opacity(false, 0.0), 0.0);
+    }
 
     fn one_pixel_png() -> &'static [u8] {
         &[

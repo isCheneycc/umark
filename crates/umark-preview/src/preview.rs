@@ -842,9 +842,13 @@ impl NativePreview {
     }
 
     fn handle_list_scroll(&mut self, event: &ListScrollEvent, cx: &mut Context<Self>) {
-        self.sync_viewport_from_list();
+        // GPUI invokes this handler while `ListState` still holds its internal
+        // `RefCell` mutably. Reading any list geometry or scroll position here
+        // would re-enter that borrow and abort the macOS event callback. The
+        // list schedules a render after this handler returns; that render is
+        // the safe synchronization boundary for `sync_viewport_from_list` and
+        // `publish_scroll_position_if_changed`.
         self.refresh_visible_heading_at(event.visible_range.start, cx);
-        self.publish_scroll_position_if_changed(cx);
         if event.is_scrolled {
             self.mark_heading_geometry_dirty();
             cx.notify();
@@ -1181,7 +1185,7 @@ mod tests {
     use std::{cell::RefCell, rc::Rc};
 
     use super::*;
-    use gpui::TestAppContext;
+    use gpui::{ScrollDelta, ScrollWheelEvent, TestAppContext, point};
     use umark_render_model::{
         BlockQuoteBlock, HeadingBlock, HeadingLevel, ImageInline, ParagraphBlock,
         RenderDocumentMetadata,
@@ -1318,6 +1322,28 @@ mod tests {
         assert!(position.offset_within_block.is_finite());
         assert!(position.offset_within_block >= 0.0);
         assert!(position.offset_within_block < 1_000_000.0);
+    }
+
+    #[gpui::test]
+    fn preview_wheel_scroll_never_reenters_the_mutably_borrowed_list_state(
+        cx: &mut TestAppContext,
+    ) {
+        let (preview, cx) = cx.add_window_view(|_, cx| {
+            NativePreview::new(paragraph_document(200), umark_light(), cx)
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        cx.simulate_event(ScrollWheelEvent {
+            position: point(px(200.0), px(200.0)),
+            delta: ScrollDelta::Pixels(point(px(0.0), px(-120.0))),
+            ..Default::default()
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        let position = preview.read_with(cx, |preview, _| preview.capture_scroll_position());
+        assert!(position.top_level_index > 0 || position.offset_within_block > 0.0);
+        assert!(position.offset_within_block.is_finite());
     }
 
     #[test]
