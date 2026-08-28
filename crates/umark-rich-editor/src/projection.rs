@@ -75,6 +75,8 @@ pub enum RichStyleKind {
     Link,
     /// Inert raw-inline presentation.
     Raw,
+    /// Exact Markdown marker shown by the focused source block.
+    SourceMarker,
     /// Visible ordered or bullet marker.
     ListMarker,
     /// Atomic task checkbox.
@@ -209,6 +211,13 @@ pub struct RichProjection {
     blocks: Vec<RichBlockProjection>,
     semantic_regions: Vec<Vec<RichSemanticRegion>>,
     visual_index: VisualDocumentIndex,
+}
+
+/// Parser-backed presentation temporarily replaced by exact block source.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct FocusedSourceRestore {
+    block: RichBlockProjection,
+    semantic_regions: Vec<RichSemanticRegion>,
 }
 
 impl RichProjection {
@@ -535,6 +544,109 @@ impl RichProjection {
     #[must_use]
     pub const fn visual_index(&self) -> &VisualDocumentIndex {
         &self.visual_index
+    }
+
+    /// Replaces one supported block presentation with one lazy identity map.
+    ///
+    /// The returned value contains no source bytes and can restore the exact
+    /// parser-backed presentation when focus leaves without a document edit.
+    pub(crate) fn activate_focused_source(
+        &mut self,
+        document: &DocumentBuffer,
+        block_index: usize,
+    ) -> Result<FocusedSourceRestore, ProjectionError> {
+        self.ensure_document_revision(document)?;
+        let original = self
+            .blocks
+            .get(block_index)
+            .cloned()
+            .ok_or(ProjectionError::MissingBlockPrefix { block: block_index })?;
+        let semantic_regions = self
+            .semantic_regions
+            .get(block_index)
+            .cloned()
+            .ok_or(ProjectionError::MissingBlockPrefix { block: block_index })?;
+        let had_separator = original.visual_map.has_block_separator();
+        let mut builder = crate::projection_map::VisualSourceMapBuilder::new();
+        if original.source_span.is_empty() {
+            builder.push_empty_identity(TextAnchor::after(original.source_span.start()));
+        } else {
+            let _ = builder.push_source(
+                document,
+                original.source_span,
+                VisualSegmentKind::EditableIdentity,
+            )?;
+        }
+        let mut focused_map = builder.finish();
+        if had_separator {
+            focused_map.append_block_separator(TextAnchor::after(original.source_span.end()))?;
+        }
+        let source_start = original.source_span.start().get();
+        let mut marker_styles = Vec::new();
+        for segment in original.visual_map.segments() {
+            if !matches!(
+                segment.kind(),
+                VisualSegmentKind::HiddenMarker | VisualSegmentKind::AtomicSemantic
+            ) {
+                continue;
+            }
+            let VisualSource::Span(span) = segment.source() else {
+                continue;
+            };
+            if span.is_empty()
+                || span.start() < original.source_span.start()
+                || span.end() > original.source_span.end()
+            {
+                continue;
+            }
+            marker_styles.push(RichStyleRun {
+                range: VisualRange::try_new(
+                    VisualUtf8Offset::new(span.start().get() - source_start),
+                    VisualUtf8Offset::new(span.end().get() - source_start),
+                )?,
+                kind: RichStyleKind::SourceMarker,
+            });
+        }
+        let block = self
+            .blocks
+            .get_mut(block_index)
+            .ok_or(ProjectionError::MissingBlockPrefix { block: block_index })?;
+        block.visual_map = focused_map;
+        block.style_runs = marker_styles;
+        self.semantic_regions[block_index].clear();
+        self.rebuild_visual_index()?;
+        Ok(FocusedSourceRestore {
+            block: original,
+            semantic_regions,
+        })
+    }
+
+    /// Restores one parser-backed presentation without parsing or mutation.
+    pub(crate) fn restore_focused_source(
+        &mut self,
+        block_index: usize,
+        restore: FocusedSourceRestore,
+    ) -> Result<(), ProjectionError> {
+        let block = self
+            .blocks
+            .get_mut(block_index)
+            .ok_or(ProjectionError::MissingBlockPrefix { block: block_index })?;
+        *block = restore.block;
+        let regions = self
+            .semantic_regions
+            .get_mut(block_index)
+            .ok_or(ProjectionError::MissingBlockPrefix { block: block_index })?;
+        *regions = restore.semantic_regions;
+        self.rebuild_visual_index()
+    }
+
+    fn rebuild_visual_index(&mut self) -> Result<(), ProjectionError> {
+        self.visual_index = VisualDocumentIndex::try_from_block_lengths(
+            self.blocks
+                .iter()
+                .map(|block| (block.visual_map.len_utf8(), block.visual_map.len_utf16())),
+        )?;
+        Ok(())
     }
 
     /// Finds the nearest mapped block for a canonical source position in

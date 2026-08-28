@@ -17027,8 +17027,8 @@ mod tests {
 
     use gpui::TestAppContext;
     use umark_document::{
-        EditKind, EditTransaction, FileContentHash, RecoveryStore, SourceSpan, TextEdit,
-        TransientEdit, Utf8Offset,
+        EditKind, EditTransaction, FileContentHash, RecoveryStore, SourceSpan, TextAnchor,
+        TextEdit, TransientEdit, Utf8Offset,
     };
 
     use super::*;
@@ -17429,6 +17429,104 @@ mod tests {
                     .outline_rows()
                     .iter()
                     .all(|row| row.title != "Live Preview")
+            );
+            assert_eq!(
+                session
+                    .analysis()
+                    .current_parsed()
+                    .map(|parsed| parsed.revision),
+                Some(document.read(cx).revision())
+            );
+        });
+
+        let (rich, preview_before_focused_edit, revision_before_focused_edit) =
+            root.read_with(cx, |root, cx| {
+                let session = root
+                    .sessions
+                    .get(&id)
+                    .unwrap_or_else(|| panic!("focused Rich session disappeared"));
+                let ready = match &session.load_state {
+                    DocumentLoadState::Ready { session, .. } => session,
+                    DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => {
+                        panic!("focused Rich Ready session disappeared")
+                    }
+                };
+                (
+                    ready.rich_editor().clone(),
+                    Arc::clone(ready.preview().read(cx).document()),
+                    ready.document().read(cx).revision(),
+                )
+            });
+        rich.update(cx, |editor, cx| {
+            assert!(matches!(
+                editor.focus_source_block_at(TextAnchor::after(Utf8Offset::new(2)), cx),
+                Ok(true)
+            ));
+            let selection = umark_rich_editor::selection::from_ordered_span(
+                SourceSpan::try_new(Utf8Offset::new(2), Utf8Offset::new(9))
+                    .unwrap_or_else(|error| panic!("focused Rich source selection: {error}")),
+                false,
+                AnchorBias::Before,
+                AnchorBias::After,
+            );
+            let visual = editor
+                .projection()
+                .unwrap_or_else(|| panic!("focused Rich projection missing"))
+                .source_selection_to_visual_utf16(editor.document().read(cx), selection)
+                .unwrap_or_else(|error| panic!("focused Rich visual selection: {error}"));
+            editor.replace_committed(
+                Some(visual.start().get()..visual.end().get()),
+                "Focused",
+                cx,
+            );
+        });
+        assert_eq!(
+            document.read_with(cx, |document, _| document.revision().get()),
+            revision_before_focused_edit.get() + 1
+        );
+        cx.run_until_parked();
+        root.read_with(cx, |root, cx| {
+            let session = root
+                .sessions
+                .get(&id)
+                .unwrap_or_else(|| panic!("focused Rich projection session disappeared"));
+            let ready = match &session.load_state {
+                DocumentLoadState::Ready { session, .. } => session,
+                DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => {
+                    panic!("focused Rich projection Ready session disappeared")
+                }
+            };
+            assert!(!Arc::ptr_eq(
+                &preview_before_focused_edit,
+                ready.preview().read(cx).document()
+            ));
+            assert!(
+                session
+                    .outline_rows()
+                    .iter()
+                    .any(|row| row.title == "Focused rich block")
+            );
+            assert!(
+                ready
+                    .rich_editor()
+                    .read(cx)
+                    .focused_source_block()
+                    .is_some()
+            );
+        });
+
+        rich.update(cx, |editor, cx| editor.undo(cx));
+        cx.run_until_parked();
+        root.read_with(cx, |root, cx| {
+            let session = root
+                .sessions
+                .get(&id)
+                .unwrap_or_else(|| panic!("focused Rich undo session disappeared"));
+            assert!(
+                session
+                    .outline_rows()
+                    .iter()
+                    .any(|row| row.title == "Visible rich block")
             );
             assert_eq!(
                 session

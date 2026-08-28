@@ -13,6 +13,8 @@ pub mod editor;
 pub mod editor_state;
 /// Typed editor events emitted to the integration layer.
 pub mod events;
+/// State and display mode for exact source editing of one focused block.
+pub mod focused_source;
 pub mod formatting;
 pub mod heading;
 pub mod hit_test;
@@ -55,6 +57,7 @@ pub mod visual_text_index;
 
 pub use editor::{RichEditor, RichEditorError, RichScrollPosition};
 pub use events::RichEditorEvent;
+pub use focused_source::{FocusedSourceBlock, RichBlockDisplayMode};
 pub use formatting::{
     FormattingCommand, FormattingDecision, FormattingPlan, FormattingPlanner,
     InlineProjectionPatch, PendingCompositionPreparation, PendingCompositionTemplate,

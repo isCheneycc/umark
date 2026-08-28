@@ -151,6 +151,8 @@ pub(crate) enum RichInputOutcome {
         revision: umark_document::DocumentRevision,
         /// Exact selection stored in unified history.
         selection: Selection,
+        /// Exact anchor migration produced by history replay.
+        anchor_transform: umark_document::AnchorTransform,
     },
 }
 
@@ -217,6 +219,65 @@ pub(crate) fn replace_committed(
         replacement,
     );
     let removed = document.slice_to_string(range)?;
+    let evidence = crate::reconciliation::OptimisticEditEvidence::committed(
+        range,
+        &removed,
+        replacement,
+        context_requires_reparse,
+    );
+    let after = collapsed_after(range, replacement)?;
+    let transaction = EditTransaction::try_new(
+        [TextEdit::new(range, replacement)],
+        current_selection,
+        after,
+        kind,
+        document.revision(),
+    )?;
+    Ok(RichInputOutcome::Transaction {
+        edited_before: range,
+        evidence,
+        outcome: Box::new(document.apply_transaction(transaction)?),
+        inline_patch: None,
+        pending_after: None,
+    })
+}
+
+/// Applies one exact source replacement inside the active focused block.
+///
+/// Unlike ordinary Rich input this deliberately permits Markdown markers.
+/// The owning top-level span, revision, scalar boundaries, and grapheme edges
+/// are still revalidated immediately before the unified transaction.
+pub(crate) fn replace_focused_source(
+    document: &mut DocumentBuffer,
+    projection: &RichProjection,
+    focused_target: (usize, SourceSpan),
+    current_selection: Selection,
+    requested_visual_utf16: Option<Range<usize>>,
+    replacement: &str,
+    kind: EditKind,
+) -> Result<RichInputOutcome, RichInputError> {
+    let (owning_block_index, focused_span) = focused_target;
+    let selection = resolve_visual_selection(
+        document,
+        projection,
+        requested_visual_utf16,
+        current_selection,
+    )?;
+    let range = selection.ordered_span();
+    authorize_focused_source_span(
+        document,
+        projection,
+        owning_block_index,
+        focused_span,
+        range,
+    )?;
+    let removed = document.slice_to_string(range)?;
+    let context_requires_reparse = crate::clipboard::replacement_context_requires_reparse(
+        document,
+        projection,
+        range,
+        replacement,
+    );
     let evidence = crate::reconciliation::OptimisticEditEvidence::committed(
         range,
         &removed,
@@ -475,6 +536,89 @@ pub(crate) fn replace_marked(
     }
 }
 
+/// Applies transient marked text inside the exact focused source block.
+pub(crate) fn replace_marked_focused_source(
+    document: &mut DocumentBuffer,
+    projection: &RichProjection,
+    focused_target: (usize, SourceSpan),
+    current_selection: Selection,
+    requested_visual_utf16: Option<Range<usize>>,
+    replacement: &str,
+    relative_selection_utf16: Option<Range<usize>>,
+) -> Result<RichInputOutcome, RichInputError> {
+    let (owning_block_index, focused_span) = focused_target;
+    let action = classify_marked_text(document.composition().is_some(), replacement.is_empty());
+    match action {
+        MarkedTextAction::Ignore => Ok(RichInputOutcome::IgnoredNoActiveComposition),
+        MarkedTextAction::Cancel => {
+            let (edited_before, restored) = document
+                .composition()
+                .map(|composition| {
+                    (
+                        composition.current_range(),
+                        composition.original_text().to_owned(),
+                    )
+                })
+                .ok_or(RichInputError::NoActiveComposition)?;
+            Ok(RichInputOutcome::Transaction {
+                edited_before,
+                evidence: crate::reconciliation::OptimisticEditEvidence::transient(
+                    edited_before,
+                    &restored,
+                ),
+                outcome: Box::new(document.cancel_composition(document.revision())?),
+                inline_patch: None,
+                pending_after: None,
+            })
+        }
+        MarkedTextAction::Begin | MarkedTextAction::Update => {
+            let range = if action == MarkedTextAction::Update && requested_visual_utf16.is_none() {
+                document
+                    .composition()
+                    .map(|composition| composition.current_range())
+                    .ok_or(RichInputError::NoActiveComposition)?
+            } else {
+                resolve_visual_selection(
+                    document,
+                    projection,
+                    requested_visual_utf16,
+                    current_selection,
+                )?
+                .ordered_span()
+            };
+            authorize_focused_source_span(
+                document,
+                projection,
+                owning_block_index,
+                focused_span,
+                range,
+            )?;
+            let after =
+                relative_source_selection(replacement, range.start(), relative_selection_utf16)?;
+            let transient = TransientEdit::new(
+                TextEdit::new(range, replacement),
+                after,
+                document.revision(),
+            );
+            let outcome = if action == MarkedTextAction::Begin {
+                document.begin_composition(transient, current_selection)?
+            } else {
+                document.update_composition(transient)?
+            };
+            Ok(RichInputOutcome::Transaction {
+                edited_before: range,
+                evidence: crate::reconciliation::OptimisticEditEvidence::transient(
+                    range,
+                    replacement,
+                ),
+                outcome: Box::new(outcome),
+                inline_patch: None,
+                pending_after: None,
+            })
+        }
+    }
+}
+
 /// Commits the currently active composition from `replace_text_in_range`.
 pub(crate) fn commit_marked(
     document: &mut DocumentBuffer,
@@ -522,6 +666,91 @@ pub(crate) fn commit_marked(
         inline_patch: None,
         pending_after: None,
     })
+}
+
+/// Commits the active composition inside the exact focused source block.
+pub(crate) fn commit_marked_focused_source(
+    document: &mut DocumentBuffer,
+    projection: &RichProjection,
+    owning_block_index: usize,
+    focused_span: SourceSpan,
+    current_selection: Selection,
+    requested_visual_utf16: Option<Range<usize>>,
+    replacement: &str,
+) -> Result<RichInputOutcome, RichInputError> {
+    let range = match requested_visual_utf16 {
+        Some(range) => {
+            resolve_visual_selection(document, projection, Some(range), current_selection)?
+                .ordered_span()
+        }
+        None => document
+            .composition()
+            .map(|composition| composition.current_range())
+            .ok_or(RichInputError::NoActiveComposition)?,
+    };
+    authorize_focused_source_span(
+        document,
+        projection,
+        owning_block_index,
+        focused_span,
+        range,
+    )?;
+    let context_requires_reparse = crate::clipboard::replacement_context_requires_reparse(
+        document,
+        projection,
+        range,
+        replacement,
+    );
+    let evidence = crate::reconciliation::OptimisticEditEvidence::composition_commit(
+        range,
+        replacement,
+        context_requires_reparse,
+        false,
+    );
+    let after = collapsed_after(range, replacement)?;
+    let edit = TransientEdit::new(
+        TextEdit::new(range, replacement),
+        after,
+        document.revision(),
+    );
+    Ok(RichInputOutcome::Transaction {
+        edited_before: range,
+        evidence,
+        outcome: Box::new(document.commit_composition(edit)?),
+        inline_patch: None,
+        pending_after: None,
+    })
+}
+
+fn authorize_focused_source_span(
+    document: &DocumentBuffer,
+    projection: &RichProjection,
+    owning_block_index: usize,
+    focused_span: SourceSpan,
+    requested: SourceSpan,
+) -> Result<(), RichInputError> {
+    if projection.revision() != document.revision() {
+        return Err(ProjectionError::RevisionMismatch {
+            document: document.revision(),
+            parsed: projection.revision(),
+        }
+        .into());
+    }
+    let Some(block) = projection.block(owning_block_index) else {
+        return Err(RichInputError::SourceSpanNotEditable { span: requested });
+    };
+    if block.source_span != focused_span
+        || !focused_span.contains_inclusive_end(requested.start())
+        || !focused_span.contains_inclusive_end(requested.end())
+        || crate::virtualization::fallback_for_source_len(focused_span.len_bytes()).is_some()
+    {
+        return Err(RichInputError::SourceSpanNotEditable { span: requested });
+    }
+    let fragment = document.slice_to_string(focused_span)?;
+    if crate::selection::first_invalid_grapheme_edge(&fragment, focused_span, requested).is_some() {
+        return Err(RichInputError::SourceSpanNotEditable { span: requested });
+    }
+    Ok(())
 }
 
 /// Applies one pure formatting plan as exactly one document history unit.
@@ -610,6 +839,7 @@ pub(crate) fn history(
         Some(outcome) => RichInputOutcome::History {
             revision: outcome.revision_after(),
             selection: outcome.selection_after(),
+            anchor_transform: outcome.anchor_transform().clone(),
         },
         None => RichInputOutcome::NoHistory,
     })

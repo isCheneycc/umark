@@ -121,6 +121,477 @@ fn projected_text(projection: &RichProjection, document: &DocumentBuffer) -> Str
     }
 }
 
+fn projected_block_text(
+    projection: &RichProjection,
+    document: &DocumentBuffer,
+    block_index: usize,
+) -> String {
+    let block = projection
+        .block(block_index)
+        .unwrap_or_else(|| panic!("test block {block_index}"));
+    let end = block
+        .visual_map
+        .len_utf8()
+        .get()
+        .saturating_sub(usize::from(block.visual_map.has_block_separator()));
+    let range = crate::visual_text_index::VisualRange::try_new(
+        crate::visual_text_index::VisualUtf8Offset::new(0),
+        crate::visual_text_index::VisualUtf8Offset::new(end),
+    )
+    .unwrap_or_else(|error| panic!("test block visual range: {error}"));
+    block
+        .visual_map
+        .text_for_utf8_range(document, range)
+        .unwrap_or_else(|error| panic!("test block text: {error}"))
+}
+
+#[gpui::test]
+fn focused_source_reveals_exact_markdown_and_restores_rich_without_history(
+    cx: &mut TestAppContext,
+) {
+    let source = "## 标题 😀\n\nThis is **bold** and [link](dest).\n";
+    let (editor, cx) = cx.add_window_view(|window, cx| {
+        let document = cx.new(|_| DocumentBuffer::from_text(source));
+        let parsed = Arc::new(parse(document.read(cx)));
+        crate::editor::RichEditor::new(document, parsed, umark_theme::umark_light(), window, cx)
+            .unwrap_or_else(|error| panic!("focused source editor: {error}"))
+    });
+    let (revision, undo_len) = editor.read_with(cx, |editor, cx| {
+        (
+            editor.document().read(cx).revision(),
+            editor.document().read(cx).undo_history().undo_len(),
+        )
+    });
+    let anchors = [
+        source.find("标题").unwrap_or_else(|| panic!("heading")),
+        source.find("This").unwrap_or_else(|| panic!("paragraph")),
+    ];
+
+    for (position, anchor) in anchors.into_iter().enumerate() {
+        editor.update(cx, |editor, cx| {
+            let classification = editor.projection().and_then(|projection| {
+                let index = projection.block_for_source(Utf8Offset::new(anchor))?;
+                let block = projection.block(index)?;
+                Some((index, block.kind, block.editability))
+            });
+            let focused_result =
+                editor.focus_source_block_at(TextAnchor::after(Utf8Offset::new(anchor)), cx);
+            assert!(
+                matches!(focused_result, Ok(true)),
+                "focus result for block {position} {classification:?}: {focused_result:?}"
+            );
+            let focused = editor
+                .focused_source_block()
+                .unwrap_or_else(|| panic!("focused block {position}"));
+            assert_eq!(focused.revision, revision);
+            let projection = editor
+                .projection()
+                .unwrap_or_else(|| panic!("focused projection"));
+            assert_eq!(
+                projected_block_text(
+                    projection,
+                    editor.document().read(cx),
+                    focused.block_index()
+                ),
+                editor
+                    .document()
+                    .read(cx)
+                    .slice_to_string(focused.source_span)
+                    .unwrap_or_else(|error| panic!("focused source slice: {error}"))
+            );
+        });
+    }
+
+    editor.update(cx, |editor, cx| {
+        assert!(matches!(editor.clear_focused_source_block(cx), Ok(true)));
+        assert!(editor.focused_source_block().is_none());
+        let heading = editor
+            .projection()
+            .map(|projection| projected_block_text(projection, editor.document().read(cx), 0))
+            .unwrap_or_else(|| panic!("restored projection"));
+        assert_eq!(heading, "标题 😀");
+    });
+    editor.read_with(cx, |editor, cx| {
+        assert_eq!(editor.document().read(cx).revision(), revision);
+        assert_eq!(
+            editor.document().read(cx).undo_history().undo_len(),
+            undo_len
+        );
+    });
+}
+
+#[gpui::test]
+fn focused_source_reveals_lossless_list_quote_and_code_markers(cx: &mut TestAppContext) {
+    for (source, anchor_text) in [
+        ("- item\n", "item"),
+        ("> quote\n", "quote"),
+        ("```rust\nlet x = 1;\n```\n", "let x"),
+    ] {
+        let (editor, cx) = cx.add_window_view(|window, cx| {
+            let document = cx.new(|_| DocumentBuffer::from_text(source));
+            let parsed = Arc::new(parse(document.read(cx)));
+            crate::editor::RichEditor::new(document, parsed, umark_theme::umark_light(), window, cx)
+                .unwrap_or_else(|error| panic!("focused marker editor: {error}"))
+        });
+        editor.update(cx, |editor, cx| {
+            let anchor = source
+                .find(anchor_text)
+                .unwrap_or_else(|| panic!("marker source anchor"));
+            assert!(matches!(
+                editor.focus_source_block_at(TextAnchor::after(Utf8Offset::new(anchor)), cx),
+                Ok(true)
+            ));
+            let focused = editor
+                .focused_source_block()
+                .unwrap_or_else(|| panic!("focused marker block"));
+            let block = editor
+                .projection()
+                .and_then(|projection| projection.block(focused.block_index()))
+                .unwrap_or_else(|| panic!("focused marker projection"));
+            assert_eq!(
+                projected_block_text(
+                    editor.projection().unwrap_or_else(|| panic!("projection")),
+                    editor.document().read(cx),
+                    focused.block_index(),
+                ),
+                source.trim_end_matches('\n')
+            );
+            assert!(
+                block
+                    .style_runs
+                    .iter()
+                    .any(|run| run.kind == crate::projection::RichStyleKind::SourceMarker)
+            );
+        });
+    }
+}
+
+#[gpui::test]
+fn focused_source_marker_edit_reconciles_and_undo_restores_one_transaction(
+    cx: &mut TestAppContext,
+) {
+    let source = "This is **bold** and [link](dest).";
+    let bold_start = source.find("bold").unwrap_or_else(|| panic!("bold"));
+    let (editor, cx) = cx.add_window_view(|window, cx| {
+        let document = cx.new(|_| DocumentBuffer::from_text(source));
+        let parsed = Arc::new(parse(document.read(cx)));
+        crate::editor::RichEditor::new(document, parsed, umark_theme::umark_light(), window, cx)
+            .unwrap_or_else(|error| panic!("focused edit editor: {error}"))
+    });
+    let events = Rc::new(RefCell::new(Vec::new()));
+    editor.update(cx, {
+        let events = Rc::clone(&events);
+        move |_, cx| {
+            cx.subscribe(
+                &cx.entity(),
+                move |_, _, event: &crate::RichEditorEvent, _| {
+                    events.borrow_mut().push(event.clone());
+                },
+            )
+            .detach();
+        }
+    });
+
+    editor.update(cx, |editor, cx| {
+        assert!(matches!(
+            editor.focus_source_block_at(TextAnchor::after(Utf8Offset::new(bold_start)), cx),
+            Ok(true)
+        ));
+        let selection = crate::selection::from_ordered_span(
+            SourceSpan::try_new(
+                Utf8Offset::new(bold_start),
+                Utf8Offset::new(bold_start + "bold".len()),
+            )
+            .unwrap_or_else(|error| panic!("bold span: {error}")),
+            false,
+            AnchorBias::Before,
+            AnchorBias::After,
+        );
+        let visual = editor
+            .projection()
+            .unwrap_or_else(|| panic!("focused edit projection"))
+            .source_selection_to_visual_utf16(editor.document().read(cx), selection)
+            .unwrap_or_else(|error| panic!("focused edit visual: {error}"));
+        editor.replace_committed(Some(visual.start().get()..visual.end().get()), "中文", cx);
+    });
+    editor.read_with(cx, |editor, cx| {
+        assert_eq!(
+            editor.document().read(cx).materialize_text(),
+            "This is **中文** and [link](dest)."
+        );
+        assert_eq!(editor.document().read(cx).undo_history().undo_len(), 1);
+        assert!(editor.focused_source_block().is_some());
+    });
+    assert!(
+        events
+            .borrow()
+            .iter()
+            .any(|event| matches!(event, crate::RichEditorEvent::RequestReparse { .. }))
+    );
+
+    let parsed = editor.read_with(cx, |editor, cx| Arc::new(parse(editor.document().read(cx))));
+    editor.update(cx, |editor, cx| {
+        assert!(matches!(editor.set_parsed_document(parsed, cx), Ok(true)));
+        let focused = editor
+            .focused_source_block()
+            .unwrap_or_else(|| panic!("focused block after parse"));
+        assert_eq!(
+            projected_block_text(
+                editor.projection().unwrap_or_else(|| panic!("projection")),
+                editor.document().read(cx),
+                focused.block_index(),
+            ),
+            "This is **中文** and [link](dest)."
+        );
+        editor.undo(cx);
+    });
+    let parsed = editor.read_with(cx, |editor, cx| Arc::new(parse(editor.document().read(cx))));
+    editor.update(cx, |editor, cx| {
+        assert!(matches!(editor.set_parsed_document(parsed, cx), Ok(true)));
+    });
+    editor.read_with(cx, |editor, cx| {
+        assert_eq!(editor.document().read(cx).materialize_text(), source);
+        assert!(editor.focused_source_block().is_some());
+    });
+}
+
+#[gpui::test]
+fn focused_source_ime_cancel_and_commit_keep_exact_candidate_geometry(cx: &mut TestAppContext) {
+    let source = "段落";
+    let (editor, cx) = cx.add_window_view(|window, cx| {
+        let document = cx.new(|_| DocumentBuffer::from_text(source));
+        let parsed = Arc::new(parse(document.read(cx)));
+        crate::editor::RichEditor::new(document, parsed, umark_theme::umark_light(), window, cx)
+            .unwrap_or_else(|error| panic!("focused IME editor: {error}"))
+    });
+    editor.update(cx, |editor, cx| {
+        assert!(matches!(
+            editor.focus_source_block_at(TextAnchor::after(Utf8Offset::new(source.len())), cx),
+            Ok(true)
+        ));
+        let visual = editor
+            .projection()
+            .unwrap_or_else(|| panic!("focused IME projection"))
+            .source_anchor_to_visual_utf16(
+                editor.document().read(cx),
+                TextAnchor::after(Utf8Offset::new(source.len())),
+            )
+            .unwrap_or_else(|error| panic!("focused IME caret: {error}"));
+        editor.replace_marked(Some(visual.get()..visual.get()), "中文", Some(2..2), cx);
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let candidate = editor.update_in(cx, |editor, window, cx| {
+        let visual = editor
+            .projection()
+            .and_then(|projection| {
+                projection
+                    .source_anchor_to_visual_utf16(
+                        editor.document().read(cx),
+                        editor.selection().head,
+                    )
+                    .ok()
+            })
+            .unwrap_or_else(|| panic!("focused IME marked caret"));
+        editor.candidate_bounds(
+            visual,
+            gpui::Bounds::new(
+                gpui::point(gpui::px(0.0), gpui::px(0.0)),
+                gpui::size(gpui::px(400.0), gpui::px(240.0)),
+            ),
+            window,
+            cx,
+        )
+    });
+    assert!(candidate.is_some());
+    editor.update(cx, |editor, cx| editor.replace_marked(None, "", None, cx));
+    editor.read_with(cx, |editor, cx| {
+        assert_eq!(editor.document().read(cx).materialize_text(), source);
+        assert!(editor.document().read(cx).composition().is_none());
+        assert_eq!(editor.document().read(cx).undo_history().undo_len(), 0);
+    });
+    editor.update(cx, |editor, cx| {
+        let visual = editor
+            .projection()
+            .unwrap_or_else(|| panic!("focused IME commit projection"))
+            .source_anchor_to_visual_utf16(
+                editor.document().read(cx),
+                TextAnchor::after(Utf8Offset::new(source.len())),
+            )
+            .unwrap_or_else(|error| panic!("focused IME commit caret: {error}"));
+        editor.replace_marked(Some(visual.get()..visual.get()), "中", Some(1..1), cx);
+        editor.commit_composition(None, "中文", cx);
+    });
+    editor.read_with(cx, |editor, cx| {
+        assert_eq!(
+            editor.document().read(cx).materialize_text(),
+            format!("{source}中文")
+        );
+        assert!(editor.document().read(cx).composition().is_none());
+        assert_eq!(editor.document().read(cx).undo_history().undo_len(), 1);
+    });
+    let parsed = editor.read_with(cx, |editor, cx| Arc::new(parse(editor.document().read(cx))));
+    editor.update(cx, |editor, cx| {
+        assert!(matches!(editor.set_parsed_document(parsed, cx), Ok(true)));
+        editor.undo(cx);
+    });
+    let parsed = editor.read_with(cx, |editor, cx| Arc::new(parse(editor.document().read(cx))));
+    editor.update(cx, |editor, cx| {
+        assert!(matches!(editor.set_parsed_document(parsed, cx), Ok(true)));
+    });
+    editor.read_with(cx, |editor, cx| {
+        assert_eq!(editor.document().read(cx).materialize_text(), source);
+        assert!(editor.focused_source_block().is_some());
+    });
+    editor.update(cx, |editor, cx| {
+        assert!(matches!(editor.clear_focused_source_block(cx), Ok(true)));
+    });
+}
+
+#[gpui::test]
+fn focused_source_rejects_stale_parse_and_exits_when_the_block_becomes_raw(
+    cx: &mut TestAppContext,
+) {
+    let source = "plain paragraph";
+    let stale = {
+        let document = DocumentBuffer::from_text(source);
+        Arc::new(parse(&document))
+    };
+    let (editor, cx) = cx.add_window_view(|window, cx| {
+        let document = cx.new(|_| DocumentBuffer::from_text(source));
+        crate::editor::RichEditor::new(
+            document,
+            Arc::clone(&stale),
+            umark_theme::umark_light(),
+            window,
+            cx,
+        )
+        .unwrap_or_else(|error| panic!("focused stale editor: {error}"))
+    });
+    editor.update(cx, |editor, cx| {
+        assert!(matches!(
+            editor.focus_source_block_at(TextAnchor::after(Utf8Offset::new(1)), cx),
+            Ok(true)
+        ));
+        let focused = editor
+            .focused_source_block()
+            .unwrap_or_else(|| panic!("focused stale block"));
+        let visual = editor
+            .projection()
+            .unwrap_or_else(|| panic!("focused stale projection"))
+            .source_selection_to_visual_utf16(
+                editor.document().read(cx),
+                crate::selection::from_ordered_span(
+                    focused.source_span,
+                    false,
+                    AnchorBias::Before,
+                    AnchorBias::After,
+                ),
+            )
+            .unwrap_or_else(|error| panic!("focused raw replacement range: {error}"));
+        editor.replace_committed(
+            Some(visual.start().get()..visual.end().get()),
+            "<div>raw</div>",
+            cx,
+        );
+        assert!(matches!(
+            editor.set_parsed_document(Arc::clone(&stale), cx),
+            Err(crate::RichEditorError::Projection(
+                crate::projection::ProjectionError::RevisionMismatch { .. }
+            ))
+        ));
+        assert!(editor.focused_source_block().is_some());
+    });
+    let accepted = editor.read_with(cx, |editor, cx| Arc::new(parse(editor.document().read(cx))));
+    editor.update(cx, |editor, cx| {
+        assert!(matches!(editor.set_parsed_document(accepted, cx), Ok(true)));
+        assert!(editor.focused_source_block().is_none());
+        assert!(matches!(
+            editor
+                .projection()
+                .and_then(|projection| projection.block(0))
+                .map(|block| block.kind),
+            Some(RichBlockKind::Raw(_))
+        ));
+    });
+}
+
+#[gpui::test]
+fn focused_source_rejects_table_and_raw_blocks_with_split_requests(cx: &mut TestAppContext) {
+    for source in [
+        "| A |\n|---|\n| B |",
+        "<div>raw</div>",
+        "---\ntitle: x\n---",
+        "```mermaid\ngraph TD\n```",
+        "```plantuml\nAlice -> Bob\n```",
+        "> first\nlazy continuation\n",
+        "Heading\n---\n",
+    ] {
+        let (editor, cx) = cx.add_window_view(|window, cx| {
+            let document = cx.new(|_| DocumentBuffer::from_text(source));
+            let parsed = Arc::new(parse(document.read(cx)));
+            crate::editor::RichEditor::new(document, parsed, umark_theme::umark_light(), window, cx)
+                .unwrap_or_else(|error| panic!("unsupported focused source editor: {error}"))
+        });
+        let split_requests = Rc::new(Cell::new(0_usize));
+        editor.update(cx, {
+            let split_requests = Rc::clone(&split_requests);
+            move |_, cx| {
+                cx.subscribe(
+                    &cx.entity(),
+                    move |_, _, event: &crate::RichEditorEvent, _| {
+                        if matches!(event, crate::RichEditorEvent::RequestEditInSplit { .. }) {
+                            split_requests.set(split_requests.get() + 1);
+                        }
+                    },
+                )
+                .detach();
+            }
+        });
+        editor.update(cx, |editor, cx| {
+            assert!(matches!(
+                editor.focus_source_block_at(TextAnchor::after(Utf8Offset::new(0)), cx),
+                Err(crate::RichEditorError::UnsupportedStructure { .. })
+            ));
+            assert!(editor.focused_source_block().is_none());
+        });
+        assert_eq!(split_requests.get(), 1);
+    }
+}
+
+#[gpui::test]
+fn focused_source_rejects_a_giant_block_without_mounting_a_second_editor(cx: &mut TestAppContext) {
+    let source = "x".repeat(crate::virtualization::MAX_INTERACTIVE_BLOCK_BYTES + 1);
+    let (editor, cx) = cx.add_window_view(|window, cx| {
+        let document = cx.new(|_| DocumentBuffer::from_text(&source));
+        let parsed = Arc::new(parse(document.read(cx)));
+        crate::editor::RichEditor::new(document, parsed, umark_theme::umark_light(), window, cx)
+            .unwrap_or_else(|error| panic!("giant focused source editor: {error}"))
+    });
+    let split_requests = Rc::new(Cell::new(0_usize));
+    editor.update(cx, {
+        let split_requests = Rc::clone(&split_requests);
+        move |_, cx| {
+            cx.subscribe(
+                &cx.entity(),
+                move |_, _, event: &crate::RichEditorEvent, _| {
+                    if matches!(event, crate::RichEditorEvent::RequestEditInSplit { .. }) {
+                        split_requests.set(split_requests.get() + 1);
+                    }
+                },
+            )
+            .detach();
+        }
+    });
+    editor.update(cx, |editor, cx| {
+        assert!(matches!(
+            editor.focus_source_block_at(TextAnchor::after(Utf8Offset::new(0)), cx),
+            Err(crate::RichEditorError::UnsupportedStructure { .. })
+        ));
+        assert!(editor.focused_source_block().is_none());
+    });
+    assert_eq!(split_requests.get(), 1);
+}
+
 #[gpui::test]
 fn rich_editor_root_assigns_a_nonzero_custom_element_viewport(cx: &mut TestAppContext) {
     let (editor, cx) = cx.add_window_view(|window, cx| {
