@@ -274,6 +274,14 @@ impl SourceEditor {
         f32::from(self.state.horizontal_scroll)
     }
 
+    /// Returns the last shared gutter/text viewport geometry.
+    #[must_use]
+    pub const fn viewport_geometry(
+        &self,
+    ) -> Option<crate::viewport_geometry::SourceViewportGeometry> {
+        self.state.viewport_geometry
+    }
+
     /// Restores a renderer-neutral vertical scroll offset.
     ///
     /// Non-finite input is rejected without changing the viewport. Finite
@@ -894,12 +902,7 @@ impl SourceEditor {
     }
 
     fn horizontal_content_width(&self) -> gpui::Pixels {
-        self.state
-            .last_layouts
-            .iter()
-            .map(|laid| laid.shaped.width())
-            .fold(gpui::Pixels::ZERO, |widest, width| widest.max(width))
-            + crate::selection_geometry::TEXT_INSET_X * 2.
+        self.state.widest_shaped_line_width
     }
 
     fn set_horizontal_scroll_offset(
@@ -1177,13 +1180,13 @@ impl SourceEditor {
     }
 
     fn scroll_horizontally_by(&mut self, delta: gpui::Pixels, cx: &mut Context<Self>) {
-        let Some(bounds) = self.state.viewport_bounds else {
+        let Some(geometry) = self.state.viewport_geometry else {
             return;
         };
         let clamped = crate::viewport::clamp_horizontal(
             self.state.horizontal_scroll - delta,
             self.horizontal_content_width(),
-            bounds.size.width,
+            geometry.available_text_width(),
         );
         self.set_horizontal_scroll_offset(clamped, cx);
     }

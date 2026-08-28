@@ -109,11 +109,11 @@ pub fn index_for_x(shaped: &gpui::ShapedLine, x_within_text: Pixels, content_len
 
 /// Full-width current-line highlight behind the caret.
 #[must_use]
-pub fn current_line_bounds(viewport_width: Pixels, line: &LaidOutLine) -> Bounds<Pixels> {
+pub fn current_line_bounds(text_bounds: Bounds<Pixels>, line: &LaidOutLine) -> Bounds<Pixels> {
     Bounds::new(
-        point(line.origin.x, line.origin.y),
+        point(text_bounds.origin.x, line.origin.y),
         Size {
-            width: viewport_width,
+            width: text_bounds.size.width,
             height: line.line_height,
         },
     )

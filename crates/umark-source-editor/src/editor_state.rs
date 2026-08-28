@@ -13,6 +13,7 @@ use umark_document::{DocumentRevision, Selection};
 use umark_theme::UmarkTheme;
 
 use crate::layout::{LayoutKey, VisibleLineRange};
+use crate::viewport_geometry::SourceViewportGeometry;
 
 /// Upper bound on cached shaped lines; Step 6D formalizes this into the
 /// versioned `ViewportCache`.
@@ -94,6 +95,10 @@ pub struct SourceEditorState {
     pub horizontal_scroll: Pixels,
     /// Last known element bounds in window coordinates.
     pub viewport_bounds: Option<Bounds<Pixels>>,
+    /// Shared gutter/text geometry from the latest frame.
+    pub viewport_geometry: Option<SourceViewportGeometry>,
+    /// Widest shaped visible line from the latest frame.
+    pub widest_shaped_line_width: Pixels,
     /// The physical-line span planned by the last frame.
     pub visible_range: VisibleLineRange,
     /// Document revision whose lines are currently laid out.
@@ -126,6 +131,8 @@ impl SourceEditorState {
             scroll_offset: Pixels::ZERO,
             horizontal_scroll: Pixels::ZERO,
             viewport_bounds: None,
+            viewport_geometry: None,
+            widest_shaped_line_width: Pixels::ZERO,
             visible_range: VisibleLineRange { first: 0, end: 0 },
             last_layout_revision: DocumentRevision::INITIAL,
             last_layouts: Vec::new(),

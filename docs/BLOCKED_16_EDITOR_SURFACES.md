@@ -130,3 +130,42 @@ Undo removed the new heading and reconciled Preview again.
 
 Manual QA items 74 and 76 remain `Failed` until the named local candidate is
 opened and both behaviors are rechecked by a person.
+
+## V1C Source overflow root cause and correction
+
+The visible Source surface exposed a second, independent geometry defect after
+the zero-height container was fixed. Static inspection and the Debug geometry
+trace confirmed the pre-fix frame contract:
+
+```text
+line.origin.x = whole SourceEditor element left
+text paint origin = line.origin.x + 12 px - horizontal scroll
+gutter = whole element left .. computed gutter width
+horizontal clamp viewport = whole SourceEditor element width
+text ContentMask = absent
+gutter ContentMask = absent
+```
+
+Consequently the source text began underneath the line-number gutter and a
+no-wrap line could paint beyond the Source pane into the Split divider and
+Preview. Caret, selection, hit testing, and candidate bounds also did not all
+consume the same horizontal-scroll transform.
+
+V1C introduces one `SourceViewportGeometry`. For an element at x = 0 with a
+single-digit 23.4 px gutter, its partition is now:
+
+```text
+gutter bounds  = 0.0 .. 23.4
+divider bounds = 23.4 .. 24.4
+text bounds    = 24.4 .. element.right
+line base x    = 24.4 - horizontal_scroll
+text start x   = 24.4 + 12.0 - horizontal_scroll
+```
+
+The exact gutter width varies only with line-count digits and the configured
+editor typography. Debug builds emit bounds, first-line x, horizontal scroll,
+widest shaped width, clip width, caret, and candidate rectangles without
+logging document text. Text-bearing primitives paint under the text mask;
+gutter background and line numbers paint under the gutter mask. Horizontal
+clamping now uses the text width after both 12 px insets, and resize or Split
+divider changes reclamp the retained offset before the frame is painted.

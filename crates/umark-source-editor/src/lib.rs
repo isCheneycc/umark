@@ -32,6 +32,7 @@ pub mod search;
 pub mod selection_geometry;
 pub mod theme;
 pub mod viewport;
+pub mod viewport_geometry;
 
 #[cfg(test)]
 #[path = "tests.rs"]

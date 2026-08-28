@@ -626,6 +626,54 @@ fn caret_bounds_share_frame_geometry() {
     assert_eq!(clamped.origin.y, px(40.));
 }
 
+#[test]
+fn source_viewport_geometry_drives_text_origin_and_horizontal_limit() {
+    let geometry = crate::viewport_geometry::SourceViewportGeometry::new(
+        gpui::Bounds::new(point(px(100.), px(40.)), gpui::size(px(500.), px(300.))),
+        px(50.),
+        px(75.),
+    );
+    assert_eq!(geometry.gutter_bounds.right(), px(150.));
+    assert_eq!(geometry.text_bounds.left(), px(151.));
+    assert_eq!(geometry.text_origin_x, px(76.));
+    assert_eq!(geometry.available_text_width(), px(425.));
+    assert_eq!(
+        crate::viewport::clamp_horizontal(px(1_000.), px(900.), geometry.available_text_width()),
+        px(475.)
+    );
+
+    let line = crate::editor_state::LaidOutLine {
+        key: crate::layout::LayoutKey::new(DocumentRevision::INITIAL, 0, 13, 0),
+        line_index: 0,
+        content_start_utf8: 0,
+        content_end_utf8: 4,
+        origin: point(geometry.text_origin_x, px(60.)),
+        line_height: px(20.),
+        shaped: gpui::ShapedLine::default(),
+    };
+    let current = crate::selection_geometry::current_line_bounds(geometry.text_bounds, &line);
+    assert_eq!(current.origin.x, geometry.text_bounds.left());
+    assert_eq!(current.size.width, geometry.text_bounds.size.width);
+    let caret = some(
+        crate::selection_geometry::caret_bounds(std::slice::from_ref(&line), 0),
+        "caret",
+    );
+    assert_eq!(
+        caret.origin.x,
+        geometry.text_bounds.left() + crate::selection_geometry::TEXT_INSET_X - px(75.)
+    );
+}
+
+#[test]
+fn source_custom_element_has_independent_text_and_gutter_masks() {
+    let element = read_source("element.rs");
+    assert!(element.contains("text_content_mask: ContentMask<Pixels>"));
+    assert!(element.contains("gutter_content_mask: ContentMask<Pixels>"));
+    assert!(element.contains("with_content_mask(Some(prepaint.text_content_mask)"));
+    assert!(element.contains("with_content_mask(Some(prepaint.gutter_content_mask)"));
+    assert!(!element.contains("laid.origin.x + TEXT_INSET_X - horizontal_offset"));
+}
+
 // ---------------------------------------------------------------------------
 // Production-path hygiene
 // ---------------------------------------------------------------------------

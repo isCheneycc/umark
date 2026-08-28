@@ -7,9 +7,9 @@
 //! the IME candidate-window rectangle.
 
 use gpui::{
-    App, Bounds, Element, ElementId, ElementInputHandler, GlobalElementId, InspectorElementId,
-    IntoElement, LayoutId, PaintQuad, Pixels, Style, TextRun, UnderlineStyle, Window, fill, point,
-    px, relative, size,
+    App, Bounds, ContentMask, Element, ElementId, ElementInputHandler, GlobalElementId,
+    InspectorElementId, IntoElement, LayoutId, PaintQuad, Pixels, Style, TextRun, UnderlineStyle,
+    Window, fill, point, px, relative,
 };
 
 use umark_document::{LineIndex, Utf8Offset};
@@ -22,6 +22,7 @@ use crate::selection_geometry::{
     find_layout_for_offset, local_offset_in_line, selection_quad_from_shaped,
 };
 use crate::viewport::MAX_SHAPE_BYTES_PER_LINE;
+use crate::viewport_geometry::SourceViewportGeometry;
 
 /// One line's text captured before shaping.
 struct LineText {
@@ -44,6 +45,12 @@ pub(crate) struct EditorPrepaintState {
     marked_underline: Vec<PaintQuad>,
     /// Caret quad.
     caret: Option<PaintQuad>,
+    /// Explicit clip for every text-bearing primitive.
+    text_content_mask: ContentMask<Pixels>,
+    /// Explicit clip for gutter background and line numbers.
+    gutter_content_mask: ContentMask<Pixels>,
+    /// Shared frame geometry used by paint.
+    geometry: SourceViewportGeometry,
 }
 
 /// The custom element wrapping one [`SourceEditor`] entity.
@@ -171,8 +178,13 @@ impl Element for SourceEditorElement {
         let base_font = window.text_style().font().clone();
         let font_size_px = window.rem_size() * (inputs.font_size_points / 16.0);
         let mut laid_out: Vec<LaidOutLine> = Vec::with_capacity(line_texts.len());
-        let mut selection_quads: Vec<PaintQuad> = Vec::new();
-        let mut marked_underline: Vec<PaintQuad> = Vec::new();
+        let requested_gutter_width = {
+            let editor = self.editor.read(cx);
+            gutter_width_for(total_lines, &editor.state_ref().theme)
+        };
+        let initial_horizontal_scroll = self.editor.read(cx).state_ref().horizontal_scroll;
+        let mut geometry =
+            SourceViewportGeometry::new(bounds, requested_gutter_width, initial_horizontal_scroll);
 
         for line in &line_texts {
             let key = LayoutKey::new(
@@ -225,20 +237,46 @@ impl Element for SourceEditorElement {
                 line_index: line.line_index,
                 content_start_utf8: line.content_start_utf8,
                 content_end_utf8: line.content_end_utf8,
-                origin: point(bounds.origin.x, origin_y),
+                origin: point(geometry.text_origin_x, origin_y),
                 line_height: inputs.line_height,
                 shaped,
             };
 
+            self.editor.update(cx, |editor, _| {
+                editor
+                    .state_mut()
+                    .layout_cache
+                    .insert(key, laid.shaped.clone());
+            });
+            laid_out.push(laid);
+        }
+
+        let widest_shaped_line_width = laid_out
+            .iter()
+            .map(|laid| laid.shaped.width())
+            .fold(gpui::Pixels::ZERO, |widest, width| widest.max(width));
+        let effective_horizontal_scroll = crate::viewport::clamp_horizontal(
+            initial_horizontal_scroll,
+            widest_shaped_line_width,
+            geometry.available_text_width(),
+        );
+        geometry = geometry.with_horizontal_scroll(effective_horizontal_scroll);
+        for laid in &mut laid_out {
+            laid.origin.x = geometry.text_origin_x;
+        }
+
+        let mut selection_quads: Vec<PaintQuad> = Vec::new();
+        let mut marked_underline: Vec<PaintQuad> = Vec::new();
+        for laid in &laid_out {
             if inputs.selection_range.end > inputs.selection_range.start {
                 let start = inputs.selection_range.start.max(laid.content_start_utf8);
                 let end = inputs.selection_range.end.min(laid.content_end_utf8);
                 if end > start
                     && let (Some(local_start), Some(local_end)) = (
-                        local_offset_in_line(&laid, start),
-                        local_offset_in_line(&laid, end),
+                        local_offset_in_line(laid, start),
+                        local_offset_in_line(laid, end),
                     )
-                    && let Some(quad) = selection_quad_from_shaped(&laid, local_start, local_end)
+                    && let Some(quad) = selection_quad_from_shaped(laid, local_start, local_end)
                 {
                     let color = if inputs.focused {
                         palette.selection_active
@@ -257,9 +295,9 @@ impl Element for SourceEditorElement {
                     continue;
                 }
                 if let (Some(local_start), Some(local_end)) = (
-                    local_offset_in_line(&laid, start),
-                    local_offset_in_line(&laid, end),
-                ) && let Some(quad) = selection_quad_from_shaped(&laid, local_start, local_end)
+                    local_offset_in_line(laid, start),
+                    local_offset_in_line(laid, end),
+                ) && let Some(quad) = selection_quad_from_shaped(laid, local_start, local_end)
                 {
                     let is_current = inputs
                         .find_current
@@ -280,23 +318,15 @@ impl Element for SourceEditorElement {
                 let end = marked.end.min(laid.content_end_utf8);
                 if end > start
                     && let (Some(local_start), Some(local_end)) = (
-                        local_offset_in_line(&laid, start),
-                        local_offset_in_line(&laid, end),
+                        local_offset_in_line(laid, start),
+                        local_offset_in_line(laid, end),
                     )
                     && let Some(underline) =
-                        composition_underline_quad(&laid, local_start, local_end)
+                        composition_underline_quad(laid, local_start, local_end)
                 {
                     marked_underline.push(fill(underline, palette.composition_underline));
                 }
             }
-
-            self.editor.update(cx, |editor, _| {
-                editor
-                    .state_mut()
-                    .layout_cache
-                    .insert(key, laid.shaped.clone());
-            });
-            laid_out.push(laid);
         }
 
         // Phase 4: publish frame geometry for hit testing and IME bounds.
@@ -305,11 +335,29 @@ impl Element for SourceEditorElement {
             .zip(line_texts.iter())
             .filter(|(_, text)| text.degraded)
             .count();
-        let horizontal_content_width = laid_out
-            .iter()
-            .map(|laid| laid.shaped.width())
-            .fold(gpui::Pixels::ZERO, |widest, width| widest.max(width))
-            + TEXT_INSET_X * 2.;
+        #[cfg(debug_assertions)]
+        {
+            let state = self.editor.read(cx).state_ref();
+            if state.viewport_geometry != Some(geometry)
+                || state.horizontal_scroll != effective_horizontal_scroll
+                || state.widest_shaped_line_width != widest_shaped_line_width
+            {
+                let caret = caret_bounds(&laid_out, inputs.head_utf8);
+                eprintln!(
+                    "source viewport geometry: element={:?} gutter={:?} divider={:?} text={:?} first_line_origin_x={:?} horizontal_scroll={:?} widest_shaped_line_width={:?} text_clip_width={:?} caret_bounds={:?} candidate_bounds={:?}",
+                    geometry.element_bounds,
+                    geometry.gutter_bounds,
+                    geometry.gutter_divider_bounds,
+                    geometry.text_bounds,
+                    laid_out.first().map(|line| line.origin.x),
+                    effective_horizontal_scroll,
+                    widest_shaped_line_width,
+                    geometry.text_bounds.size.width,
+                    caret,
+                    caret,
+                );
+            }
+        }
         self.editor.update(cx, |editor, cx| {
             {
                 let state = editor.state_mut();
@@ -317,9 +365,15 @@ impl Element for SourceEditorElement {
                 state.visible_range = planned;
                 state.last_layout_revision = inputs.revision;
                 state.viewport_bounds = Some(bounds);
+                state.viewport_geometry = Some(geometry);
+                state.widest_shaped_line_width = widest_shaped_line_width;
                 state.degraded_lines = degraded_count;
             }
-            editor.reclamp_horizontal_scroll(horizontal_content_width, bounds.size.width, cx);
+            editor.reclamp_horizontal_scroll(
+                widest_shaped_line_width,
+                geometry.available_text_width(),
+                cx,
+            );
         });
 
         let current_line = inputs
@@ -327,7 +381,7 @@ impl Element for SourceEditorElement {
             .then(|| {
                 find_layout_for_offset(&laid_out, inputs.head_utf8).map(|line| {
                     fill(
-                        current_line_bounds(bounds.size.width, line),
+                        current_line_bounds(geometry.text_bounds, line),
                         palette.current_line,
                     )
                 })
@@ -346,6 +400,13 @@ impl Element for SourceEditorElement {
             selection: selection_quads,
             marked_underline,
             caret,
+            text_content_mask: ContentMask {
+                bounds: geometry.text_bounds,
+            },
+            gutter_content_mask: ContentMask {
+                bounds: geometry.gutter_bounds,
+            },
+            geometry,
         }
     }
 
@@ -375,116 +436,102 @@ impl Element for SourceEditorElement {
         if let Some(background) = prepaint.background.take() {
             window.paint_quad(background);
         }
-        if let Some(current_line) = prepaint.current_line.take() {
-            window.paint_quad(current_line);
-        }
-        for quad in prepaint.selection.drain(..) {
-            window.paint_quad(quad);
-        }
-
-        // Gutter background and divider.
-        let (gutter_width, gutter_background, gutter_border, line_number_color, line_number_active) = {
+        let (gutter_background, gutter_border, line_number_color, line_number_active) = {
             let editor = self.editor.read(cx);
             let theme = &editor.state_ref().theme;
-            let total = self.editor.read(cx).document().read(cx).len_lines();
             (
-                gutter_width_for(total, theme),
                 crate::theme::color_to_hsla(theme.editor.gutter_background),
                 crate::theme::color_to_hsla(theme.editor.gutter_border),
                 crate::theme::color_to_hsla(theme.editor.line_number),
                 crate::theme::color_to_hsla(theme.editor.line_number_active),
             )
         };
-        window.paint_quad(fill(
-            Bounds::new(
-                point(element_bounds.left(), element_bounds.top()),
-                size(gutter_width, element_bounds.size.height),
-            ),
-            gutter_background,
-        ));
-        window.paint_quad(fill(
-            Bounds::new(
-                point(element_bounds.left() + gutter_width, element_bounds.top()),
-                size(px(1.), element_bounds.size.height),
-            ),
-            gutter_border,
-        ));
-
-        let horizontal_offset = self.editor.read(cx).state_ref().horizontal_scroll;
         let head_for_gutter = self.editor.read(cx).selection().head.offset.get();
         let layouts = self.editor.read(cx).state_ref().last_layouts.clone();
         let font_size_px = window.rem_size() * 0.8125;
-        for laid in &layouts {
-            if let Err(error) = laid.shaped.paint(
-                point(
-                    laid.origin.x + TEXT_INSET_X - horizontal_offset,
-                    laid.origin.y,
-                ),
-                laid.line_height,
-                gpui::TextAlign::Left,
-                None,
-                window,
-                cx,
-            ) {
-                eprintln!("failed to paint a source editor line: {error:#}");
+        window.with_content_mask(Some(prepaint.text_content_mask), |window| {
+            if let Some(current_line) = prepaint.current_line.take() {
+                window.paint_quad(current_line);
             }
-
-            // Line number, right-aligned inside the gutter.
-            let number = (laid.line_index + 1).to_string();
-            let color = if head_for_gutter >= laid.content_start_utf8
-                && head_for_gutter <= laid.content_end_utf8
-                && focus_handle.is_focused(window)
-            {
-                line_number_active
-            } else {
-                line_number_color
-            };
-            let run = [TextRun {
-                len: number.len(),
-                font: window.text_style().font(),
-                color,
-                background_color: None,
-                underline: None,
-                strikethrough: None,
-            }];
-            let shaped_number =
-                window
-                    .text_system()
-                    .shape_line(number.clone().into(), font_size_px, &run, None);
-            let number_x = element_bounds.left() + gutter_width - px(6.) - shaped_number.width;
-            if shaped_number
-                .paint(
-                    point(
-                        number_x,
-                        laid.origin.y + (laid.line_height - font_size_px) * 0.5,
-                    ),
+            for quad in prepaint.selection.drain(..) {
+                window.paint_quad(quad);
+            }
+            for laid in &layouts {
+                if let Err(error) = laid.shaped.paint(
+                    point(laid.origin.x + TEXT_INSET_X, laid.origin.y),
                     laid.line_height,
                     gpui::TextAlign::Left,
                     None,
                     window,
                     cx,
-                )
-                .is_err()
+                ) {
+                    eprintln!("failed to paint a source editor line: {error:#}");
+                }
+            }
+            for underline in prepaint.marked_underline.drain(..) {
+                window.paint_quad(underline);
+            }
+            if focus_handle.is_focused(window)
+                && let Some(caret) = prepaint.caret.take()
             {
-                eprintln!("failed to paint a line number");
+                window.paint_quad(caret);
+                let head = self.editor.read(cx).selection().head.offset.get();
+                if let Some(caret_rect) = caret_bounds(&layouts, head) {
+                    self.editor.update(cx, |editor, _| {
+                        editor.state_mut().caret_bounds = Some(caret_rect);
+                    });
+                }
             }
-        }
+        });
 
-        for underline in prepaint.marked_underline.drain(..) {
-            window.paint_quad(underline);
-        }
-
-        if focus_handle.is_focused(window)
-            && let Some(caret) = prepaint.caret.take()
-        {
-            window.paint_quad(caret);
-            let head = self.editor.read(cx).selection().head.offset.get();
-            if let Some(caret_rect) = caret_bounds(&layouts, head) {
-                self.editor.update(cx, |editor, _| {
-                    editor.state_mut().caret_bounds = Some(caret_rect);
-                });
+        window.with_content_mask(Some(prepaint.gutter_content_mask), |window| {
+            window.paint_quad(fill(prepaint.geometry.gutter_bounds, gutter_background));
+            for laid in &layouts {
+                // Line number, right-aligned inside the gutter.
+                let number = (laid.line_index + 1).to_string();
+                let color = if head_for_gutter >= laid.content_start_utf8
+                    && head_for_gutter <= laid.content_end_utf8
+                    && focus_handle.is_focused(window)
+                {
+                    line_number_active
+                } else {
+                    line_number_color
+                };
+                let run = [TextRun {
+                    len: number.len(),
+                    font: window.text_style().font(),
+                    color,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                }];
+                let shaped_number = window.text_system().shape_line(
+                    number.clone().into(),
+                    font_size_px,
+                    &run,
+                    None,
+                );
+                let number_x =
+                    prepaint.geometry.gutter_bounds.right() - px(6.) - shaped_number.width;
+                if shaped_number
+                    .paint(
+                        point(
+                            number_x,
+                            laid.origin.y + (laid.line_height - font_size_px) * 0.5,
+                        ),
+                        laid.line_height,
+                        gpui::TextAlign::Left,
+                        None,
+                        window,
+                        cx,
+                    )
+                    .is_err()
+                {
+                    eprintln!("failed to paint a line number");
+                }
             }
-        }
+        });
+        window.paint_quad(fill(prepaint.geometry.gutter_divider_bounds, gutter_border));
     }
 }
 
@@ -693,14 +740,12 @@ pub fn clicked_offset(editor: &SourceEditor, position: gpui::Point<Pixels>) -> O
     let viewport = state.viewport_bounds?;
     let layouts = &state.last_layouts;
     let total_lines = layouts.last().map_or(1, |last| last.line_index + 1);
-    // Horizontal scrolling shifts painted text left; compensate the click.
-    let adjusted = point(position.x + state.horizontal_scroll, position.y);
     crate::selection_geometry::hit_test(
         layouts,
         viewport.origin,
         state.scroll_offset,
         state.editor_line_height(),
         total_lines,
-        adjusted,
+        position,
     )
 }
