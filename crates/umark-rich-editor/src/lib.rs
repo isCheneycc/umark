@@ -42,6 +42,8 @@ pub mod projection_map;
 pub mod raw_block;
 /// Accepted-parse and optimistic projection reconciliation.
 pub mod reconciliation;
+/// Deterministic Code/Table versus document scroll-axis arbitration.
+pub mod scrolling;
 pub mod selection;
 /// Caret and selection geometry over shaped visual blocks.
 pub mod selection_geometry;
@@ -90,6 +92,11 @@ pub use presentation::{
 };
 pub use projection::{RichBlockKind, RichBlockProjection, RichProjection};
 pub use projection_map::{VisualSegment, VisualSegmentKind, VisualSourceMap};
+pub use scrolling::{
+    RICH_SCROLL_AXIS_DOMINANCE_RATIO, RichScrollAxis, RichScrollDiagnostic, RichScrollError,
+    RichScrollInput, RichScrollIntent, RichScrollPlan, RichScrollTargetKind,
+    classify_scroll_intent, plan_scroll_event,
+};
 pub use semantic_projection::{
     BoundedText, CodeSemanticDescriptor, ImageResourceKind, ImageSemanticDescriptor,
     RawSemanticDescriptor, RichSemanticRegion, RichSemanticRegionKind, TableCellSemanticDescriptor,
@@ -122,3 +129,6 @@ mod presentation_geometry_tests;
 
 #[cfg(test)]
 mod focused_syntax_tests;
+
+#[cfg(test)]
+mod scrolling_tests;

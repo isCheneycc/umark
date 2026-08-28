@@ -328,6 +328,12 @@ impl RichEditor {
         self.focused_syntax_region.as_ref()
     }
 
+    /// Most recent scroll-axis decision. Contains geometry only, never text.
+    #[must_use]
+    pub const fn last_scroll_diagnostic(&self) -> Option<crate::scrolling::RichScrollDiagnostic> {
+        self.state.last_scroll_diagnostic
+    }
+
     /// Current presentation mode for one projection-local block index.
     #[must_use]
     pub fn block_display_mode(
@@ -4382,62 +4388,139 @@ impl RichEditor {
         cx: &mut Context<Self>,
     ) {
         let delta = event.delta.pixel_delta(window.line_height());
-        let horizontal_delta = if delta.x != Pixels::ZERO {
-            delta.x
-        } else if event.modifiers.shift {
-            delta.y
-        } else {
-            Pixels::ZERO
-        };
-        if horizontal_delta != Pixels::ZERO
-            && let Some(layout) = self.state.layouts.iter().find(|layout| {
+        let hovered = self
+            .state
+            .layouts
+            .iter()
+            .find(|layout| {
                 event.position.y >= layout.origin.y
                     && event.position.y <= layout.origin.y + layout.height
             })
-            && let Some(block) = self
-                .projection
-                .as_ref()
-                .and_then(|projection| projection.block(layout.block_index))
-            && matches!(block.kind, RichBlockKind::FencedCode | RichBlockKind::Table)
-            && let Some(node_id) = block.node_id
-        {
-            let content_width = self.state.viewport_bounds.map_or(Pixels::ZERO, |bounds| {
-                (bounds.size.width - crate::selection_geometry::TEXT_INSET_X * 2.0).max(px(1.0))
+            .and_then(|layout| {
+                let block = self
+                    .projection
+                    .as_ref()
+                    .and_then(|projection| projection.block(layout.block_index))?;
+                let target_kind = match block.kind {
+                    RichBlockKind::FencedCode => crate::scrolling::RichScrollTargetKind::FencedCode,
+                    RichBlockKind::Table => crate::scrolling::RichScrollTargetKind::Table,
+                    _ => crate::scrolling::RichScrollTargetKind::Other,
+                };
+                let node_id = if matches!(
+                    target_kind,
+                    crate::scrolling::RichScrollTargetKind::FencedCode
+                        | crate::scrolling::RichScrollTargetKind::Table
+                ) {
+                    block.node_id
+                } else {
+                    None
+                };
+                let viewport_width = self
+                    .state
+                    .viewport_bounds
+                    .map_or(Pixels::ZERO, |bounds| bounds.size.width.max(px(1.0)));
+                let (widest, available, current) =
+                    node_id.map_or((Pixels::ZERO, viewport_width, Pixels::ZERO), |node_id| {
+                        if matches!(block.kind, RichBlockKind::Table) {
+                            (
+                                self.state.presentation_horizontal_extent_for(node_id),
+                                viewport_width,
+                                self.state.horizontal_scroll_for(node_id),
+                            )
+                        } else {
+                            (
+                                layout
+                                    .lines
+                                    .iter()
+                                    .map(|line| line.shaped.width())
+                                    .fold(Pixels::ZERO, Pixels::max),
+                                (viewport_width - crate::selection_geometry::TEXT_INSET_X * 2.0)
+                                    .max(px(1.0)),
+                                self.state.horizontal_scroll_for(node_id),
+                            )
+                        }
+                    });
+                Some((
+                    target_kind,
+                    node_id,
+                    (widest - available).max(Pixels::ZERO),
+                    current,
+                ))
             });
-            let widest = if matches!(block.kind, RichBlockKind::Table) {
-                self.state.presentation_horizontal_extent_for(node_id)
-            } else {
-                layout
-                    .lines
-                    .iter()
-                    .map(|line| line.shaped.width())
-                    .fold(Pixels::ZERO, Pixels::max)
-            };
-            let maximum = (widest - content_width).max(Pixels::ZERO);
-            let current = self.state.horizontal_scroll_for(node_id);
-            let requested = (current - horizontal_delta).max(Pixels::ZERO).min(maximum);
-            if self.state.set_horizontal_scroll(node_id, requested) {
-                self.state.layouts.clear();
-                self.state.caret_bounds = None;
-                cx.notify();
-            }
-            return;
-        }
         let viewport_height = self
             .state
             .viewport_bounds
             .map_or(0.0, |bounds| f32::from(bounds.size.height));
-        let maximum = (self.state.block_viewport.total_height() - viewport_height).max(0.0);
-        let requested = f32::from(self.state.scroll_y) - f32::from(delta.y);
-        if !requested.is_finite() {
-            self.state
-                .record_error("rich editor scroll", "non-finite scroll delta");
+        let vertical_maximum =
+            (self.state.block_viewport.total_height() - viewport_height).max(0.0);
+        let vertical_before = f32::from(self.state.scroll_y);
+        let (block_kind, node_id, horizontal_maximum, horizontal_current) = hovered.map_or(
+            (
+                crate::scrolling::RichScrollTargetKind::None,
+                None,
+                Pixels::ZERO,
+                Pixels::ZERO,
+            ),
+            |(kind, node_id, maximum, current)| (kind, node_id, maximum, current),
+        );
+        let plan = match crate::scrolling::plan_scroll_event(crate::scrolling::RichScrollInput {
+            delta_x: f32::from(delta.x),
+            delta_y: f32::from(delta.y),
+            shift: event.modifiers.shift,
+            horizontal_current: f32::from(horizontal_current),
+            horizontal_maximum: f32::from(horizontal_maximum),
+            vertical_current: vertical_before,
+            vertical_maximum,
+        }) {
+            Ok(plan) => plan,
+            Err(error) => {
+                self.state.record_error("rich editor scroll", error);
+                cx.notify();
+                return;
+            }
+        };
+        self.state.last_scroll_diagnostic = Some(crate::scrolling::RichScrollDiagnostic {
+            delta_x: f32::from(delta.x),
+            delta_y: f32::from(delta.y),
+            shift: event.modifiers.shift,
+            block_kind,
+            horizontal_maximum: f32::from(horizontal_maximum),
+            horizontal_current: f32::from(horizontal_current),
+            horizontal_requested: plan.horizontal_requested,
+            chosen_axis: plan.chosen_axis,
+            vertical_before,
+            vertical_after: plan.vertical_requested,
+        });
+        if plan.chosen_axis == crate::scrolling::RichScrollAxis::Horizontal {
+            let Some(node_id) = node_id else {
+                self.state.record_error(
+                    "rich editor scroll",
+                    "horizontal plan has no Code/Table owner",
+                );
+                cx.notify();
+                return;
+            };
+            if !self
+                .state
+                .set_horizontal_scroll(node_id, px(plan.horizontal_requested))
+            {
+                self.state.record_error(
+                    "rich editor scroll",
+                    "horizontal plan did not change the declared offset",
+                );
+                cx.notify();
+                return;
+            }
+            self.state.layouts.clear();
+            self.state.caret_bounds = None;
             cx.notify();
             return;
         }
-        let clamped = requested.clamp(0.0, maximum);
-        if clamped != f32::from(self.state.scroll_y) {
-            self.state.scroll_y = px(clamped);
+        if plan.chosen_axis == crate::scrolling::RichScrollAxis::None {
+            return;
+        }
+        if plan.vertical_requested != vertical_before {
+            self.state.scroll_y = px(plan.vertical_requested);
             self.state.layouts.clear();
             self.state.caret_bounds = None;
             cx.emit(RichEditorEvent::ScrollPositionChanged);

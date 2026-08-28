@@ -232,6 +232,20 @@ These 18 checks are the V1E acceptance subset. They do not change the numbered
 Only after all 18 pass may the result be recorded as
 `Focused Syntax Reveal = Passed`.
 
+### Step 16C-V1F overflow scrolling check
+
+These checks remain **Pending** for the combined `editor-scale-scroll`
+candidate:
+
+1. Keep the pointer over a Code Block and scroll vertically without a pause.
+2. Keep the pointer over a Table and scroll vertically without a pause.
+3. Scroll a long Code line and a wide Table horizontally.
+4. Use Shift + Wheel for horizontal movement.
+5. At either horizontal boundary, a gesture with a vertical component resumes
+   document scrolling immediately.
+
+No result may be promoted from automated evidence alone.
+
 ## Save and safety
 
 | ID | Check | Status | Notes |

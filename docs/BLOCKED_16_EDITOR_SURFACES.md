@@ -269,3 +269,22 @@ reveal policies. It adds no second document, block string, synchronous parse,
 AST serialization, or Rich-to-SourceEditor dependency. Stale parse and unsafe
 structure decisions remain explicit; tables, raw/front matter, diagrams, and
 oversized blocks still request Split.
+
+## V1F Code/Table wheel dead-zone root cause and correction
+
+The Rich wheel handler formerly selected horizontal whenever `delta.x` was
+nonzero. Once a Code/Table block was found, it returned regardless of real
+overflow or offset movement. Normal trackpad x noise could therefore prevent a
+y-dominant event from reaching document scrolling.
+
+V1F establishes a pure 1.25 axis-dominance rule gated by real overflow and
+separates intent from consumption. Horizontal returns only after the block
+offset changes. No-overflow, clamped-boundary, and unchanged-offset mixed
+events fall through to vertical; pure horizontal boundary input remains a
+no-op. Code and Table retain their real horizontal lanes and no nested vertical
+surface or animation is added.
+
+The last bounded diagnostic records deltas, Shift, target kind, horizontal
+geometry, chosen axis, and vertical before/after without retaining document
+text. Actual GPUI tests cover 100 continuous Code events and independent wide
+Table vertical/horizontal routing.

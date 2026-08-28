@@ -154,6 +154,8 @@ pub struct RichEditorState {
     pub reveal_span: Option<SourceSpan>,
     /// Most recent recoverable error with operation context.
     pub last_error: Option<String>,
+    /// Most recent wheel/trackpad routing decision. Geometry only; no text.
+    pub last_scroll_diagnostic: Option<crate::scrolling::RichScrollDiagnostic>,
 }
 
 impl RichEditorState {
@@ -178,6 +180,7 @@ impl RichEditorState {
             layout_revision: DocumentRevision::INITIAL,
             reveal_span: None,
             last_error: None,
+            last_scroll_diagnostic: None,
         }
     }
 
