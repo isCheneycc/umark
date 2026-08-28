@@ -14415,6 +14415,7 @@ impl UmarkRoot {
         &mut self,
         status: OutlineSidebarStatus,
         palette: &ShellPalette,
+        typography: &ShellTypography,
         cx: &mut Context<Self>,
     ) -> Option<gpui::AnyElement> {
         let count = self.outline_row_count(cx);
@@ -14438,6 +14439,7 @@ impl UmarkRoot {
             });
         }
         let row_palette = *palette;
+        let row_typography = typography.clone();
         Some(
             uniform_list(
                 "outline-virtual-list",
@@ -14454,6 +14456,7 @@ impl UmarkRoot {
                                 row.level,
                                 active,
                                 &row_palette,
+                                &row_typography,
                                 Rc::new(move |window, cx| {
                                     if let Some(shell) = weak.upgrade() {
                                         shell.update(cx, |this, cx| {
@@ -15597,7 +15600,8 @@ impl Render for UmarkRoot {
         let surface = self.render_surface(&palette, animated_center_width, cx);
         let workspace_tree = self.render_workspace_tree(&palette, cx);
         let outline_status = self.outline_status(cx);
-        let outline_content = self.render_outline_content(outline_status, &palette, cx);
+        let outline_content =
+            self.render_outline_content(outline_status, &palette, &typography, cx);
         let rich_link_overlay = self.render_rich_link_overlay(&palette, cx);
         let visible_error = self
             .workspace_root_request_error
@@ -15701,6 +15705,7 @@ impl Render for UmarkRoot {
                     .children(left_is_transitioning.then(|| {
                         let sidebar = render_workspace_file_sidebar(
                             &palette,
+                            &typography,
                             root_name,
                             workspace_tree,
                             WorkspaceSidebarHandlers {
@@ -15762,6 +15767,7 @@ impl Render for UmarkRoot {
                     .children(right_is_transitioning.then(|| {
                         let sidebar = render_workspace_outline_sidebar(
                             &palette,
+                            &typography,
                             outline_status,
                             outline_content,
                         );

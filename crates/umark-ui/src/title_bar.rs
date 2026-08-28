@@ -268,6 +268,13 @@ mod tests {
         safe_title_bar_column_width, safe_title_bar_divider_opacity, umark_title_bar_window_options,
     };
 
+    use super::TITLE_BAR_HEIGHT;
+    use crate::icons::UMARK_ICON_METRICS;
+
+    fn centered_vertical_inset(container_height: f32, content_height: f32) -> f32 {
+        (container_height - content_height) / 2.0
+    }
+
     #[test]
     fn title_bar_matches_the_sidebar_and_mode_only_wireframe() {
         let source = include_str!("title_bar.rs");
@@ -321,6 +328,14 @@ mod tests {
             .find("Button::new(\"title-toggle-outline\")")
             .unwrap_or_else(|| panic!("Outline toggle must be rendered"));
         assert!(mode_index < outline_index);
+    }
+
+    #[test]
+    fn enlarged_product_icons_fit_the_existing_title_bar() {
+        let vertical_inset =
+            centered_vertical_inset(TITLE_BAR_HEIGHT, UMARK_ICON_METRICS.title_bar);
+        assert!(vertical_inset >= 8.0);
+        assert_eq!(TITLE_BAR_HEIGHT, 42.0);
     }
 
     #[test]

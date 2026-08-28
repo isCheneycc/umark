@@ -76,6 +76,13 @@ Validation requires: all `f32` values finite; font sizes ≥ 4.0 pt; line height
 ≥ font size; H1–H6 sizes non-increasing; spacing/indent/padding ≥ 0; and
 `tab_width` in `1..=16`.
 
+Step 16C-V2A raises the formal default scale to Chrome 14-point primary and
+12-point secondary roles, Source 14/22 with 12/22 line numbers, Markdown body
+16/26, and a 30/38 through 16/24 H1–H6 scale. Code and Table use 14/22; Quote
+uses 16/26. Both built-ins intentionally share identical geometry. Existing
+spacing, indentation, and padding values remain unchanged. The complete
+before/after table is `docs/VISUAL_SCALE.md`.
+
 ## Built-in themes
 
 - **Umark Light** (`umark.light`): restrained monochrome light theme, blue
@@ -109,7 +116,7 @@ Registry-level id uniqueness is a registry test (`builtin_theme_ids_are_unique`)
 
 ## Test coverage
 
-32 unit tests plus one doc-test cover color hex/alpha/luminance/contrast,
+34 unit tests plus one doc-test cover color hex/alpha/luminance/contrast,
 both built-in validations, id lookup and uniqueness, heading scale, syntax and
 Quick Look token completeness/opaqueness, `Send + Sync` (including a
 cross-thread move), clone independence, typography failure modes, and weight

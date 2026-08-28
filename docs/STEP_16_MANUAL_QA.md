@@ -246,6 +246,32 @@ candidate:
 
 No result may be promoted from automated evidence alone.
 
+### Step 16C-V2A visual scale check
+
+These 18 checks remain **Pending** for the exact `editor-scale-scroll`
+candidate and do not change the numbered 150-item release matrix:
+
+1. Code Block vertical scrolling is continuous.
+2. Table vertical scrolling is continuous.
+3. A long Code line scrolls horizontally.
+4. Shift + Wheel scrolls overflowing Code/Table horizontally.
+5. Horizontal boundary fallback resumes vertical scrolling immediately.
+6. Markdown body text is visibly larger and readable.
+7. Source Editor text and 22-point line rhythm are visibly larger.
+8. Sidebar, title-bar, and mode-control typography is larger.
+9. Title-bar and primary-toolbar icons render at 18 × 18.
+10. Enlarged icons are centered, unclipped, and do not move traffic lights.
+11. H1–H6 retain a natural hierarchy.
+12. Fenced and inline Code remain readable.
+13. Focused Syntax activation/restoration does not change block typography.
+14. Umark Light renders normally.
+15. Catppuccin Macchiato renders normally.
+16. A narrow window has no control or sidebar overlap.
+17. Chinese IME candidate placement remains correct.
+18. Scrolling and input show no obvious regression.
+
+Only the user may promote this set to Passed.
+
 ## Save and safety
 
 | ID | Check | Status | Notes |

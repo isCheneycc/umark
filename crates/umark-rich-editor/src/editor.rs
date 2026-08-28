@@ -6481,7 +6481,10 @@ pub(crate) fn soft_wrap_slices_from_boundaries(
     slices
 }
 
-fn metrics_for_block(theme: &UmarkTheme, kind: RichBlockKind) -> &umark_theme::TextMetrics {
+pub(crate) fn metrics_for_block(
+    theme: &UmarkTheme,
+    kind: RichBlockKind,
+) -> &umark_theme::TextMetrics {
     let markdown = &theme.typography.markdown;
     match kind {
         RichBlockKind::Heading(umark_render_model::HeadingLevel::H1) => &markdown.heading_1,

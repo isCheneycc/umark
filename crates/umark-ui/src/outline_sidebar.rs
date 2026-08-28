@@ -8,7 +8,12 @@ use gpui::{
 };
 use gpui_component::v_flex;
 
-use crate::{empty_state::render_panel_empty_state, theme_adapter::ShellPalette};
+use crate::{
+    empty_state::render_panel_empty_state,
+    theme_adapter::{ShellPalette, ShellTypography},
+};
+
+const OUTLINE_ROW_HEIGHT: f32 = 30.0;
 
 /// Keyboard- and pointer-neutral activation callback for one Outline row.
 pub type OutlineRowHandler = Rc<dyn Fn(&mut Window, &mut App)>;
@@ -36,6 +41,7 @@ pub enum OutlineSidebarStatus {
 #[must_use]
 pub fn render_workspace_outline_sidebar(
     palette: &ShellPalette,
+    typography: &ShellTypography,
     status: OutlineSidebarStatus,
     content: Option<AnyElement>,
 ) -> AnyElement {
@@ -43,6 +49,10 @@ pub fn render_workspace_outline_sidebar(
         .size_full()
         .min_h_0()
         .bg(palette.sidebar_background)
+        .font_family(typography.sidebar.font_family.clone())
+        .text_size(typography.sidebar.font_size)
+        .font_weight(typography.sidebar.font_weight)
+        .line_height(typography.sidebar.line_height)
         .text_color(palette.text_primary);
 
     match (status, content) {
@@ -111,6 +121,7 @@ pub fn render_outline_row(
     level: u8,
     active: bool,
     palette: &ShellPalette,
+    typography: &ShellTypography,
     on_activate: OutlineRowHandler,
 ) -> AnyElement {
     let indent = 8.0 + f32::from(level.saturating_sub(1)) * 12.0;
@@ -123,7 +134,7 @@ pub fn render_outline_row(
         .aria_label(aria_label)
         .focusable()
         .tab_stop(true)
-        .h(px(30.0))
+        .h(px(OUTLINE_ROW_HEIGHT))
         .w_full()
         .flex()
         .items_center()
@@ -136,6 +147,10 @@ pub fn render_outline_row(
             palette.sidebar_background
         })
         .text_color(palette.text_primary)
+        .font_family(typography.sidebar.font_family.clone())
+        .text_size(typography.sidebar.font_size)
+        .font_weight(typography.sidebar.font_weight)
+        .line_height(typography.sidebar.line_height)
         .tooltip(move |window, cx| {
             gpui_component::tooltip::Tooltip::new(tooltip.clone()).build(window, cx)
         })
@@ -146,7 +161,7 @@ pub fn render_outline_row(
                 cx.stop_propagation();
             }
         })
-        .child(div().min_w_0().flex_1().truncate().text_xs().child(title))
+        .child(div().min_w_0().flex_1().truncate().child(title))
         .into_any_element()
 }
 
@@ -166,7 +181,7 @@ fn status_strip(label: &'static str, palette: &ShellPalette) -> AnyElement {
 
 #[cfg(test)]
 mod tests {
-    use super::OutlineSidebarStatus;
+    use super::{OUTLINE_ROW_HEIGHT, OutlineSidebarStatus};
 
     #[test]
     fn outline_states_distinguish_pending_and_error_last_good_content() {
@@ -187,5 +202,15 @@ mod tests {
         assert!(!source.contains(concat!(".h(px(36", ".0))")));
         assert!(!source.contains(concat!("collapse-outline-", "sidebar")));
         assert!(!source.contains("label(\"Hide\")"));
+    }
+
+    #[test]
+    fn outline_rows_fit_the_v2a_sidebar_typography() {
+        let line_height = umark_theme::umark_light()
+            .typography
+            .chrome
+            .sidebar
+            .line_height;
+        assert!(OUTLINE_ROW_HEIGHT >= line_height);
     }
 }

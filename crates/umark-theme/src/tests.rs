@@ -83,6 +83,127 @@ fn heading_scale_is_monotonic_in_both_builtins() {
 }
 
 #[test]
+fn v2a_default_typography_matches_the_product_scale() {
+    let theme = umark_light();
+    let chrome = &theme.typography.chrome;
+    assert_eq!(
+        (chrome.title_bar.size_points, chrome.title_bar.line_height),
+        (14.0, 20.0)
+    );
+    assert_eq!(
+        (chrome.sidebar.size_points, chrome.sidebar.line_height),
+        (14.0, 24.0)
+    );
+    assert_eq!(
+        (chrome.status_bar.size_points, chrome.status_bar.line_height),
+        (12.0, 18.0)
+    );
+    assert_eq!(
+        (chrome.control.size_points, chrome.control.line_height),
+        (14.0, 20.0)
+    );
+    assert_eq!(
+        (chrome.caption.size_points, chrome.caption.line_height),
+        (12.0, 18.0)
+    );
+    assert_eq!(chrome.title_bar.weight, TextWeight::Semibold);
+    assert_eq!(chrome.control.weight, TextWeight::Medium);
+
+    let editor = &theme.typography.editor;
+    assert_eq!(
+        (editor.text.size_points, editor.text.line_height),
+        (14.0, 22.0)
+    );
+    assert_eq!(
+        (
+            editor.line_number.size_points,
+            editor.line_number.line_height
+        ),
+        (12.0, 22.0)
+    );
+    assert_eq!(editor.tab_width, 4);
+    assert_eq!(editor.text.font, FontRole::SystemMonospace);
+
+    let markdown = &theme.typography.markdown;
+    assert_eq!(
+        (
+            markdown.paragraph.size_points,
+            markdown.paragraph.line_height
+        ),
+        (16.0, 26.0)
+    );
+    assert_eq!(
+        (
+            markdown.heading_1.size_points,
+            markdown.heading_1.line_height
+        ),
+        (30.0, 38.0)
+    );
+    assert_eq!(
+        (
+            markdown.heading_2.size_points,
+            markdown.heading_2.line_height
+        ),
+        (26.0, 34.0)
+    );
+    assert_eq!(
+        (
+            markdown.heading_3.size_points,
+            markdown.heading_3.line_height
+        ),
+        (22.0, 30.0)
+    );
+    assert_eq!(
+        (
+            markdown.heading_4.size_points,
+            markdown.heading_4.line_height
+        ),
+        (19.0, 28.0)
+    );
+    assert_eq!(
+        (
+            markdown.heading_5.size_points,
+            markdown.heading_5.line_height
+        ),
+        (17.0, 26.0)
+    );
+    assert_eq!(
+        (
+            markdown.heading_6.size_points,
+            markdown.heading_6.line_height
+        ),
+        (16.0, 24.0)
+    );
+    assert_eq!(
+        (
+            markdown.inline_code.size_points,
+            markdown.inline_code.line_height
+        ),
+        (14.0, 22.0)
+    );
+    assert_eq!(
+        (
+            markdown.code_block.size_points,
+            markdown.code_block.line_height
+        ),
+        (14.0, 22.0)
+    );
+    assert_eq!(
+        (markdown.table.size_points, markdown.table.line_height),
+        (14.0, 22.0)
+    );
+    assert_eq!(
+        (markdown.quote.size_points, markdown.quote.line_height),
+        (16.0, 26.0)
+    );
+}
+
+#[test]
+fn light_and_macchiato_share_identical_typography_metrics() {
+    assert_eq!(umark_light().typography, catppuccin_macchiato().typography);
+}
+
+#[test]
 fn syntax_tokens_are_present_and_opaque() {
     for theme in builtin_themes() {
         let count = theme.syntax.colors().count();

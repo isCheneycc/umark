@@ -105,6 +105,14 @@ The initial window remains 1120 × 760 logical pixels with a declared 840 ×
 | Central document area | 480 px preferred minimum |
 | Native traffic-light reserve | 80 px |
 
+Step 16C-V2A keeps this geometry while raising the shared Chrome primary scale
+to 14 points and the five current title-bar glyphs from 16 to 18 points. The
+42-point title bar still provides at least eight points of vertical breathing
+room per side, native traffic lights do not move, and button hit targets do not
+shrink. File and Outline rows consume the semantic 14/24 sidebar style and fit
+their existing 30-point rows. Icon canvases are centralized in
+`UmarkIconMetrics`; views do not carry a second title-bar size.
+
 A divider drag is clamped to 180–420 px and updates the width restored after a
 manual collapse. Narrow layout is derived without overwriting the user's
 manual choice: preserve center space, temporarily collapse the right outline

@@ -2,11 +2,30 @@
 
 ## Current milestone
 
-M0 — Step 16C-V1E Focused Syntax Reveal — **implementation and local automated
-verification complete; exact local candidate and 18-item user manual validation
-remain the completion boundary**
+M0 — Step 16C-V1F/V2A scroll arbitration and visual scale — **implementation
+and functional regression verification complete; one unrelated Markdown
+source-map performance gate remains explicitly open, and the exact local
+candidate plus 18-item user manual validation remain the completion boundary**
 
 ## Outcome
+
+> **Step 16C-V1F prevents horizontal Code/Table lanes from consuming dominant
+> vertical gestures or blocked mixed gestures. Step 16C-V2A establishes the
+> formal 14/22 Source, 16/26 Markdown body, 30/38–16/24 Heading, 14-point Chrome
+> primary, 12-point secondary, and 18-point title-bar icon defaults. Both
+> built-in themes share the same geometry. The 42-point title bar, native
+> traffic lights, responsive shell, spacing tokens, motion, Quick Look-specific
+> CSS, and dependencies remain unchanged. Exact automated evidence and the
+> local `editor-scale-scroll` candidate do not replace the required 18-item
+> user manual acceptance. The paired performance gate still reports the
+> unchanged Markdown source-map query path at +21.12%; this is not hidden or
+> rebaselined. No Hosted RC3, Tag, Release, or Step 16D is included.**
+
+The contracts and independent handoffs are recorded in
+`docs/RICH_EDITOR_SCROLLING.md`, `docs/VISUAL_SCALE.md`,
+`docs/STEP_16C_V1F_HANDOFF.md`, and `docs/STEP_16C_V2A_HANDOFF.md`.
+
+The V1E record below remains accepted history.
 
 > **Step 16C-V1E retires Edit mode's whole-block `FocusedSource` identity
 > replacement. The active Paragraph, Heading, ListItem, QuoteParagraph, or

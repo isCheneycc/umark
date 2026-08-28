@@ -90,6 +90,15 @@ fn heading_reveal_retains_heading_kind_and_styles() {
             .iter()
             .any(|run| run.kind == RichStyleKind::SyntaxMarker)
     );
+
+    let theme = umark_theme::umark_light();
+    let unfocused_metrics = crate::editor::metrics_for_block(&theme, before.kind).clone();
+    let focused_metrics = crate::editor::metrics_for_block(&theme, after.kind).clone();
+    assert_eq!(focused_metrics, unfocused_metrics);
+    assert_eq!(
+        (focused_metrics.size_points, focused_metrics.line_height),
+        (26.0, 34.0)
+    );
 }
 
 #[test]

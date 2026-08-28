@@ -12,7 +12,13 @@ use gpui_component::{
     v_flex,
 };
 
-use crate::{empty_state::render_panel_empty_state, theme_adapter::ShellPalette};
+use crate::{
+    empty_state::render_panel_empty_state,
+    theme_adapter::{ShellPalette, ShellTypography},
+};
+
+const FILE_SIDEBAR_HEADER_HEIGHT: f32 = 36.0;
+const FILE_SIDEBAR_ROOT_ROW_HEIGHT: f32 = 30.0;
 
 /// Shared file-sidebar click callback.
 pub type WorkspaceSidebarHandler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
@@ -28,14 +34,18 @@ pub struct WorkspaceSidebarHandlers {
 
 /// Renders the left file-sidebar placeholder.
 #[must_use]
-pub fn render_file_sidebar(palette: &ShellPalette) -> AnyElement {
+pub fn render_file_sidebar(palette: &ShellPalette, typography: &ShellTypography) -> AnyElement {
     v_flex()
         .size_full()
         .bg(palette.sidebar_background)
+        .font_family(typography.sidebar.font_family.clone())
+        .text_size(typography.sidebar.font_size)
+        .font_weight(typography.sidebar.font_weight)
+        .line_height(typography.sidebar.line_height)
         .text_color(palette.text_primary)
         .child(
             h_flex()
-                .h(px(36.0))
+                .h(px(FILE_SIDEBAR_HEADER_HEIGHT))
                 .w_full()
                 .items_center()
                 .justify_between()
@@ -69,6 +79,7 @@ pub fn render_file_sidebar(palette: &ShellPalette) -> AnyElement {
 #[must_use]
 pub fn render_workspace_file_sidebar(
     palette: &ShellPalette,
+    typography: &ShellTypography,
     root_name: Option<SharedString>,
     content: AnyElement,
     handlers: WorkspaceSidebarHandlers,
@@ -82,10 +93,14 @@ pub fn render_workspace_file_sidebar(
         .size_full()
         .min_h_0()
         .bg(palette.sidebar_background)
+        .font_family(typography.sidebar.font_family.clone())
+        .text_size(typography.sidebar.font_size)
+        .font_weight(typography.sidebar.font_weight)
+        .line_height(typography.sidebar.line_height)
         .text_color(palette.text_primary)
         .child(
             h_flex()
-                .h(px(36.0))
+                .h(px(FILE_SIDEBAR_HEADER_HEIGHT))
                 .w_full()
                 .flex_none()
                 .items_center()
@@ -98,7 +113,7 @@ pub fn render_workspace_file_sidebar(
         .child(
             div()
                 .id("workspace-root-header")
-                .h(px(30.0))
+                .h(px(FILE_SIDEBAR_ROOT_ROW_HEIGHT))
                 .w_full()
                 .flex_none()
                 .flex()
@@ -106,7 +121,6 @@ pub fn render_workspace_file_sidebar(
                 .px_3()
                 .border_b_1()
                 .border_color(palette.border_subtle)
-                .text_xs()
                 .font_semibold()
                 .text_color(palette.text_muted)
                 .overflow_hidden()
@@ -133,6 +147,8 @@ pub fn render_workspace_file_sidebar(
 
 #[cfg(test)]
 mod tests {
+    use super::{FILE_SIDEBAR_HEADER_HEIGHT, FILE_SIDEBAR_ROOT_ROW_HEIGHT};
+
     #[test]
     fn sidebar_header_avoids_duplicate_open_and_collapse_actions() {
         let source = include_str!("file_sidebar.rs");
@@ -140,5 +156,16 @@ mod tests {
         assert!(!source.contains(concat!("collapse-file-", "sidebar")));
         assert!(!source.contains("label(\"Open\")"));
         assert!(!source.contains("label(\"Hide\")"));
+    }
+
+    #[test]
+    fn sidebar_rows_fit_the_v2a_typography() {
+        let line_height = umark_theme::umark_light()
+            .typography
+            .chrome
+            .sidebar
+            .line_height;
+        assert!(FILE_SIDEBAR_HEADER_HEIGHT >= line_height);
+        assert!(FILE_SIDEBAR_ROOT_ROW_HEIGHT >= line_height);
     }
 }

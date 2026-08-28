@@ -192,7 +192,7 @@ mod tests {
             content_start_utf8: content_start,
             content_end_utf8: content_end,
             origin: point(px(0.), px(origin_y)),
-            line_height: px(20.),
+            line_height: px(22.),
             // The default shaped line reports zero-width positions; these
             // helpers only consume the stored frame fields.
             shaped: gpui::ShapedLine::default(),
@@ -229,9 +229,16 @@ mod tests {
 
     #[test]
     fn line_origins_follow_scroll() {
-        let top = line_origin_y(px(8.), px(20.), 0, px(0.));
-        let scrolled = line_origin_y(px(8.), px(20.), 14, px(100.));
+        let top = line_origin_y(px(8.), px(22.), 0, px(0.));
+        let scrolled = line_origin_y(px(8.), px(22.), 14, px(100.));
         assert_eq!(top, px(8.));
-        assert_eq!(scrolled, px(188.));
+        assert_eq!(scrolled, px(216.));
+    }
+
+    #[test]
+    fn ime_candidate_caret_uses_the_v2a_source_line_height() {
+        let line = laid_out(0, 0, 5, 12.0);
+        let bounds = some(super::caret_bounds(&[line], 0), "candidate caret");
+        assert_eq!(bounds.size.height, px(22.0));
     }
 }

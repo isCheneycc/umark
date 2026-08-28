@@ -333,35 +333,35 @@ fn validate_non_negative(value: f32, metric: &'static str) -> Result<(), ThemeVa
 
 /// Returns the shared default typography used by the built-in themes.
 ///
-/// The values target macOS at 1x: a 13 pt monospace editor with 20 pt lines,
-/// a 15 pt Markdown body, and a strictly decreasing heading scale.
+/// The values target macOS at 1x: a 14 pt monospace editor with 22 pt lines,
+/// a 16 pt Markdown body, and a strictly decreasing heading scale.
 #[must_use]
 pub fn default_typography() -> UmarkTypography {
     UmarkTypography {
         chrome: ChromeTypography {
-            title_bar: TextMetrics::system_ui(13.0, 18.0, TextWeight::Semibold),
-            sidebar: TextMetrics::system_ui(13.0, 22.0, TextWeight::Regular),
-            status_bar: TextMetrics::system_ui(11.0, 16.0, TextWeight::Regular),
-            control: TextMetrics::system_ui(13.0, 18.0, TextWeight::Medium),
-            caption: TextMetrics::system_ui(11.0, 15.0, TextWeight::Regular),
+            title_bar: TextMetrics::system_ui(14.0, 20.0, TextWeight::Semibold),
+            sidebar: TextMetrics::system_ui(14.0, 24.0, TextWeight::Regular),
+            status_bar: TextMetrics::system_ui(12.0, 18.0, TextWeight::Regular),
+            control: TextMetrics::system_ui(14.0, 20.0, TextWeight::Medium),
+            caption: TextMetrics::system_ui(12.0, 18.0, TextWeight::Regular),
         },
         editor: EditorTypography {
-            text: TextMetrics::system_monospace(13.0, 20.0, TextWeight::Regular),
-            line_number: TextMetrics::system_monospace(11.0, 20.0, TextWeight::Regular),
+            text: TextMetrics::system_monospace(14.0, 22.0, TextWeight::Regular),
+            line_number: TextMetrics::system_monospace(12.0, 22.0, TextWeight::Regular),
             tab_width: 4,
         },
         markdown: MarkdownTypography {
-            paragraph: TextMetrics::system_ui(15.0, 24.0, TextWeight::Regular),
-            heading_1: TextMetrics::system_ui(28.0, 36.0, TextWeight::Semibold),
-            heading_2: TextMetrics::system_ui(24.0, 32.0, TextWeight::Semibold),
-            heading_3: TextMetrics::system_ui(20.0, 28.0, TextWeight::Semibold),
-            heading_4: TextMetrics::system_ui(17.0, 26.0, TextWeight::Semibold),
-            heading_5: TextMetrics::system_ui(15.0, 24.0, TextWeight::Semibold),
-            heading_6: TextMetrics::system_ui(13.0, 22.0, TextWeight::Semibold),
-            inline_code: TextMetrics::system_monospace(13.0, 20.0, TextWeight::Regular),
-            code_block: TextMetrics::system_monospace(13.0, 20.0, TextWeight::Regular),
-            table: TextMetrics::system_ui(13.0, 20.0, TextWeight::Regular),
-            quote: TextMetrics::system_ui(14.0, 22.0, TextWeight::Regular),
+            paragraph: TextMetrics::system_ui(16.0, 26.0, TextWeight::Regular),
+            heading_1: TextMetrics::system_ui(30.0, 38.0, TextWeight::Semibold),
+            heading_2: TextMetrics::system_ui(26.0, 34.0, TextWeight::Semibold),
+            heading_3: TextMetrics::system_ui(22.0, 30.0, TextWeight::Semibold),
+            heading_4: TextMetrics::system_ui(19.0, 28.0, TextWeight::Semibold),
+            heading_5: TextMetrics::system_ui(17.0, 26.0, TextWeight::Semibold),
+            heading_6: TextMetrics::system_ui(16.0, 24.0, TextWeight::Semibold),
+            inline_code: TextMetrics::system_monospace(14.0, 22.0, TextWeight::Regular),
+            code_block: TextMetrics::system_monospace(14.0, 22.0, TextWeight::Regular),
+            table: TextMetrics::system_ui(14.0, 22.0, TextWeight::Regular),
+            quote: TextMetrics::system_ui(16.0, 26.0, TextWeight::Regular),
             paragraph_spacing: 12.0,
             heading_spacing_before: 24.0,
             heading_spacing_after: 8.0,
