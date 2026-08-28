@@ -6,9 +6,9 @@
 Automated = Passed
 Manual = Pending
 Manual QA total = 150
-Pending = 149
+Pending = 147
 Passed = 1
-Failed = 0
+Failed = 2
 Not Applicable = 0
 macOS 14 runtime = Blocked
 ```
@@ -169,9 +169,9 @@ environment remains Blocked.
 
 | ID | Check | Status | Notes |
 |---:|---|---|---|
-| 74 | Edit | Pending | |
+| 74 | Edit mode displays document content | Failed | Baseline `95655e4`: the Rich Editor surface was blank during manual QA. Fix candidate requires re-validation. |
 | 75 | Preview | Pending | |
-| 76 | Split | Pending | |
+| 76 | Split mode displays editable Source pane | Failed | Baseline `95655e4`: the Source toolbar rendered, but the Source Editor viewport was blank. Fix candidate requires re-validation. |
 | 77 | Split divider | Pending | |
 | 78 | Mode switching preserves Selection | Pending | |
 | 79 | Preview preserves Scroll | Pending | |

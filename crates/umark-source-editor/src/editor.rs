@@ -11,7 +11,7 @@
 use std::ops::Range;
 
 use gpui::{
-    App, Context, CursorStyle, Entity, FocusHandle, Focusable, MouseButton, Pixels, Render,
+    App, Bounds, Context, CursorStyle, Entity, FocusHandle, Focusable, MouseButton, Pixels, Render,
     ScrollWheelEvent, Styled as _, Subscription, Window, div, prelude::*,
 };
 
@@ -154,6 +154,14 @@ impl SourceEditor {
     #[must_use]
     pub fn document(&self) -> &Entity<DocumentBuffer> {
         &self.document
+    }
+
+    /// Last real GPUI viewport bounds observed by the custom editor element.
+    ///
+    /// This exposes geometry only; it never materializes or logs document text.
+    #[must_use]
+    pub const fn viewport_bounds(&self) -> Option<Bounds<Pixels>> {
+        self.state.viewport_bounds
     }
 
     /// Returns the identifier of the resolved semantic theme.

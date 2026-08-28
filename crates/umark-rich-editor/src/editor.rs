@@ -315,6 +315,20 @@ impl RichEditor {
         self.projection.as_ref()
     }
 
+    /// Last real GPUI viewport bounds observed by the custom editor element.
+    ///
+    /// This exposes geometry only; it never materializes or logs document text.
+    #[must_use]
+    pub const fn viewport_bounds(&self) -> Option<Bounds<Pixels>> {
+        self.state.viewport_bounds
+    }
+
+    /// Number of blocks mounted by the most recent viewport layout.
+    #[must_use]
+    pub fn mounted_block_count(&self) -> usize {
+        self.state.layouts.len()
+    }
+
     /// Installs a background parse only when it exactly matches the live
     /// committed revision. Stale results never overwrite a newer projection.
     pub fn set_parsed_document(
@@ -3845,6 +3859,10 @@ impl Render for RichEditor {
             .role(gpui::accesskit::Role::TextInput)
             .aria_label("Umark rich Markdown editor")
             .cursor(CursorStyle::IBeam)
+            .size_full()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))

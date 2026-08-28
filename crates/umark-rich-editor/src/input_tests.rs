@@ -121,6 +121,47 @@ fn projected_text(projection: &RichProjection, document: &DocumentBuffer) -> Str
     }
 }
 
+#[gpui::test]
+fn rich_editor_root_assigns_a_nonzero_custom_element_viewport(cx: &mut TestAppContext) {
+    let (editor, cx) = cx.add_window_view(|window, cx| {
+        let document = cx.new(|_| DocumentBuffer::from_text("# Visible rich block\n"));
+        let parsed = Arc::new(parse(document.read(cx)));
+        match crate::editor::RichEditor::new(
+            document,
+            parsed,
+            umark_theme::umark_light(),
+            window,
+            cx,
+        ) {
+            Ok(editor) => editor,
+            Err(error) => panic!("test rich editor: {error}"),
+        }
+    });
+
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+
+    let (viewport, projection_installed, revision, mounted_blocks) =
+        editor.read_with(cx, |editor, cx| {
+            (
+                editor.viewport_bounds(),
+                editor.projection().is_some(),
+                editor.document().read(cx).revision(),
+                editor.mounted_block_count(),
+            )
+        });
+    eprintln!(
+        "rich editor layout: viewport={viewport:?}; projection={projection_installed}; revision={revision:?}; mounted_blocks={mounted_blocks}"
+    );
+    let Some(viewport) = viewport else {
+        panic!("Rich custom element must be laid out");
+    };
+    assert!(projection_installed);
+    assert!(viewport.size.width > gpui::Pixels::ZERO);
+    assert!(viewport.size.height > gpui::Pixels::ZERO);
+    assert!(mounted_blocks > 0);
+}
+
 #[test]
 fn horizontal_navigation_stops_at_each_cross_segment_grapheme_edge() {
     let document = DocumentBuffer::from_text("a\nb");

@@ -6,12 +6,15 @@
 //! Persistence remains owned by the document session and shell, not by this
 //! renderer-only wrapper.
 
+use std::{cell::RefCell, rc::Rc};
+
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, AppContext as _, ClickEvent, Context, Entity, EventEmitter, Focusable as _,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render,
+    AnyElement, AppContext as _, Bounds, ClickEvent, Context, Entity, EventEmitter, Focusable as _,
+    InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render,
     StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px,
 };
+use gpui_base::ElementExt as _;
 use gpui_component::{
     ActiveTheme as _, StyledExt as _,
     button::Button,
@@ -37,10 +40,26 @@ const SOURCE_MODE_LABEL: &str = "SOURCE";
 const SOURCE_MODE_TOOLTIP: &str =
     "Source mode. Editing availability follows the document safety state.";
 
+/// Last concrete GPUI geometry observed for the Source surface.
+///
+/// The diagnostic intentionally carries no document text.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct DocumentSourceSurfaceLayoutDiagnostics {
+    /// Whole surface bounds.
+    pub root: Option<Bounds<Pixels>>,
+    /// Fixed find-toolbar bounds.
+    pub toolbar: Option<Bounds<Pixels>>,
+    /// Remaining-height editor lane bounds.
+    pub editor_lane: Option<Bounds<Pixels>>,
+    /// Explicit Source Editor container bounds.
+    pub editor_container: Option<Bounds<Pixels>>,
+}
+
 /// Source-mode wrapper around a formal Source Editor.
 pub struct DocumentSourceSurface {
     editor: Entity<umark_source_editor::SourceEditor>,
     find_input: Entity<InputState>,
+    layout_diagnostics: Rc<RefCell<DocumentSourceSurfaceLayoutDiagnostics>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -80,6 +99,9 @@ impl DocumentSourceSurface {
         Self {
             editor,
             find_input,
+            layout_diagnostics: Rc::new(RefCell::new(
+                DocumentSourceSurfaceLayoutDiagnostics::default(),
+            )),
             _subscriptions: subscriptions,
         }
     }
@@ -88,6 +110,12 @@ impl DocumentSourceSurface {
     #[must_use]
     pub const fn editor(&self) -> &Entity<umark_source_editor::SourceEditor> {
         &self.editor
+    }
+
+    /// Returns the last actual layout bounds without exposing document text.
+    #[must_use]
+    pub fn layout_diagnostics(&self) -> DocumentSourceSurfaceLayoutDiagnostics {
+        *self.layout_diagnostics.borrow()
     }
 
     /// Moves keyboard focus into the document editor.
@@ -122,11 +150,19 @@ impl Render for DocumentSourceSurface {
             Some(result) => format!("{} / {}", result.current_index() + 1, result.len()),
             None => String::from("Find"),
         };
+        let root_diagnostics = self.layout_diagnostics.clone();
+        let toolbar_diagnostics = self.layout_diagnostics.clone();
+        let lane_diagnostics = self.layout_diagnostics.clone();
+        let container_diagnostics = self.layout_diagnostics.clone();
 
         v_flex()
             .size_full()
+            .min_w_0()
             .min_h_0()
             .bg(cx.theme().background)
+            .on_prepaint(move |bounds, _, _| {
+                root_diagnostics.borrow_mut().root = Some(bounds);
+            })
             .child(
                 h_flex()
                     .h(px(40.0))
@@ -137,6 +173,9 @@ impl Render for DocumentSourceSurface {
                     .px_3()
                     .border_b_1()
                     .border_color(cx.theme().border)
+                    .on_prepaint(move |bounds, _, _| {
+                        toolbar_diagnostics.borrow_mut().toolbar = Some(bounds);
+                    })
                     .child(
                         div()
                             .id("source-mode-label")
@@ -192,8 +231,13 @@ impl Render for DocumentSourceSurface {
             )
             .child(
                 div()
-                    .size_full()
+                    .flex_1()
+                    .min_w_0()
                     .min_h_0()
+                    .overflow_hidden()
+                    .on_prepaint(move |bounds, _, _| {
+                        lane_diagnostics.borrow_mut().editor_lane = Some(bounds);
+                    })
                     .on_action(cx.listener(|_, _: &MenuPaste, _, cx| {
                         cx.emit(DocumentSourceSurfaceEvent::PasteRequested);
                     }))
@@ -202,9 +246,13 @@ impl Render for DocumentSourceSurface {
                         div()
                             .id("source-editor-container")
                             .key_context(umark_source_editor::KEY_CONTEXT)
+                            .size_full()
+                            .min_w_0()
                             .min_h_0()
-                            .flex_1()
                             .overflow_hidden()
+                            .on_prepaint(move |bounds, _, _| {
+                                container_diagnostics.borrow_mut().editor_container = Some(bounds);
+                            })
                             .track_focus(&self.editor.read(cx).focus_handle(cx))
                             .child(self.editor.clone())
                             .into_any_element(),
@@ -350,12 +398,68 @@ pub(crate) fn render_input_menu_adapter<T: 'static>(
 
 #[cfg(test)]
 mod tests {
-    use super::{SOURCE_MODE_LABEL, SOURCE_MODE_TOOLTIP};
+    use gpui::{AppContext as _, TestAppContext};
+    use umark_document::DocumentBuffer;
+
+    use super::{DocumentSourceSurface, SOURCE_MODE_LABEL, SOURCE_MODE_TOOLTIP};
 
     #[test]
     fn product_source_surface_label_is_honest_for_all_safety_modes() {
         assert_eq!(SOURCE_MODE_LABEL, "SOURCE");
         assert!(!SOURCE_MODE_LABEL.contains("EDITABLE"));
         assert!(SOURCE_MODE_TOOLTIP.contains("safety state"));
+    }
+
+    #[gpui::test]
+    fn source_surface_assigns_remaining_height_to_the_existing_editor(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::init(cx);
+        });
+        let (surface, cx) = cx.add_window_view(|window, cx| {
+            let document = cx.new(|_| DocumentBuffer::from_text("# Visible source\n"));
+            let editor = cx.new(|cx| {
+                umark_source_editor::SourceEditor::new(
+                    document,
+                    umark_theme::umark_light(),
+                    window,
+                    cx,
+                )
+            });
+            DocumentSourceSurface::new(editor, window, cx)
+        });
+
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        let (layout, editor_bounds) = surface.read_with(cx, |surface, cx| {
+            (
+                surface.layout_diagnostics(),
+                surface.editor().read(cx).viewport_bounds(),
+            )
+        });
+        eprintln!("source surface layout: {layout:?}; editor viewport: {editor_bounds:?}");
+
+        let Some(root) = layout.root else {
+            panic!("Source root must be laid out");
+        };
+        let Some(toolbar) = layout.toolbar else {
+            panic!("Source toolbar must be laid out");
+        };
+        let Some(lane) = layout.editor_lane else {
+            panic!("Source editor lane must be laid out");
+        };
+        let Some(container) = layout.editor_container else {
+            panic!("Source editor container must be laid out");
+        };
+        let Some(viewport) = editor_bounds else {
+            panic!("Source custom element must be laid out");
+        };
+        assert!((f32::from(toolbar.size.height) - 40.0).abs() <= 1.0);
+        assert!((f32::from(root.size.height - lane.size.height) - 40.0).abs() <= 1.0);
+        assert_eq!(container.size, lane.size);
+        assert_eq!(viewport.size, lane.size);
+        assert!(viewport.size.width > gpui::Pixels::ZERO);
+        assert!(viewport.size.height > gpui::Pixels::ZERO);
     }
 }

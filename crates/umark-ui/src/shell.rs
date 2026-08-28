@@ -5,6 +5,7 @@
 //! work is always moved to a background executor; the shell persists only
 //! content-free DTOs through the application boundary.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::ops::Range;
@@ -15,13 +16,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    App, AppContext as _, ClickEvent, Context, DefiniteLength, DragMoveEvent, Entity, EventEmitter,
-    ExternalPaths, Focusable as _, InteractiveElement as _, IntoElement, MouseButton,
-    ParentElement as _, PathPromptOptions, PromptLevel, Render, ScrollStrategy, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, UniformListScrollHandle,
-    Window, WindowAppearance, deferred, div, px, uniform_list,
+    App, AppContext as _, Bounds, ClickEvent, Context, DefiniteLength, DragMoveEvent, Entity,
+    EventEmitter, ExternalPaths, Focusable as _, InteractiveElement as _, IntoElement, MouseButton,
+    ParentElement as _, PathPromptOptions, Pixels, PromptLevel, Render, ScrollStrategy,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
+    UniformListScrollHandle, Window, WindowAppearance, deferred, div, px, uniform_list,
 };
-use gpui_base::{Transition, transition};
+use gpui_base::{ElementExt as _, Transition, transition};
 use gpui_component::{
     Root, StyledExt as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
@@ -1060,6 +1061,13 @@ impl SaveTargetRegistry {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct RichSurfaceLayoutDiagnostics {
+    session_id: Option<DocumentSessionId>,
+    menu_adapter: Option<Bounds<Pixels>>,
+    viewport_wrapper: Option<Bounds<Pixels>>,
+}
+
 /// Root view for the formal Umark window.
 pub struct UmarkRoot {
     state: AppShellState,
@@ -1087,6 +1095,7 @@ pub struct UmarkRoot {
     tabs: TabModel,
     sessions: HashMap<DocumentSessionId, UiDocumentSession>,
     source_surfaces: HashMap<DocumentSessionId, Entity<DocumentSourceSurface>>,
+    rich_surface_layout: Rc<RefCell<RichSurfaceLayoutDiagnostics>>,
     session_subscriptions: HashMap<DocumentSessionId, DocumentSessionSubscriptions>,
     scan_coordinator: Option<WorkspaceScanCoordinator>,
     load_coordinator: Option<DocumentLoadCoordinator>,
@@ -1297,6 +1306,7 @@ impl UmarkRoot {
             tabs: TabModel::new(),
             sessions: HashMap::new(),
             source_surfaces: HashMap::new(),
+            rich_surface_layout: Rc::new(RefCell::new(RichSurfaceLayoutDiagnostics::default())),
             session_subscriptions: HashMap::new(),
             scan_coordinator,
             load_coordinator,
@@ -14625,10 +14635,23 @@ impl UmarkRoot {
         let find_focus = focus.clone();
         let find_next_focus = focus.clone();
         let find_previous_focus = focus;
+        let adapter_layout_diagnostics = self.rich_surface_layout.clone();
         div()
             .size_full()
             .min_w_0()
             .min_h_0()
+            .when_some(product_session, |adapter, session_id| {
+                adapter.on_prepaint(move |bounds, _, _| {
+                    let mut diagnostics = adapter_layout_diagnostics.borrow_mut();
+                    if diagnostics.session_id != Some(session_id) {
+                        *diagnostics = RichSurfaceLayoutDiagnostics {
+                            session_id: Some(session_id),
+                            ..RichSurfaceLayoutDiagnostics::default()
+                        };
+                    }
+                    diagnostics.menu_adapter = Some(bounds);
+                })
+            })
             .on_action(cx.listener(move |_, _: &MenuCopy, window, cx| {
                 if copy_focus.is_focused(window) {
                     copy_focus.dispatch_action(&RichCopy, window, cx);
@@ -14803,12 +14826,29 @@ impl UmarkRoot {
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         match &session.load_state {
-            DocumentLoadState::Ready { session, .. } => self.render_rich_menu_adapter(
-                session.rich_editor().clone(),
-                session.rich_editor().clone().into_any_element(),
-                Some(session_id),
-                cx,
-            ),
+            DocumentLoadState::Ready { session, .. } => {
+                let editor = session.rich_editor().clone();
+                let viewport_layout_diagnostics = self.rich_surface_layout.clone();
+                let viewport = div()
+                    .id(("rich-editor-viewport", session_id.get()))
+                    .size_full()
+                    .min_w_0()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .on_prepaint(move |bounds, _, _| {
+                        let mut diagnostics = viewport_layout_diagnostics.borrow_mut();
+                        if diagnostics.session_id != Some(session_id) {
+                            *diagnostics = RichSurfaceLayoutDiagnostics {
+                                session_id: Some(session_id),
+                                ..RichSurfaceLayoutDiagnostics::default()
+                            };
+                        }
+                        diagnostics.viewport_wrapper = Some(bounds);
+                    })
+                    .child(editor.clone())
+                    .into_any_element();
+                self.render_rich_menu_adapter(editor, viewport, Some(session_id), cx)
+            }
             DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => div()
                 .size_full()
                 .flex()
@@ -17024,6 +17064,383 @@ mod tests {
         assert!(!preview_surface.contains(".h(px(36.0))"));
         assert!(preview_surface.contains("Latest parse failed · showing last good preview"));
         assert!(preview_surface.contains("retry-preview-analysis"));
+    }
+
+    #[gpui::test]
+    fn ready_edit_surface_mounts_the_existing_rich_editor_with_nonzero_bounds(
+        cx: &mut TestAppContext,
+    ) {
+        let scratch = scratch_directory("rich-surface-layout");
+        std::fs::create_dir_all(&scratch)
+            .unwrap_or_else(|error| panic!("failed to create Rich layout fixture: {error}"));
+        let path = scratch.join("visible.md");
+        std::fs::write(&path, b"# Visible rich block\n\nParagraph\n")
+            .unwrap_or_else(|error| panic!("failed to write Rich layout fixture: {error}"));
+        let canonical = std::fs::canonicalize(&path)
+            .unwrap_or_else(|error| panic!("failed to canonicalize Rich layout fixture: {error}"));
+        let loaded = load_utf8_file_blocking(&canonical)
+            .unwrap_or_else(|error| panic!("failed to load Rich layout fixture: {error}"));
+        let path_for_window = path.clone();
+        let canonical_for_window = canonical.clone();
+
+        let (root, cx) = cx.add_window_view(move |window, cx| {
+            let mut root = UmarkRoot::new(window, cx);
+            let id = install_ready_test_document(
+                &mut root,
+                path_for_window,
+                canonical_for_window,
+                loaded,
+                false,
+                window,
+                cx,
+            );
+            let (document, source, rich) = root
+                .sessions
+                .get(&id)
+                .and_then(|session| match &session.load_state {
+                    DocumentLoadState::Ready { session, .. } => Some((
+                        session.document().clone(),
+                        session.source_editor().clone(),
+                        session.rich_editor().clone(),
+                    )),
+                    DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+                })
+                .unwrap_or_else(|| panic!("Rich layout Ready entities missing"));
+            let source_surface =
+                cx.new(|cx| DocumentSourceSurface::new(source.clone(), window, cx));
+            root.source_surfaces.insert(id, source_surface.clone());
+            root.session_subscriptions.insert(
+                id,
+                DocumentSessionSubscriptions {
+                    _source: cx.subscribe_in(
+                        &source,
+                        window,
+                        move |this,
+                              _,
+                              event: &umark_source_editor::SourceEditorEvent,
+                              window,
+                              cx| {
+                            this.handle_document_source_event(id, *event, window, cx);
+                        },
+                    ),
+                    _source_surface: cx.subscribe_in(
+                        &source_surface,
+                        window,
+                        move |this, _, event: &DocumentSourceSurfaceEvent, window, cx| match event {
+                            DocumentSourceSurfaceEvent::PasteRequested => {
+                                this.paste_images_or_dispatch_source(id, window, cx);
+                            }
+                        },
+                    ),
+                    _rich: cx.subscribe_in(
+                        &rich,
+                        window,
+                        move |this, _, event: &RichEditorEvent, window, cx| {
+                            this.handle_document_rich_event(id, event.clone(), window, cx);
+                        },
+                    ),
+                    preview: None,
+                },
+            );
+            let snapshot = document
+                .read(cx)
+                .committed_snapshot()
+                .unwrap_or_else(|error| panic!("Rich layout snapshot failed: {error}"));
+            let completion = root
+                .sessions
+                .get_mut(&id)
+                .unwrap_or_else(|| panic!("Rich layout analysis session missing"))
+                .analysis_mut()
+                .prepare_default(snapshot)
+                .unwrap_or_else(|error| panic!("Rich layout parse preparation failed: {error}"))
+                .into_job()
+                .unwrap_or_else(|| panic!("Rich layout parse unexpectedly coalesced"))
+                .run();
+            assert_eq!(
+                root.sessions
+                    .get_mut(&id)
+                    .unwrap_or_else(|| panic!("Rich layout analysis session disappeared"))
+                    .analysis_mut()
+                    .accept_classified(completion),
+                AnalysisCompletionAcceptance::Accepted
+            );
+            root.project_accepted_document_analysis(id, cx);
+            root.enable_safe_termination_editing(cx)
+                .unwrap_or_else(|error| panic!("failed to enable editor surface fixture: {error}"));
+            root.show_product_surface();
+            root.sessions
+                .get_mut(&id)
+                .unwrap_or_else(|| panic!("Rich layout session missing"))
+                .set_view_mode(DocumentViewMode::Edit);
+            root
+        });
+
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        let diagnostics = root.read_with(cx, |root, cx| {
+            let id = root
+                .tabs
+                .active()
+                .unwrap_or_else(|| panic!("Rich layout active tab missing"));
+            let ready = root
+                .sessions
+                .get(&id)
+                .and_then(|session| match &session.load_state {
+                    DocumentLoadState::Ready { session, .. } => Some(session),
+                    DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+                })
+                .unwrap_or_else(|| panic!("Rich layout Ready session missing"));
+            let editor = ready.rich_editor().read(cx);
+            (
+                ready.document().read(cx).len_bytes(),
+                ready.document().read(cx).revision(),
+                editor.parsed_document().map(|parsed| parsed.revision),
+                editor.projection().is_some(),
+                editor.viewport_bounds(),
+                editor.mounted_block_count(),
+                ready.rich_editor().entity_id(),
+                *root.rich_surface_layout.borrow(),
+            )
+        });
+        eprintln!("product Rich surface diagnostics: {diagnostics:?}");
+
+        assert!(diagnostics.0 > 0);
+        assert_eq!(diagnostics.2, Some(diagnostics.1));
+        assert!(diagnostics.3);
+        let Some(viewport) = diagnostics.4 else {
+            panic!("product Rich custom element must be laid out");
+        };
+        assert!(viewport.size.width > gpui::Pixels::ZERO);
+        assert!(viewport.size.height > gpui::Pixels::ZERO);
+        assert!(diagnostics.5 > 0);
+        assert_eq!(
+            diagnostics.7.session_id,
+            root.read_with(cx, |root, _| root.tabs.active())
+        );
+        assert!(
+            diagnostics
+                .7
+                .menu_adapter
+                .is_some_and(|bounds| bounds.size.height > gpui::Pixels::ZERO)
+        );
+        assert!(
+            diagnostics
+                .7
+                .viewport_wrapper
+                .is_some_and(|bounds| bounds.size.height > gpui::Pixels::ZERO)
+        );
+
+        let identities_before = root.read_with(cx, |root, _| {
+            let id = root
+                .tabs
+                .active()
+                .unwrap_or_else(|| panic!("Split layout active tab missing"));
+            let ready = root
+                .sessions
+                .get(&id)
+                .and_then(|session| match &session.load_state {
+                    DocumentLoadState::Ready { session, .. } => Some(session),
+                    DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+                })
+                .unwrap_or_else(|| panic!("Split layout Ready session missing"));
+            (
+                ready.document().entity_id(),
+                ready.source_editor().entity_id(),
+                ready.rich_editor().entity_id(),
+                ready.preview().entity_id(),
+            )
+        });
+        root.update(cx, |root, cx| {
+            let id = root
+                .tabs
+                .active()
+                .unwrap_or_else(|| panic!("Split layout active tab missing"));
+            let session = root
+                .sessions
+                .get_mut(&id)
+                .unwrap_or_else(|| panic!("Split layout session missing"));
+            session.set_view_mode(DocumentViewMode::Split);
+            assert!(session.set_split_ratio(0.7));
+            cx.notify();
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        let split_before_resize = root.read_with(cx, |root, cx| {
+            let id = root
+                .tabs
+                .active()
+                .unwrap_or_else(|| panic!("Split layout active tab missing"));
+            let ready = root
+                .sessions
+                .get(&id)
+                .and_then(|session| match &session.load_state {
+                    DocumentLoadState::Ready { session, .. } => Some(session),
+                    DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+                })
+                .unwrap_or_else(|| panic!("Split layout Ready session missing"));
+            let source_surface = root
+                .source_surfaces
+                .get(&id)
+                .unwrap_or_else(|| panic!("Split Source surface missing"));
+            (
+                source_surface.read(cx).layout_diagnostics(),
+                ready.source_editor().read(cx).viewport_bounds(),
+                ready.preview().read(cx).viewport(),
+                (
+                    ready.document().entity_id(),
+                    ready.source_editor().entity_id(),
+                    ready.rich_editor().entity_id(),
+                    ready.preview().entity_id(),
+                ),
+            )
+        });
+        eprintln!("product Split surface diagnostics: {split_before_resize:?}");
+        let Some(source_viewport) = split_before_resize.1 else {
+            panic!("Split Source viewport must be laid out");
+        };
+        assert!(source_viewport.size.width > gpui::Pixels::ZERO);
+        assert!(source_viewport.size.height > gpui::Pixels::ZERO);
+        assert!(split_before_resize.2.width > 0.0);
+        assert!(split_before_resize.2.height > 0.0);
+        assert_eq!(split_before_resize.3, identities_before);
+
+        root.update(cx, |root, cx| {
+            let id = root
+                .tabs
+                .active()
+                .unwrap_or_else(|| panic!("Split resize active tab missing"));
+            assert!(
+                root.sessions
+                    .get_mut(&id)
+                    .unwrap_or_else(|| panic!("Split resize session missing"))
+                    .set_split_ratio(0.3)
+            );
+            cx.notify();
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        root.read_with(cx, |root, cx| {
+            let id = root
+                .tabs
+                .active()
+                .unwrap_or_else(|| panic!("Split resize active tab missing"));
+            let ready = root
+                .sessions
+                .get(&id)
+                .and_then(|session| match &session.load_state {
+                    DocumentLoadState::Ready { session, .. } => Some(session),
+                    DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+                })
+                .unwrap_or_else(|| panic!("Split resize Ready session missing"));
+            let source_bounds = ready
+                .source_editor()
+                .read(cx)
+                .viewport_bounds()
+                .unwrap_or_else(|| panic!("Split resize Source viewport missing"));
+            let preview_viewport = ready.preview().read(cx).viewport();
+            assert!(source_bounds.size.width > gpui::Pixels::ZERO);
+            assert!(source_bounds.size.height > gpui::Pixels::ZERO);
+            assert!(preview_viewport.width > 0.0);
+            assert!(preview_viewport.height > 0.0);
+            assert_eq!(
+                (
+                    ready.document().entity_id(),
+                    ready.source_editor().entity_id(),
+                    ready.rich_editor().entity_id(),
+                    ready.preview().entity_id(),
+                ),
+                identities_before
+            );
+        });
+
+        let (id, document, source, preview_before_edit, revision_before_edit) =
+            root.read_with(cx, |root, cx| {
+                let id = root
+                    .tabs
+                    .active()
+                    .unwrap_or_else(|| panic!("Split edit active tab missing"));
+                let ready = root
+                    .sessions
+                    .get(&id)
+                    .and_then(|session| match &session.load_state {
+                        DocumentLoadState::Ready { session, .. } => Some(session),
+                        DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => None,
+                    })
+                    .unwrap_or_else(|| panic!("Split edit Ready session missing"));
+                (
+                    id,
+                    ready.document().clone(),
+                    ready.source_editor().clone(),
+                    Arc::clone(ready.preview().read(cx).document()),
+                    ready.document().read(cx).revision(),
+                )
+            });
+        source.update(cx, |editor, cx| {
+            let end = Utf8Offset::new(editor.document().read(cx).len_bytes());
+            editor.set_selection(Selection::collapsed_at(end, AnchorBias::After), cx);
+            editor.replace_committed(None, "\n# Live Preview\n", cx);
+        });
+        assert_eq!(
+            document.read_with(cx, |document, _| document.revision().get()),
+            revision_before_edit.get() + 1
+        );
+        cx.run_until_parked();
+        root.read_with(cx, |root, cx| {
+            let session = root
+                .sessions
+                .get(&id)
+                .unwrap_or_else(|| panic!("Split edit session disappeared"));
+            let ready = match &session.load_state {
+                DocumentLoadState::Ready { session, .. } => session,
+                DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => {
+                    panic!("Split edit Ready session disappeared")
+                }
+            };
+            assert_eq!(
+                session
+                    .analysis()
+                    .current_parsed()
+                    .map(|parsed| parsed.revision),
+                Some(ready.document().read(cx).revision())
+            );
+            assert!(!Arc::ptr_eq(
+                &preview_before_edit,
+                ready.preview().read(cx).document()
+            ));
+            assert!(
+                session
+                    .outline_rows()
+                    .iter()
+                    .any(|row| row.title == "Live Preview")
+            );
+        });
+
+        source.update(cx, |editor, cx| editor.perform_undo(cx));
+        cx.run_until_parked();
+        root.read_with(cx, |root, cx| {
+            let session = root
+                .sessions
+                .get(&id)
+                .unwrap_or_else(|| panic!("Split undo session disappeared"));
+            assert!(
+                session
+                    .outline_rows()
+                    .iter()
+                    .all(|row| row.title != "Live Preview")
+            );
+            assert_eq!(
+                session
+                    .analysis()
+                    .current_parsed()
+                    .map(|parsed| parsed.revision),
+                Some(document.read(cx).revision())
+            );
+        });
+
+        std::fs::remove_dir_all(scratch)
+            .unwrap_or_else(|error| panic!("failed to clean Rich layout fixture: {error}"));
     }
 
     #[test]
