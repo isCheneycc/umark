@@ -144,6 +144,8 @@ pub struct RichEditorState {
     pub layouts: Vec<LaidOutRichBlock>,
     /// Structured controls from the latest frame for exact pointer routing.
     pub structured_hit_targets: Vec<StructuredHitTarget>,
+    /// Parser-proven editable rows from final mounted shape geometry.
+    pub focused_syntax_hit_targets: Vec<crate::focused_syntax::FocusedSyntaxHitTarget>,
     /// Exact hovered native table, used for its bounded Split-mode hint.
     pub hovered_table: Option<SourceSpan>,
     /// Caret bounds from the latest frame, or an on-demand shaped active block.
@@ -175,6 +177,7 @@ impl RichEditorState {
             block_viewport: BlockViewportIndex::empty(),
             layouts: Vec::new(),
             structured_hit_targets: Vec::new(),
+            focused_syntax_hit_targets: Vec::new(),
             hovered_table: None,
             caret_bounds: None,
             layout_revision: DocumentRevision::INITIAL,
@@ -193,6 +196,7 @@ impl RichEditorState {
         self.layouts.clear();
         self.presentation_horizontal_extent.clear();
         self.structured_hit_targets.clear();
+        self.focused_syntax_hit_targets.clear();
         self.hovered_table = None;
         self.caret_bounds = None;
     }
@@ -235,6 +239,8 @@ impl RichEditorState {
             .retain(|layout| layout.block_index != block_index);
         self.structured_hit_targets
             .retain(|target| target.block_index != block_index);
+        self.focused_syntax_hit_targets
+            .retain(|target| target.owner_block_index != block_index);
         self.hovered_table = None;
         self.caret_bounds = None;
     }
@@ -245,6 +251,7 @@ impl RichEditorState {
         self.layouts.clear();
         self.presentation_horizontal_extent.clear();
         self.structured_hit_targets.clear();
+        self.focused_syntax_hit_targets.clear();
         self.hovered_table = None;
         self.caret_bounds = None;
     }
@@ -257,6 +264,7 @@ impl RichEditorState {
         self.theme = theme;
         self.layouts.clear();
         self.structured_hit_targets.clear();
+        self.focused_syntax_hit_targets.clear();
         self.caret_bounds = None;
         true
     }

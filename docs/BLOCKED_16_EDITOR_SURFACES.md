@@ -288,3 +288,28 @@ The last bounded diagnostic records deltas, Shift, target kind, horizontal
 geometry, chosen axis, and vertical before/after without retaining document
 text. Actual GPUI tests cover 100 continuous Code events and independent wide
 Table vertical/horizontal routing.
+
+## V1G accidental Split root cause and correction
+
+The focused activation path previously collapsed three distinct outcomes into
+one side effect:
+
+```text
+MissingSemanticUnit | MissingOwner | UnsupportedStructure
+→ RequestEditInSplit
+```
+
+For a List, a click on unowned whitespace can legitimately lack a semantic
+child even though the List is safe in Rich mode. This was the precise cause of
+normal browsing unexpectedly replacing Edit with Split.
+
+V1G introduces a pure typed activation result. Missing semantic/owner evidence
+is now `NoEditableUnit`; an actually unsupported structure is
+`RequiresSplit`. The activation routine itself cannot emit a product mode
+change. Final shaped row geometry supplies exact right-side blank targets and
+keeps vertical gaps unowned. Unsupported structures select on single click and
+request Split only on double click or the existing explicit command.
+
+Giant-block drag and IME candidate paths also stopped emitting implicit Split
+requests. The correction changes no Markdown, revision, Undo history, viewport
+policy, parser semantics, buffer ownership, or Source Editor dependency.

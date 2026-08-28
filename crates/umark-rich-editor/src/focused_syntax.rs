@@ -6,6 +6,7 @@
 
 use core::fmt;
 
+use gpui::{Bounds, Pixels};
 use umark_document::{DocumentRevision, SourceSpan, TextAnchor, Utf8Offset};
 
 use crate::projection::{RichBlockKind, RichProjection, RichStyleRun};
@@ -45,6 +46,47 @@ pub struct FocusedSyntaxUnit {
     pub source_span: SourceSpan,
     /// Product-level editing-unit classification.
     pub unit_kind: FocusedSyntaxUnitKind,
+}
+
+/// Typed product decision for one focused-syntax activation request.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FocusedSyntaxActivation {
+    /// Activate one parser-proven editable unit.
+    Activate(FocusedSyntaxUnit),
+    /// Mounted geometry did not identify an editable semantic unit.
+    NoEditableUnit,
+    /// The exact owning structure requires an explicit Split-editing intent.
+    RequiresSplit {
+        /// Exact canonical span to reveal after an explicit mode change.
+        source_span: SourceSpan,
+    },
+}
+
+/// One frame-local semantic row target derived from mounted shaped geometry.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FocusedSyntaxHitTarget {
+    /// Projection-local owner block.
+    pub owner_block_index: usize,
+    /// Exact parser-proven editing unit.
+    pub source_span: SourceSpan,
+    /// Product-level editing-unit classification.
+    pub unit_kind: FocusedSyntaxUnitKind,
+    /// Semantic nesting depth used to prefer the deepest list/quote unit.
+    pub depth: u32,
+    /// Window-space bounds of exactly one shaped visual line.
+    pub bounds: Bounds<Pixels>,
+}
+
+impl FocusedSyntaxHitTarget {
+    /// Returns the source-qualified unit represented by this shaped row.
+    #[must_use]
+    pub const fn unit(self) -> FocusedSyntaxUnit {
+        FocusedSyntaxUnit {
+            owner_block_index: self.owner_block_index,
+            source_span: self.source_span,
+            unit_kind: self.unit_kind,
+        }
+    }
 }
 
 /// One exact source marker made visible by a focused syntax patch.
@@ -223,6 +265,26 @@ pub fn focused_syntax_unit_at_source(
             block_index,
             source_span: block.source_span,
         }),
+    }
+}
+
+/// Separates a geometry miss from a genuinely unsupported Rich structure.
+///
+/// This resolver is pure and never requests a product mode change.
+#[must_use]
+pub fn focused_syntax_activation_at_source(
+    projection: &RichProjection,
+    source_offset: Utf8Offset,
+) -> FocusedSyntaxActivation {
+    match focused_syntax_unit_at_source(projection, source_offset) {
+        Ok(unit) => FocusedSyntaxActivation::Activate(unit),
+        Err(
+            FocusedSyntaxError::MissingOwner { .. }
+            | FocusedSyntaxError::MissingSemanticUnit { .. },
+        ) => FocusedSyntaxActivation::NoEditableUnit,
+        Err(FocusedSyntaxError::UnsupportedStructure { source_span, .. }) => {
+            FocusedSyntaxActivation::RequiresSplit { source_span }
+        }
     }
 }
 

@@ -1,7 +1,10 @@
 use umark_document::{DocumentBuffer, TextAnchor, Utf8Offset};
 use umark_markdown::{MarkdownOptions, parse_snapshot};
 
-use crate::focused_syntax::{FocusedSyntaxUnitKind, focused_syntax_unit_at_source};
+use crate::focused_syntax::{
+    FocusedSyntaxActivation, FocusedSyntaxUnitKind, focused_syntax_activation_at_source,
+    focused_syntax_unit_at_source,
+};
 use crate::projection::{RichBlockKind, RichProjection, RichStyleKind};
 use crate::projection_map::VisualSegmentKind;
 use crate::semantic_projection::RichSemanticRegionKind;
@@ -300,5 +303,59 @@ fn focused_unit_resolution_is_revision_local_and_uses_no_render_identity() {
     assert_eq!(
         TextAnchor::before(unit.source_span.start()).offset,
         unit.source_span.start()
+    );
+}
+
+#[test]
+fn activation_distinguishes_editable_units_from_explicit_split_structures() {
+    let paragraph = "Paragraph\n";
+    let (_document, projection) = project(paragraph);
+    assert!(matches!(
+        focused_syntax_activation_at_source(&projection, offset(paragraph, "Paragraph")),
+        FocusedSyntaxActivation::Activate(unit)
+            if unit.unit_kind == FocusedSyntaxUnitKind::Paragraph
+    ));
+
+    for source in [
+        "| A |\n|---|\n| B |\n",
+        "<div>raw</div>\n",
+        "---\ntitle: x\n---\n",
+    ] {
+        let (_document, projection) = project(source);
+        let expected = projection
+            .block(0)
+            .unwrap_or_else(|| panic!("unsupported activation block for {source:?}"))
+            .source_span;
+        assert_eq!(
+            focused_syntax_activation_at_source(&projection, expected.start()),
+            FocusedSyntaxActivation::RequiresSplit {
+                source_span: expected
+            }
+        );
+    }
+}
+
+#[test]
+fn activation_treats_list_semantic_gaps_as_no_editable_unit() {
+    let source = "- first\n  continuation\n\n- second\n";
+    let (_document, projection) = project(source);
+    let block = projection
+        .block(0)
+        .unwrap_or_else(|| panic!("list activation block"));
+    let regions = projection
+        .semantic_regions(0)
+        .unwrap_or_else(|| panic!("list activation regions"));
+    let gap = (block.source_span.start().get()..=block.source_span.end().get())
+        .map(Utf8Offset::new)
+        .find(|candidate| {
+            !regions.iter().any(|region| {
+                matches!(region.kind, RichSemanticRegionKind::ListItem { .. })
+                    && region.source_span.contains_inclusive_end(*candidate)
+            })
+        })
+        .unwrap_or_else(|| panic!("parser-backed list semantic gap"));
+    assert_eq!(
+        focused_syntax_activation_at_source(&projection, gap),
+        FocusedSyntaxActivation::NoEditableUnit
     );
 }

@@ -2,7 +2,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use gpui::{AppContext as _, TestAppContext};
+use gpui::{AppContext as _, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, TestAppContext};
 use umark_document::{
     AnchorBias, DocumentBuffer, DocumentMetadata, EditKind, EditTransaction, HistoryDirection,
     LineEnding, Selection, SourceSpan, TextAnchor, TextEdit, TextEncoding, Utf8Bom, Utf8Offset,
@@ -66,6 +66,45 @@ fn focused_multiline_measurement_reflows_following_blocks_without_overlap() {
     );
     assert_eq!(layouts[1].origin.y + layouts[1].height, layouts[2].origin.y);
     assert!(crate::editor::mounted_layouts_do_not_overlap(&layouts));
+}
+
+#[test]
+fn focused_hit_geometry_prefers_the_deepest_exact_row_and_rejects_gaps() {
+    let outer = crate::focused_syntax::FocusedSyntaxHitTarget {
+        owner_block_index: 0,
+        source_span: SourceSpan::try_new(Utf8Offset::new(0), Utf8Offset::new(20))
+            .unwrap_or_else(|error| panic!("outer hit span: {error}")),
+        unit_kind: crate::focused_syntax::FocusedSyntaxUnitKind::ListItem,
+        depth: 1,
+        bounds: gpui::Bounds::new(
+            gpui::point(gpui::px(20.0), gpui::px(20.0)),
+            gpui::size(gpui::px(400.0), gpui::px(24.0)),
+        ),
+    };
+    let inner = crate::focused_syntax::FocusedSyntaxHitTarget {
+        owner_block_index: 0,
+        source_span: SourceSpan::try_new(Utf8Offset::new(4), Utf8Offset::new(12))
+            .unwrap_or_else(|error| panic!("inner hit span: {error}")),
+        unit_kind: crate::focused_syntax::FocusedSyntaxUnitKind::ListItem,
+        depth: 2,
+        bounds: outer.bounds,
+    };
+    let targets = [outer, inner];
+    assert_eq!(
+        crate::editor::focused_syntax_hit_target_for_point(
+            &targets,
+            gpui::point(gpui::px(390.0), gpui::px(32.0)),
+        )
+        .map(|target| target.source_span),
+        Some(inner.source_span)
+    );
+    assert!(
+        crate::editor::focused_syntax_hit_target_for_point(
+            &targets,
+            gpui::point(gpui::px(390.0), gpui::px(45.0)),
+        )
+        .is_none()
+    );
 }
 
 fn parse(document: &DocumentBuffer) -> ParsedDocument {
@@ -637,7 +676,9 @@ fn focused_syntax_rejects_stale_parse_and_exits_when_the_block_becomes_raw(
 }
 
 #[gpui::test]
-fn focused_syntax_rejects_table_and_raw_blocks_with_split_requests(cx: &mut TestAppContext) {
+fn focused_syntax_rejects_table_and_raw_blocks_without_implicit_split_requests(
+    cx: &mut TestAppContext,
+) {
     for source in [
         "| A |\n|---|\n| B |",
         "<div>raw</div>",
@@ -679,6 +720,8 @@ fn focused_syntax_rejects_table_and_raw_blocks_with_split_requests(cx: &mut Test
             );
             assert!(editor.focused_syntax_region().is_none());
         });
+        assert_eq!(split_requests.get(), 0);
+        editor.update(cx, |editor, cx| editor.request_edit_in_split(cx));
         assert_eq!(split_requests.get(), 1);
     }
 }
@@ -714,7 +757,176 @@ fn focused_syntax_rejects_a_giant_block_without_mounting_a_second_editor(cx: &mu
         ));
         assert!(editor.focused_syntax_region().is_none());
     });
-    assert_eq!(split_requests.get(), 1);
+    assert_eq!(split_requests.get(), 0);
+}
+
+#[gpui::test]
+fn fifty_single_clicks_on_list_rows_and_empty_space_never_request_split(cx: &mut TestAppContext) {
+    let source = "- first item\n- second item\n";
+    let (editor, cx) = cx.add_window_view(|window, cx| {
+        let document = cx.new(|_| DocumentBuffer::from_text(source));
+        let parsed = Arc::new(parse(document.read(cx)));
+        crate::editor::RichEditor::new(document, parsed, umark_theme::umark_light(), window, cx)
+            .unwrap_or_else(|error| panic!("list pointer editor: {error}"))
+    });
+    let split_requests = Rc::new(Cell::new(0_usize));
+    editor.update(cx, {
+        let split_requests = Rc::clone(&split_requests);
+        move |_, cx| {
+            cx.subscribe(
+                &cx.entity(),
+                move |_, _, event: &crate::RichEditorEvent, _| {
+                    if matches!(event, crate::RichEditorEvent::RequestEditInSplit { .. }) {
+                        split_requests.set(split_requests.get() + 1);
+                    }
+                },
+            )
+            .detach();
+        }
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let (row_point, empty_point, revision, undo_len) = editor.read_with(cx, |editor, cx| {
+        let row = editor
+            .state_ref()
+            .focused_syntax_hit_targets
+            .first()
+            .unwrap_or_else(|| panic!("mounted list-row hit target"));
+        let viewport = editor
+            .viewport_bounds()
+            .unwrap_or_else(|| panic!("mounted list viewport"));
+        (
+            gpui::point(
+                row.bounds.origin.x + row.bounds.size.width - gpui::px(4.0),
+                row.bounds.origin.y + row.bounds.size.height / 2.0,
+            ),
+            gpui::point(
+                viewport.origin.x + viewport.size.width / 2.0,
+                viewport.origin.y + viewport.size.height - gpui::px(8.0),
+            ),
+            editor.document().read(cx).revision(),
+            editor.document().read(cx).undo_history().undo_len(),
+        )
+    });
+
+    for index in 0..50 {
+        cx.simulate_click(
+            if index % 2 == 0 {
+                row_point
+            } else {
+                empty_point
+            },
+            Modifiers::default(),
+        );
+    }
+
+    assert_eq!(split_requests.get(), 0);
+    editor.read_with(cx, |editor, cx| {
+        assert_eq!(editor.document().read(cx).revision(), revision);
+        assert_eq!(
+            editor.document().read(cx).undo_history().undo_len(),
+            undo_len
+        );
+    });
+}
+
+#[gpui::test]
+fn structured_single_clicks_select_and_only_double_click_requests_split(cx: &mut TestAppContext) {
+    for source in [
+        "| A |\n|---|\n| B |\n",
+        "<div>raw</div>\n",
+        "```mermaid\ngraph TD\n```\n",
+    ] {
+        let (editor, cx) = cx.add_window_view(|window, cx| {
+            let document = cx.new(|_| DocumentBuffer::from_text(source));
+            let parsed = Arc::new(parse(document.read(cx)));
+            crate::editor::RichEditor::new(document, parsed, umark_theme::umark_light(), window, cx)
+                .unwrap_or_else(|error| panic!("structured pointer editor: {error}"))
+        });
+        let split_requests = Rc::new(Cell::new(0_usize));
+        editor.update(cx, {
+            let split_requests = Rc::clone(&split_requests);
+            move |_, cx| {
+                cx.subscribe(
+                    &cx.entity(),
+                    move |_, _, event: &crate::RichEditorEvent, _| {
+                        if matches!(event, crate::RichEditorEvent::RequestEditInSplit { .. }) {
+                            split_requests.set(split_requests.get() + 1);
+                        }
+                    },
+                )
+                .detach();
+            }
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let (point, revision, undo_len) = editor.read_with(cx, |editor, cx| {
+            let layout = editor
+                .state_ref()
+                .layouts
+                .first()
+                .unwrap_or_else(|| panic!("mounted structured layout for {source:?}"));
+            let viewport = editor
+                .viewport_bounds()
+                .unwrap_or_else(|| panic!("mounted structured viewport"));
+            let point = editor
+                .state_ref()
+                .structured_hit_targets
+                .iter()
+                .find(|target| target.kind == crate::editor_state::StructuredHitTargetKind::Table)
+                .map_or_else(
+                    || {
+                        gpui::point(
+                            viewport.origin.x + viewport.size.width / 2.0,
+                            layout.origin.y + layout.height / 2.0,
+                        )
+                    },
+                    |target| {
+                        gpui::point(
+                            target.bounds.origin.x + target.bounds.size.width / 2.0,
+                            target.bounds.origin.y + target.bounds.size.height / 2.0,
+                        )
+                    },
+                );
+            (
+                point,
+                editor.document().read(cx).revision(),
+                editor.document().read(cx).undo_history().undo_len(),
+            )
+        });
+
+        cx.simulate_click(point, Modifiers::default());
+        assert_eq!(
+            split_requests.get(),
+            0,
+            "single click switched mode for {source:?}"
+        );
+        cx.simulate_event(MouseDownEvent {
+            position: point,
+            modifiers: Modifiers::default(),
+            button: MouseButton::Left,
+            click_count: 2,
+            first_mouse: false,
+        });
+        cx.simulate_event(MouseUpEvent {
+            position: point,
+            modifiers: Modifiers::default(),
+            button: MouseButton::Left,
+            click_count: 2,
+        });
+        assert_eq!(
+            split_requests.get(),
+            1,
+            "double click did not request Split for {source:?}"
+        );
+        editor.read_with(cx, |editor, cx| {
+            assert_eq!(editor.document().read(cx).revision(), revision);
+            assert_eq!(
+                editor.document().read(cx).undo_history().undo_len(),
+                undo_len
+            );
+        });
+    }
 }
 
 #[gpui::test]

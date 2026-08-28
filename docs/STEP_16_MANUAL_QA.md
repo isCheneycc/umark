@@ -272,6 +272,22 @@ candidate and do not change the numbered 150-item release matrix:
 
 Only the user may promote this set to Passed.
 
+### Step 16C-V1G explicit activation check
+
+These checks remain **Pending** for the combined
+`editor-interaction-code-style` candidate:
+
+1. Single-click a List Item and confirm only that item reveals syntax.
+2. Single-click the same row's right-side blank area; Edit mode remains active.
+3. Click between items, outside the List, and after its final item; Edit mode
+   remains active and the current valid focused item is retained.
+4. Single-click Table, Raw HTML, and Mermaid; none switches mode.
+5. Double-click Table and confirm it requests Split exactly once.
+6. Repeat ordinary clicks rapidly; revision, Undo, viewport, and mode remain
+   stable.
+
+Only the user may promote this set to Passed.
+
 ## Save and safety
 
 | ID | Check | Status | Notes |

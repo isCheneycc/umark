@@ -80,11 +80,13 @@ debounce. There is no synchronous Comrak parse.
 The active identity is a `TextAnchor` plus unit kind, not `RenderNodeId`. An
 accepted parse re-resolves the anchor and installs a new local patch only if the
 same safe unit kind is still proven. A stale parse is rejected. Unsafe or
-oversized structures request Split rather than silently broadening the unit.
+oversized structures return `RequiresSplit` rather than silently broadening
+the unit; only a double click or explicit product command performs the mode
+change.
 
 ## Explicit Split boundary
 
-These structures remain `RequestEditInSplit`:
+These structures remain outside Rich editing and require explicit Split intent:
 
 - tables;
 - raw HTML and front matter;
@@ -92,8 +94,17 @@ These structures remain `RequestEditInSplit`:
 - ambiguous/pending/raw fallback structures;
 - blocks above the bounded interactive shaping limit.
 
-Split continues to use the existing complete Source Editor. Rich Editor has no
+Single click selects or focuses them without switching modes. Double click and
+the existing `Edit in Split` command may emit `RequestEditInSplit`. Split
+continues to use the existing complete Source Editor. Rich Editor has no
 dependency on it and no second `DocumentBuffer` exists.
+
+`MissingSemanticUnit` and `MissingOwner` are geometry misses, not proof of an
+unsupported structure. They now produce `NoEditableUnit`. Mounted List Item,
+Quote Paragraph, and Fenced Code row bounds extend through the right-side blank
+area so that only blank space on the same shaped row may retain that unit.
+Vertical gaps and outer block whitespace do nothing beyond focusing the Rich
+surface and preserve any valid active region.
 
 ## Geometry and observability
 
@@ -113,8 +124,9 @@ Automated coverage proves heading typography/style retention, exact inline
 markers with Rich styles, one-item list/task activation, one-paragraph quote
 activation, fenced-code chrome without a duplicate badge, source/revision
 identity, exact edit/Undo, stale-parse rejection, Split requests, IME behavior,
-viewport preservation, bounded giant-block behavior, and 50 focus/restore
-cycles without projection or history drift.
+viewport preservation, bounded giant-block behavior, single/double-click Split
+intent, 50 focus/restore cycles, and 50 alternating pointer clicks without
+projection, revision, history, or mode drift.
 
 Native Light/Macchiato appearance, candidate-window placement, typing feel, and
 the full 18-item product check remain user-manual in

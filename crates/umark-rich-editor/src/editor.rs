@@ -362,7 +362,18 @@ impl RichEditor {
             return Err(RichEditorError::CompositionActive);
         }
         let viewport_anchor = self.preserved_viewport_anchor(anchor, None, cx);
-        self.activate_focused_syntax_region(anchor, viewport_anchor, cx)
+        let (activation, changed) =
+            self.activate_focused_syntax_region(anchor, None, viewport_anchor, cx)?;
+        match activation {
+            crate::focused_syntax::FocusedSyntaxActivation::Activate(_) => Ok(changed),
+            crate::focused_syntax::FocusedSyntaxActivation::NoEditableUnit => Ok(false),
+            crate::focused_syntax::FocusedSyntaxActivation::RequiresSplit { source_span } => {
+                Err(RichEditorError::UnsupportedStructure {
+                    operation: "focused syntax reveal",
+                    source_span,
+                })
+            }
+        }
     }
 
     /// Returns the active source block to its parser-backed rich presentation.
@@ -409,30 +420,23 @@ impl RichEditor {
     fn activate_focused_syntax_region(
         &mut self,
         selection_anchor: TextAnchor,
+        mounted_fallback: Option<crate::focused_syntax::FocusedSyntaxUnit>,
         viewport_anchor: Option<PendingViewportAnchor>,
         cx: &mut Context<Self>,
-    ) -> Result<bool, RichEditorError> {
-        let unsupported_span = self
-            .require_projection()?
-            .block_for_source(selection_anchor.offset)
-            .and_then(|index| self.require_projection().ok()?.block(index))
-            .map_or(SourceSpan::empty_at(selection_anchor.offset), |block| {
-                block.source_span
-            });
-        let unit = match crate::focused_syntax::focused_syntax_unit_at_source(
+    ) -> Result<(crate::focused_syntax::FocusedSyntaxActivation, bool), RichEditorError> {
+        let mut activation = crate::focused_syntax::focused_syntax_activation_at_source(
             self.require_projection()?,
             selection_anchor.offset,
-        ) {
-            Ok(unit) => unit,
-            Err(_) => {
-                cx.emit(RichEditorEvent::RequestEditInSplit {
-                    source_span: unsupported_span,
-                });
-                return Err(RichEditorError::UnsupportedStructure {
-                    operation: "focused syntax reveal",
-                    source_span: unsupported_span,
-                });
-            }
+        );
+        if matches!(
+            activation,
+            crate::focused_syntax::FocusedSyntaxActivation::NoEditableUnit
+        ) && let Some(unit) = mounted_fallback
+        {
+            activation = crate::focused_syntax::FocusedSyntaxActivation::Activate(unit);
+        }
+        let crate::focused_syntax::FocusedSyntaxActivation::Activate(unit) = activation else {
+            return Ok((activation, false));
         };
         if self.focused_syntax_region.as_ref().is_some_and(|focused| {
             focused.owner_block_index == unit.owner_block_index
@@ -445,10 +449,7 @@ impl RichEditor {
                 self.pending_viewport_anchor = Some(viewport_anchor);
                 cx.notify();
             }
-            return Ok(false);
-        }
-        if self.focused_syntax_region.is_some() {
-            let _ = self.clear_focused_syntax(cx)?;
+            return Ok((activation, false));
         }
         let revision = {
             let projection = self.require_projection()?;
@@ -460,16 +461,18 @@ impl RichEditor {
                 unit.owner_block_index,
                 block,
             ) {
-                cx.emit(RichEditorEvent::RequestEditInSplit {
-                    source_span: block.source_span,
-                });
-                return Err(RichEditorError::UnsupportedStructure {
-                    operation: "focused syntax editing",
-                    source_span: block.source_span,
-                });
+                return Ok((
+                    crate::focused_syntax::FocusedSyntaxActivation::RequiresSplit {
+                        source_span: block.source_span,
+                    },
+                    false,
+                ));
             }
             projection.revision()
         };
+        if self.focused_syntax_region.is_some() {
+            let _ = self.clear_focused_syntax(cx)?;
+        }
         let (restore, _patch) = self
             .projection
             .as_mut()
@@ -497,7 +500,7 @@ impl RichEditor {
             self.pending_viewport_anchor = Some(viewport_anchor);
         }
         cx.notify();
-        Ok(true)
+        Ok((activation, true))
     }
 
     fn block_supports_focused_syntax(
@@ -4135,11 +4138,20 @@ impl RichEditor {
             .is_some()
         {
             let source_span = layout.source_span;
-            self.state.record_error(
-                "pointer selection",
-                "large block requires bounded Split-mode source editing",
-            );
-            cx.emit(RichEditorEvent::RequestEditInSplit { source_span });
+            if event.click_count >= 2 {
+                cx.emit(RichEditorEvent::RequestEditInSplit { source_span });
+            } else {
+                let selection = crate::selection::from_ordered_span(
+                    source_span,
+                    false,
+                    AnchorBias::Before,
+                    AnchorBias::After,
+                );
+                if let Err(error) = self.set_selection(selection, cx) {
+                    self.record_error("large block selection", error, cx);
+                }
+            }
+            self.drag_anchor = None;
             cx.notify();
             return;
         }
@@ -4219,47 +4231,35 @@ impl RichEditor {
                 && event.position.y <= layout.origin.y + layout.height
         });
         let hit_block_index = hit_layout.map(|layout| layout.block_index);
-        if let Some(layout) = hit_layout {
-            if crate::virtualization::fallback_for_source_len(layout.source_span.len_bytes())
-                .is_some()
-            {
-                let source_span = layout.source_span;
-                self.state.record_error(
-                    "pointer selection",
-                    "large block requires bounded Split-mode source editing",
-                );
-                cx.emit(RichEditorEvent::RequestEditInSplit { source_span });
-                cx.notify();
+        if let Some(layout) = hit_layout
+            && let Some(block) = projection.block(layout.block_index)
+        {
+            if matches!(block.kind, RichBlockKind::Table) {
+                self.drag_anchor = None;
                 return;
             }
-            if let Some(block) = projection.block(layout.block_index) {
-                if matches!(block.kind, RichBlockKind::Table) {
-                    self.drag_anchor = None;
-                    return;
-                }
-                if !Self::block_supports_focused_syntax(
-                    self.parsed.as_deref(),
-                    layout.block_index,
-                    block,
-                ) {
-                    let source_span = block.source_span;
-                    if event.click_count >= 2 {
-                        cx.emit(RichEditorEvent::RequestEditInSplit { source_span });
-                    } else {
-                        let selection = crate::selection::from_ordered_span(
-                            source_span,
-                            false,
-                            AnchorBias::Before,
-                            AnchorBias::After,
-                        );
-                        if let Err(error) = self.set_selection(selection, cx) {
-                            self.record_error("read-only block selection", error, cx);
-                        }
+            if !Self::block_supports_focused_syntax(
+                self.parsed.as_deref(),
+                layout.block_index,
+                block,
+            ) {
+                let source_span = block.source_span;
+                if event.click_count >= 2 {
+                    cx.emit(RichEditorEvent::RequestEditInSplit { source_span });
+                } else {
+                    let selection = crate::selection::from_ordered_span(
+                        source_span,
+                        false,
+                        AnchorBias::Before,
+                        AnchorBias::After,
+                    );
+                    if let Err(error) = self.set_selection(selection, cx) {
+                        self.record_error("read-only block selection", error, cx);
                     }
-                    self.drag_anchor = None;
-                    cx.notify();
-                    return;
                 }
+                self.drag_anchor = None;
+                cx.notify();
+                return;
             }
         }
         let result = crate::hit_test::source_anchor_for_point(
@@ -4272,18 +4272,35 @@ impl RichEditor {
         match result {
             Ok(anchor) => {
                 if hit_block_index.is_some() {
+                    let mounted_fallback = focused_syntax_hit_target_for_point(
+                        &self.state.focused_syntax_hit_targets,
+                        event.position,
+                    )
+                    .copied()
+                    .map(crate::focused_syntax::FocusedSyntaxHitTarget::unit);
                     if self.document.read(cx).composition().is_some() {
-                        let requested = crate::focused_syntax::focused_syntax_unit_at_source(
-                            projection,
-                            anchor.offset,
+                        let mut requested =
+                            crate::focused_syntax::focused_syntax_activation_at_source(
+                                projection,
+                                anchor.offset,
+                            );
+                        if matches!(
+                            requested,
+                            crate::focused_syntax::FocusedSyntaxActivation::NoEditableUnit
+                        ) && let Some(unit) = mounted_fallback
+                        {
+                            requested =
+                                crate::focused_syntax::FocusedSyntaxActivation::Activate(unit);
+                        }
+                        let same_unit = matches!(
+                            requested,
+                            crate::focused_syntax::FocusedSyntaxActivation::Activate(unit)
+                                if self.focused_syntax_region.as_ref().is_some_and(|focused| {
+                                    focused.owner_block_index == unit.owner_block_index
+                                        && focused.source_span == unit.source_span
+                                        && focused.unit_kind == unit.unit_kind
+                                })
                         );
-                        let same_unit = requested.is_ok_and(|unit| {
-                            self.focused_syntax_region.as_ref().is_some_and(|focused| {
-                                focused.owner_block_index == unit.owner_block_index
-                                    && focused.source_span == unit.source_span
-                                    && focused.unit_kind == unit.unit_kind
-                            })
-                        });
                         if !same_unit {
                             self.state.record_error(
                                 "focused syntax switch",
@@ -4298,11 +4315,43 @@ impl RichEditor {
                         Some(f32::from(event.position.y)),
                         cx,
                     );
-                    if let Err(error) =
-                        self.activate_focused_syntax_region(anchor, viewport_anchor, cx)
-                    {
-                        self.record_error("focused syntax activation", error, cx);
-                        return;
+                    let activation = match self.activate_focused_syntax_region(
+                        anchor,
+                        mounted_fallback,
+                        viewport_anchor,
+                        cx,
+                    ) {
+                        Ok((activation, _)) => activation,
+                        Err(error) => {
+                            self.record_error("focused syntax activation", error, cx);
+                            return;
+                        }
+                    };
+                    match activation {
+                        crate::focused_syntax::FocusedSyntaxActivation::Activate(_) => {}
+                        crate::focused_syntax::FocusedSyntaxActivation::NoEditableUnit => {
+                            self.drag_anchor = None;
+                            return;
+                        }
+                        crate::focused_syntax::FocusedSyntaxActivation::RequiresSplit {
+                            source_span,
+                        } => {
+                            self.drag_anchor = None;
+                            if event.click_count >= 2 {
+                                cx.emit(RichEditorEvent::RequestEditInSplit { source_span });
+                            } else {
+                                let selection = crate::selection::from_ordered_span(
+                                    source_span,
+                                    false,
+                                    AnchorBias::Before,
+                                    AnchorBias::After,
+                                );
+                                if let Err(error) = self.set_selection(selection, cx) {
+                                    self.record_error("unsupported block selection", error, cx);
+                                }
+                            }
+                            return;
+                        }
                     }
                 }
                 match self.selection_for_click(anchor, event.click_count, event.modifiers.shift, cx)
@@ -4351,12 +4400,11 @@ impl RichEditor {
         }) && crate::virtualization::fallback_for_source_len(layout.source_span.len_bytes())
             .is_some()
         {
-            let source_span = layout.source_span;
             self.state.record_error(
                 "drag selection",
-                "large block requires bounded Split-mode source editing",
+                "large block drag selection is unavailable; use an explicit Split command",
             );
-            cx.emit(RichEditorEvent::RequestEditInSplit { source_span });
+            self.drag_anchor = None;
             cx.notify();
             return;
         }
@@ -4544,12 +4592,10 @@ impl RichEditor {
             && crate::virtualization::fallback_for_source_len(block.source_span.len_bytes())
                 .is_some()
         {
-            let source_span = block.source_span;
             self.state.record_error(
                 "candidate geometry",
-                "large block requires bounded Split-mode source editing",
+                "large block candidate geometry is unavailable; use an explicit Split command",
             );
-            cx.emit(RichEditorEvent::RequestEditInSplit { source_span });
             cx.notify();
             return None;
         }
@@ -5139,11 +5185,23 @@ impl Element for RichEditorElement {
                 }
             }
         }
+        let focused_syntax_hit_targets = if failure.is_none() {
+            match focused_syntax_hit_targets_for_layouts(self.editor.read(cx), &layouts, bounds) {
+                Ok(targets) => targets,
+                Err(error) => {
+                    failure = Some(error);
+                    Vec::new()
+                }
+            }
+        } else {
+            Vec::new()
+        };
 
         self.editor.update(cx, |editor, editor_cx| {
             editor.state.viewport_bounds = Some(bounds);
             editor.state.layouts = layouts.clone();
             editor.state.structured_hit_targets = structured.hit_targets.clone();
+            editor.state.focused_syntax_hit_targets = focused_syntax_hit_targets;
             editor.state.presentation_horizontal_extent = structured.horizontal_extents.clone();
             let mut structured_scroll_changed = false;
             for (node_id, offset) in &structured.applied_horizontal_scroll {
@@ -6059,6 +6117,88 @@ pub(crate) fn structured_hit_target_for_point(
         .iter()
         .rev()
         .find(|target| target.kind == kind && target.bounds.contains(&point))
+}
+
+pub(crate) fn focused_syntax_hit_target_for_point(
+    targets: &[crate::focused_syntax::FocusedSyntaxHitTarget],
+    point: gpui::Point<Pixels>,
+) -> Option<&crate::focused_syntax::FocusedSyntaxHitTarget> {
+    targets
+        .iter()
+        .filter(|target| target.bounds.contains(&point))
+        .max_by_key(|target| {
+            (
+                target.depth,
+                core::cmp::Reverse(target.source_span.len_bytes()),
+            )
+        })
+}
+
+fn focused_syntax_hit_targets_for_layouts(
+    editor: &RichEditor,
+    layouts: &[crate::editor_state::LaidOutRichBlock],
+    viewport: Bounds<Pixels>,
+) -> Result<Vec<crate::focused_syntax::FocusedSyntaxHitTarget>, String> {
+    let projection = editor
+        .projection
+        .as_ref()
+        .ok_or_else(|| String::from("focused hit targets require an accepted projection"))?;
+    let viewport_right = viewport.origin.x + viewport.size.width;
+    let mut targets = Vec::new();
+    for layout in layouts {
+        let Some(regions) = projection.semantic_regions(layout.block_index) else {
+            continue;
+        };
+        for region in regions {
+            let unit_kind = match region.kind {
+                crate::semantic_projection::RichSemanticRegionKind::ListItem { .. } => {
+                    crate::focused_syntax::FocusedSyntaxUnitKind::ListItem
+                }
+                crate::semantic_projection::RichSemanticRegionKind::QuoteParagraph => {
+                    crate::focused_syntax::FocusedSyntaxUnitKind::QuoteParagraph
+                }
+                crate::semantic_projection::RichSemanticRegionKind::FencedCode(_) => {
+                    crate::focused_syntax::FocusedSyntaxUnitKind::FencedCode
+                }
+                _ => continue,
+            };
+            let range_start = layout
+                .visual_utf8_start
+                .get()
+                .checked_add(region.visual_range.start().get())
+                .ok_or_else(|| String::from("focused hit-target range start overflow"))?;
+            let range_end = layout
+                .visual_utf8_start
+                .get()
+                .checked_add(region.visual_range.end().get())
+                .ok_or_else(|| String::from("focused hit-target range end overflow"))?;
+            for line in &layout.lines {
+                let line_start = line.visual_utf8_start.get();
+                let line_end = line_start
+                    .checked_add(line.boundaries.len_utf8())
+                    .ok_or_else(|| String::from("focused hit-target line end overflow"))?;
+                if range_start >= line_end || range_end <= line_start {
+                    continue;
+                }
+                let left = (line.origin.x + crate::selection_geometry::TEXT_INSET_X)
+                    .max(viewport.origin.x);
+                if left >= viewport_right {
+                    continue;
+                }
+                targets.push(crate::focused_syntax::FocusedSyntaxHitTarget {
+                    owner_block_index: layout.block_index,
+                    source_span: region.source_span,
+                    unit_kind,
+                    depth: region.depth,
+                    bounds: Bounds::new(
+                        point(left, line.origin.y),
+                        size(viewport_right - left, line.height),
+                    ),
+                });
+            }
+        }
+    }
+    Ok(targets)
 }
 
 fn append_structured_selection_overlay(

@@ -62,8 +62,9 @@ pub mod visual_text_index;
 pub use editor::{RichEditor, RichEditorError, RichScrollPosition};
 pub use events::RichEditorEvent;
 pub use focused_syntax::{
-    FocusedSyntaxError, FocusedSyntaxPatch, FocusedSyntaxRegion, FocusedSyntaxSegment,
-    FocusedSyntaxUnit, FocusedSyntaxUnitKind, RichBlockDisplayMode, SyntaxMarkerSegment,
+    FocusedSyntaxActivation, FocusedSyntaxError, FocusedSyntaxHitTarget, FocusedSyntaxPatch,
+    FocusedSyntaxRegion, FocusedSyntaxSegment, FocusedSyntaxUnit, FocusedSyntaxUnitKind,
+    RichBlockDisplayMode, SyntaxMarkerSegment, focused_syntax_activation_at_source,
     focused_syntax_unit_at_source,
 };
 pub use formatting::{
