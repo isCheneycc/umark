@@ -115,8 +115,9 @@ use crate::{
     },
     read_only_document_surface::{DocumentSourceSurface, DocumentSourceSurfaceEvent},
     settings::{
-        AttachmentModeSelectionHandler, AutosaveSelectionHandler, LinkStyleSelectionHandler,
-        NameStrategySelectionHandler, SettingsHandlers, ThemeSelectionHandler,
+        AttachmentModeSelectionHandler, AutosaveSelectionHandler, CheckForUpdatesHandler,
+        LinkStyleSelectionHandler, NameStrategySelectionHandler, SettingsCategory,
+        SettingsCategorySelectionHandler, SettingsHandlers, ThemeSelectionHandler,
         render_settings_content,
     },
     shell_layout::{SIDEBAR_DIVIDER_WIDTH, ShellLayout},
@@ -1148,6 +1149,7 @@ pub struct UmarkRoot {
     pending_document_view_restores: HashMap<DocumentSessionId, PersistedDocumentViewState>,
     pending_recovery_document_view_restores: HashMap<RecoveryId, PersistedDocumentViewState>,
     pending_outline_heading_restores: HashMap<DocumentSessionId, Utf8Offset>,
+    settings_category: SettingsCategory,
     attachment_directory_input: Entity<InputState>,
     rich_link_input: Entity<InputState>,
     pending_rich_link_edit: Option<PendingRichLinkEdit>,
@@ -1366,6 +1368,7 @@ impl UmarkRoot {
             pending_document_view_restores: HashMap::new(),
             pending_recovery_document_view_restores: HashMap::new(),
             pending_outline_heading_restores: HashMap::new(),
+            settings_category: SettingsCategory::default(),
             attachment_directory_input,
             rich_link_input,
             pending_rich_link_edit: None,
@@ -3823,7 +3826,7 @@ impl UmarkRoot {
     }
 
     fn open_about_action(&mut self, _: &OpenAbout, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_settings(window, cx);
+        self.open_settings_at(Some(SettingsCategory::About), window, cx);
     }
 
     fn check_for_updates_action(
@@ -4027,9 +4030,40 @@ impl UmarkRoot {
         cx.notify();
     }
 
+    fn check_for_updates_from_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(handlers) = self.update_ui_handlers.clone() else {
+            self.record_shell_error(String::from("The update checker is unavailable."), cx);
+            return;
+        };
+
+        if window.has_active_dialog(cx) {
+            window.close_dialog(cx);
+        }
+        if self.state.settings_open {
+            self.state.close_settings();
+            self.invalidate_pending_restore(cx);
+        }
+
+        self.open_update_dialog(window, cx);
+        (handlers.check)(window, cx);
+    }
+
     fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_settings_at(None, window, cx);
+    }
+
+    fn open_settings_at(
+        &mut self,
+        requested_category: Option<SettingsCategory>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(category) = requested_category {
+            self.settings_category = category;
+        }
         if self.state.settings_open {
             eprintln!("Umark settings: open request ignored because Settings is already open");
+            cx.notify();
             return;
         }
         if window.has_active_dialog(cx) {
@@ -4046,8 +4080,8 @@ impl UmarkRoot {
             let content_shell = shell.clone();
             dialog
                 .title("Settings")
-                .width(px(500.0))
-                .max_w(px(560.0))
+                .width(px(1_000.0))
+                .max_w(px(1_040.0))
                 .overlay(true)
                 .overlay_closable(true)
                 .keyboard(true)
@@ -4068,6 +4102,7 @@ impl UmarkRoot {
                 .content(move |content, _, cx| {
                     let settings = content_shell.read_with(cx, |this, _| {
                         (
+                            this.settings_category,
                             this.state.theme_preference,
                             this.autosave_preferences,
                             this.attachment_policy.clone(),
@@ -4077,7 +4112,26 @@ impl UmarkRoot {
                     });
 
                     match settings {
-                        Ok((preference, autosave, attachment_policy, directory_input, palette)) => {
+                        Ok((
+                            category,
+                            preference,
+                            autosave,
+                            attachment_policy,
+                            directory_input,
+                            palette,
+                        )) => {
+                            let category_shell = content_shell.clone();
+                            let on_category_select: SettingsCategorySelectionHandler =
+                                Rc::new(move |category, _, cx| {
+                                    if let Some(shell) = category_shell.upgrade() {
+                                        shell.update(cx, |this, cx| {
+                                            if this.settings_category != category {
+                                                this.settings_category = category;
+                                                cx.notify();
+                                            }
+                                        });
+                                    }
+                                });
                             let theme_shell = content_shell.clone();
                             let on_select: ThemeSelectionHandler =
                                 Rc::new(move |preference, window, cx| {
@@ -4123,18 +4177,30 @@ impl UmarkRoot {
                                         });
                                     }
                                 });
+                            let update_shell = content_shell.clone();
+                            let on_check_for_updates: CheckForUpdatesHandler =
+                                Rc::new(move |window: &mut Window, cx: &mut App| {
+                                    if let Some(shell) = update_shell.upgrade() {
+                                        shell.update(cx, |this, cx| {
+                                            this.check_for_updates_from_settings(window, cx);
+                                        });
+                                    }
+                                });
                             content.child(render_settings_content(
+                                category,
                                 preference,
                                 autosave,
                                 attachment_policy,
                                 directory_input,
                                 &palette,
                                 SettingsHandlers {
+                                    category: on_category_select,
                                     theme: on_select,
                                     autosave: on_autosave_select,
                                     attachment_mode: on_attachment_mode_select,
                                     link_style: on_link_style_select,
                                     name_strategy: on_name_strategy_select,
+                                    check_for_updates: on_check_for_updates,
                                 },
                             ))
                         }

@@ -257,7 +257,7 @@ pub struct AppShellState {
     pub right_sidebar: SidebarState,
     /// Current honest shell surface.
     pub active_surface: ShellSurface,
-    /// Whether the in-memory settings overlay is open.
+    /// Whether the singleton Settings surface is open.
     pub settings_open: bool,
     system_appearance: SystemAppearance,
 }
@@ -354,12 +354,12 @@ impl AppShellState {
         self.right_sidebar.toggle();
     }
 
-    /// Opens the in-memory settings overlay.
+    /// Marks the singleton Settings surface open.
     pub fn open_settings(&mut self) {
         self.settings_open = true;
     }
 
-    /// Closes the in-memory settings overlay.
+    /// Marks the singleton Settings surface closed.
     pub fn close_settings(&mut self) {
         self.settings_open = false;
     }
@@ -481,6 +481,7 @@ mod tests {
     #[test]
     fn settings_and_surface_changes_are_explicit() {
         let mut state = AppShellState::default();
+        state.open_settings();
         state.open_settings();
         state.show_surface(ShellSurface::SourceEditorDevelopment);
         assert!(state.settings_open);

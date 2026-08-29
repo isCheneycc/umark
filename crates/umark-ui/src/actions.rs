@@ -13,9 +13,9 @@ actions!(
         ToggleFileSidebar,
         /// Shows or hides the outline sidebar without changing its saved width.
         ToggleOutlineSidebar,
-        /// Opens the in-memory Settings overlay.
+        /// Opens the singleton complete Settings surface.
         OpenSettings,
-        /// Closes the Settings overlay and restores the previous focus.
+        /// Closes Settings and restores the previous focus.
         CloseSettings,
         /// Opens Settings with the About information visible.
         OpenAbout,
