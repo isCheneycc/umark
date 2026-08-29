@@ -54,6 +54,8 @@ pub enum RichEditorError {
     Clipboard(crate::clipboard::RichClipboardError),
     /// A requested selection edge was not an exact document boundary.
     Document(umark_document::DocumentError),
+    /// Visual layout required for vertical navigation could not be resolved.
+    NavigationGeometry(String),
     /// A mutation was attempted while this view is read-only.
     ReadOnly {
         /// Rejected operation.
@@ -137,6 +139,9 @@ impl core::fmt::Display for RichEditorError {
             Self::HitTest(error) => error.fmt(formatter),
             Self::Clipboard(error) => error.fmt(formatter),
             Self::Document(error) => error.fmt(formatter),
+            Self::NavigationGeometry(message) => {
+                write!(formatter, "vertical navigation geometry failed: {message}")
+            }
             Self::ReadOnly { operation } => {
                 write!(formatter, "{operation} rejected: editor is read-only")
             }
@@ -3375,8 +3380,18 @@ impl RichEditor {
         }
     }
 
-    /// Moves to the nearest grapheme on the previous or next mounted visual line.
-    pub fn move_vertical(&mut self, forward: bool, extend: bool, cx: &mut Context<Self>) {
+    /// Moves to the nearest grapheme on the previous or next visual line.
+    ///
+    /// Neighbor blocks are shaped on demand, so virtualized geometry, fenced-
+    /// code chrome, hidden fence rows, and code padding cannot create a
+    /// keyboard-navigation gap.
+    pub fn move_vertical(
+        &mut self,
+        forward: bool,
+        extend: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.document.read(cx).composition().is_some() {
             return;
         }
@@ -3385,42 +3400,110 @@ impl RichEditor {
             let current = self.state.selection;
             let visual =
                 projection.source_anchor_to_visual_utf16(self.document.read(cx), current.head)?;
-            let lines: Vec<_> = self
+            let current_block = projection
+                .block_for_source(current.head.offset)
+                .ok_or(RichEditorError::ProjectionPending)?;
+            let viewport = self
                 .state
-                .layouts
+                .viewport_bounds
+                .ok_or(RichEditorError::ProjectionPending)?;
+            let current_layout = self.navigation_layout(current_block, viewport, window, cx)?;
+            let current_line = current_layout
+                .lines
                 .iter()
-                .flat_map(|layout| layout.lines.iter())
-                .collect();
-            let current_index = lines
-                .iter()
+                .enumerate()
                 .position(|line| {
-                    line.contains_visual_utf16(visual) || visual == line.next_visual_utf16_start
+                    let (index, line) = line;
+                    if visual == line.next_visual_utf16_start
+                        && current_layout.lines.get(index.saturating_add(1)).is_some()
+                    {
+                        return false;
+                    }
+                    line.contains_visual_utf16(visual)
+                        || (index.saturating_add(1) == current_layout.lines.len()
+                            && visual == line.next_visual_utf16_start)
                 })
                 .ok_or(RichEditorError::ProjectionPending)?;
-            let target_index = if forward {
-                current_index
-                    .checked_add(1)
-                    .filter(|index| *index < lines.len())
+            let current_navigation =
+                self.navigation_line_indices(projection, current_block, &current_layout, cx)?;
+            let target = current_navigation
+                .iter()
+                .position(|index| *index == current_line)
+                .and_then(|position| {
+                    if forward {
+                        current_navigation.get(position.saturating_add(1)).copied()
+                    } else {
+                        position
+                            .checked_sub(1)
+                            .and_then(|previous| current_navigation.get(previous).copied())
+                    }
+                })
+                .map(|line_index| (current_layout.clone(), line_index));
+            let target = if let Some(target) = target {
+                Some(target)
+            } else if !forward && !current_navigation.contains(&current_line) {
+                current_navigation
+                    .last()
+                    .copied()
+                    .map(|line_index| (current_layout.clone(), line_index))
             } else {
-                current_index.checked_sub(1)
+                let adjacent = if forward {
+                    current_block
+                        .checked_add(1)
+                        .filter(|index| *index < projection.blocks().len())
+                } else {
+                    current_block.checked_sub(1)
+                };
+                let Some(adjacent) = adjacent else {
+                    return Ok(None);
+                };
+                let layout = self.navigation_layout(adjacent, viewport, window, cx)?;
+                let indices = self.navigation_line_indices(projection, adjacent, &layout, cx)?;
+                let line_index = if forward {
+                    indices.first().copied()
+                } else {
+                    indices.last().copied()
+                };
+                line_index.map(|line_index| (layout, line_index))
             };
-            let Some(target_index) = target_index else {
+            let Some((target_layout, target_index)) = target else {
                 return Ok(None);
             };
             let preferred_x = self.preferred_vertical_x.or_else(|| {
-                crate::selection_geometry::caret_bounds(&self.state.layouts, visual)
-                    .map(|bounds| bounds.origin.x)
+                crate::selection_geometry::caret_bounds(
+                    core::slice::from_ref(&current_layout),
+                    visual,
+                )
+                .map(|bounds| bounds.origin.x)
             });
             let preferred_x = preferred_x.ok_or(RichEditorError::ProjectionPending)?;
-            let target = lines[target_index];
-            let target_point = point(preferred_x, target.origin.y + target.height / 2.0);
-            let destination = crate::hit_test::source_anchor_for_point(
+            let target = target_layout
+                .lines
+                .get(target_index)
+                .ok_or(RichEditorError::ProjectionPending)?;
+            let target_visual =
+                crate::selection_geometry::visual_utf16_for_line_x(target, preferred_x)
+                    .ok_or(RichEditorError::ProjectionPending)?;
+            let mut destination = projection.visual_utf16_to_source_anchor(
                 self.document.read(cx),
-                projection,
-                &self.state.layouts,
-                target_point,
+                target_visual,
                 AnchorBias::After,
             )?;
+            if projection
+                .block(target_layout.block_index)
+                .is_some_and(|block| matches!(block.kind, RichBlockKind::FencedCode))
+                && !self.fenced_code_syntax_is_visible(projection, target_layout.block_index)
+                && let Some(content) = projection
+                    .block(target_layout.block_index)
+                    .and_then(|block| block.content_span)
+            {
+                destination.offset = Utf8Offset::new(
+                    destination
+                        .offset
+                        .get()
+                        .clamp(content.start().get(), content.end().get()),
+                );
+            }
             Ok(Some((destination, preferred_x)))
         })();
         match result {
@@ -3439,6 +3522,157 @@ impl RichEditor {
             Ok(None) => {}
             Err(error) => self.record_error("vertical cursor movement", error, cx),
         }
+    }
+
+    fn navigation_layout(
+        &self,
+        block_index: usize,
+        viewport: Bounds<Pixels>,
+        window: &mut Window,
+        cx: &App,
+    ) -> Result<crate::editor_state::LaidOutRichBlock, RichEditorError> {
+        if self
+            .projection
+            .as_ref()
+            .is_some_and(|projection| projection.revision() == self.state.layout_revision)
+            && let Some(layout) = self
+                .state
+                .layouts
+                .iter()
+                .find(|layout| layout.block_index == block_index)
+        {
+            return Ok(layout.clone());
+        }
+        let mut layout = shape_block(self, block_index, viewport, window, cx)?;
+        if let Some(plan) = structured_presentation_plan(self, &layout, viewport, window)
+            .map_err(RichEditorError::NavigationGeometry)?
+        {
+            crate::presentation_geometry::apply_structured_layout_insets(&plan, &mut layout)
+                .map_err(|error| RichEditorError::NavigationGeometry(error.to_string()))?;
+            let resolved = crate::presentation_geometry::resolve_structured_presentation(
+                &plan,
+                &layout,
+                viewport,
+                Pixels::ZERO,
+            )
+            .map_err(|error| RichEditorError::NavigationGeometry(error.to_string()))?;
+            crate::presentation_geometry::apply_resolved_code_line_bounds(&resolved, &mut layout)
+                .map_err(|error| RichEditorError::NavigationGeometry(error.to_string()))?;
+        }
+        Ok(layout)
+    }
+
+    fn navigation_line_indices(
+        &self,
+        projection: &RichProjection,
+        block_index: usize,
+        layout: &crate::editor_state::LaidOutRichBlock,
+        cx: &App,
+    ) -> Result<Vec<usize>, RichEditorError> {
+        let block = projection
+            .block(block_index)
+            .ok_or(RichEditorError::ProjectionPending)?;
+        let prefix = projection
+            .visual_index()
+            .block(block_index)
+            .ok_or(RichEditorError::ProjectionPending)?;
+        let block_start = prefix.utf16_start();
+        let block_end = crate::visual_text_index::VisualUtf16Offset::new(
+            prefix
+                .utf16_end()
+                .get()
+                .saturating_sub(usize::from(block.visual_map.has_block_separator())),
+        );
+        let real_block_lines = if block_start == block_end {
+            layout
+                .lines
+                .iter()
+                .enumerate()
+                .find(|(index, line)| {
+                    line.contains_visual_utf16(block_start)
+                        || (index.saturating_add(1) == layout.lines.len()
+                            && line.next_visual_utf16_start == block_start)
+                })
+                .map(|(index, _)| vec![index])
+                .ok_or(RichEditorError::ProjectionPending)?
+        } else {
+            layout
+                .lines
+                .iter()
+                .enumerate()
+                .filter_map(|(index, line)| {
+                    (line.visual_utf16_start < block_end
+                        && line.next_visual_utf16_start > block_start)
+                        .then_some(index)
+                })
+                .collect::<Vec<_>>()
+        };
+        if real_block_lines.is_empty() {
+            return Err(RichEditorError::ProjectionPending);
+        }
+        if !matches!(block.kind, RichBlockKind::FencedCode) {
+            return Ok(real_block_lines);
+        }
+        let fences_visible = self.fenced_code_syntax_is_visible(projection, block_index);
+        if fences_visible {
+            return Ok(real_block_lines);
+        }
+        let content = block
+            .content_span
+            .ok_or(RichEditorError::ProjectionPending)?;
+        let start = projection.source_anchor_to_visual_utf16(
+            self.document.read(cx),
+            TextAnchor::after(content.start()),
+        )?;
+        let end = projection.source_anchor_to_visual_utf16(
+            self.document.read(cx),
+            TextAnchor::before(content.end()),
+        )?;
+        if content.is_empty() {
+            return real_block_lines
+                .into_iter()
+                .find(|index| {
+                    let Some(line) = layout.lines.get(*index) else {
+                        return false;
+                    };
+                    line.contains_visual_utf16(start)
+                        || (index.saturating_add(1) == layout.lines.len()
+                            && line.next_visual_utf16_start == start)
+                })
+                .map(|index| vec![index])
+                .ok_or(RichEditorError::ProjectionPending);
+        }
+        let indices = real_block_lines
+            .into_iter()
+            .filter(|index| {
+                layout.lines.get(*index).is_some_and(|line| {
+                    line.visual_utf16_start < end && line.next_visual_utf16_start > start
+                })
+            })
+            .collect::<Vec<_>>();
+        if indices.is_empty() {
+            Err(RichEditorError::ProjectionPending)
+        } else {
+            Ok(indices)
+        }
+    }
+
+    fn fenced_code_syntax_is_visible(
+        &self,
+        projection: &RichProjection,
+        block_index: usize,
+    ) -> bool {
+        projection
+            .semantic_regions(block_index)
+            .into_iter()
+            .flatten()
+            .find_map(|region| match &region.kind {
+                crate::semantic_projection::RichSemanticRegionKind::FencedCode(code) => {
+                    Some(code.syntax_fences_visible)
+                }
+                _ => None,
+            })
+            .unwrap_or(false)
     }
 
     fn horizontal_destination(
@@ -4891,25 +5125,25 @@ impl Render for RichEditor {
                 }),
             )
             .on_action(
-                cx.listener(|editor, _: &crate::actions::RichMoveUp, _, cx| {
-                    editor.move_vertical(false, false, cx);
+                cx.listener(|editor, _: &crate::actions::RichMoveUp, window, cx| {
+                    editor.move_vertical(false, false, window, cx);
                 }),
             )
             .on_action(
-                cx.listener(|editor, _: &crate::actions::RichMoveUpExtend, _, cx| {
-                    editor.move_vertical(false, true, cx);
+                cx.listener(|editor, _: &crate::actions::RichMoveUpExtend, window, cx| {
+                    editor.move_vertical(false, true, window, cx);
                 }),
             )
             .on_action(
-                cx.listener(|editor, _: &crate::actions::RichMoveDown, _, cx| {
-                    editor.move_vertical(true, false, cx);
+                cx.listener(|editor, _: &crate::actions::RichMoveDown, window, cx| {
+                    editor.move_vertical(true, false, window, cx);
                 }),
             )
-            .on_action(
-                cx.listener(|editor, _: &crate::actions::RichMoveDownExtend, _, cx| {
-                    editor.move_vertical(true, true, cx);
-                }),
-            )
+            .on_action(cx.listener(
+                |editor, _: &crate::actions::RichMoveDownExtend, window, cx| {
+                    editor.move_vertical(true, true, window, cx);
+                },
+            ))
             .on_action(
                 cx.listener(|editor, _: &crate::actions::RichSelectAll, _, cx| {
                     editor.select_all(cx);

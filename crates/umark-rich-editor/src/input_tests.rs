@@ -243,6 +243,195 @@ fn projected_block_text(
         .unwrap_or_else(|error| panic!("test block text: {error}"))
 }
 
+fn source_line_for_offset(source: &str, offset: Utf8Offset) -> usize {
+    source.as_bytes()[..offset.get()]
+        .iter()
+        .filter(|byte| **byte == b'\n')
+        .count()
+}
+
+#[gpui::test]
+fn vertical_navigation_crosses_fenced_code_chrome_in_both_directions(cx: &mut TestAppContext) {
+    for line_ending in ["\n", "\r\n"] {
+        let source = format!(
+            "above{0}{0}```rust{0}first line{0}second line{0}```{0}{0}below",
+            line_ending
+        );
+        let first = source
+            .find("first line")
+            .unwrap_or_else(|| panic!("first code line"));
+        let second = source
+            .find("second line")
+            .unwrap_or_else(|| panic!("second code line"));
+        let below = source.find("below").unwrap_or_else(|| panic!("below code"));
+        let above_end = "above".len();
+        let (editor, window_cx) = cx.add_window_view(|window, cx| {
+            let document = cx.new(|_| DocumentBuffer::from_text(source.as_str()));
+            let parsed = Arc::new(parse(document.read(cx)));
+            crate::editor::RichEditor::new(document, parsed, umark_theme::umark_light(), window, cx)
+                .unwrap_or_else(|error| panic!("vertical code editor: {error}"))
+        });
+        window_cx.update(|window, cx| window.draw(cx).clear(cx));
+        window_cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        editor.update_in(window_cx, |editor, window, cx| {
+            editor
+                .set_selection(collapsed(above_end), cx)
+                .unwrap_or_else(|error| panic!("set paragraph selection: {error}"));
+            editor.move_vertical(true, false, window, cx);
+        });
+        let down = editor.read_with(window_cx, |editor, _| editor.selection().head.offset);
+        assert_eq!(
+            source_line_for_offset(&source, down),
+            source_line_for_offset(&source, Utf8Offset::new(first)),
+            "ArrowDown must enter the first code content row for {line_ending:?}"
+        );
+
+        editor.update_in(window_cx, |editor, window, cx| {
+            editor
+                .set_selection(collapsed(below), cx)
+                .unwrap_or_else(|error| panic!("set following paragraph selection: {error}"));
+            editor.move_vertical(false, false, window, cx);
+        });
+        let up = editor.read_with(window_cx, |editor, _| editor.selection().head.offset);
+        assert_eq!(
+            source_line_for_offset(&source, up),
+            source_line_for_offset(&source, Utf8Offset::new(second)),
+            "ArrowUp must enter the final code content row for {line_ending:?}"
+        );
+    }
+}
+
+#[gpui::test]
+fn vertical_navigation_crosses_empty_fenced_code_and_preserves_selection_anchor(
+    cx: &mut TestAppContext,
+) {
+    let source = "above\n\n```text\n```\n\nbelow";
+    let code_content = source
+        .find("```text\n")
+        .map(|start| start + "```text\n".len())
+        .unwrap_or_else(|| panic!("empty code content"));
+    let below = source.find("below").unwrap_or_else(|| panic!("below code"));
+    let (editor, window_cx) = cx.add_window_view(|window, cx| {
+        let document = cx.new(|_| DocumentBuffer::from_text(source));
+        let parsed = Arc::new(parse(document.read(cx)));
+        crate::editor::RichEditor::new(document, parsed, umark_theme::umark_light(), window, cx)
+            .unwrap_or_else(|error| panic!("empty code editor: {error}"))
+    });
+    window_cx.update(|window, cx| window.draw(cx).clear(cx));
+    window_cx.update(|window, cx| window.draw(cx).clear(cx));
+
+    editor.update_in(window_cx, |editor, window, cx| {
+        editor
+            .set_selection(collapsed("above".len()), cx)
+            .unwrap_or_else(|error| panic!("set selection above empty code: {error}"));
+        editor.move_vertical(true, true, window, cx);
+    });
+    let extended = editor.read_with(window_cx, |editor, _| editor.selection());
+    assert_eq!(extended.anchor.offset, Utf8Offset::new("above".len()));
+    assert_eq!(extended.head.offset, Utf8Offset::new(code_content));
+
+    editor.update_in(window_cx, |editor, window, cx| {
+        editor
+            .set_selection(collapsed(below), cx)
+            .unwrap_or_else(|error| panic!("set selection below empty code: {error}"));
+        editor.move_vertical(false, false, window, cx);
+    });
+    assert_eq!(
+        editor.read_with(window_cx, |editor, _| editor.selection().head.offset),
+        Utf8Offset::new(code_content)
+    );
+}
+
+#[gpui::test]
+fn vertical_navigation_stops_at_document_boundaries(cx: &mut TestAppContext) {
+    let source = "first\n\n```\nbody\n```\n\nlast";
+    let last = source
+        .find("last")
+        .unwrap_or_else(|| panic!("last paragraph"));
+    let (editor, window_cx) = cx.add_window_view(|window, cx| {
+        let document = cx.new(|_| DocumentBuffer::from_text(source));
+        let parsed = Arc::new(parse(document.read(cx)));
+        crate::editor::RichEditor::new(document, parsed, umark_theme::umark_light(), window, cx)
+            .unwrap_or_else(|error| panic!("boundary navigation editor: {error}"))
+    });
+    window_cx.update(|window, cx| window.draw(cx).clear(cx));
+
+    editor.update_in(window_cx, |editor, window, cx| {
+        editor
+            .set_selection(collapsed(0), cx)
+            .unwrap_or_else(|error| panic!("set first selection: {error}"));
+        editor.move_vertical(false, false, window, cx);
+    });
+    assert_eq!(
+        editor.read_with(window_cx, |editor, _| editor.selection().head.offset),
+        Utf8Offset::new(0)
+    );
+
+    editor.update_in(window_cx, |editor, window, cx| {
+        editor
+            .set_selection(collapsed(last + "last".len()), cx)
+            .unwrap_or_else(|error| panic!("set last selection: {error}"));
+        editor.move_vertical(true, false, window, cx);
+    });
+    assert_eq!(
+        editor.read_with(window_cx, |editor, _| editor.selection().head.offset),
+        Utf8Offset::new(source.len())
+    );
+}
+
+#[gpui::test]
+fn vertical_navigation_uses_revealed_fence_rows_without_skipping_code_content(
+    cx: &mut TestAppContext,
+) {
+    let source = "```rust\nfirst\nsecond\n```";
+    let first = source.find("first").unwrap_or_else(|| panic!("first line"));
+    let second = source
+        .find("second")
+        .unwrap_or_else(|| panic!("second line"));
+    let closing = source
+        .rfind("```")
+        .unwrap_or_else(|| panic!("closing fence"));
+    let (editor, window_cx) = cx.add_window_view(|window, cx| {
+        let document = cx.new(|_| DocumentBuffer::from_text(source));
+        let parsed = Arc::new(parse(document.read(cx)));
+        crate::editor::RichEditor::new(document, parsed, umark_theme::umark_light(), window, cx)
+            .unwrap_or_else(|error| panic!("revealed code editor: {error}"))
+    });
+    editor.update(window_cx, |editor, cx| {
+        assert!(matches!(
+            editor.focus_syntax_at(TextAnchor::after(Utf8Offset::new(first)), cx),
+            Ok(true)
+        ));
+        editor
+            .set_selection(collapsed(0), cx)
+            .unwrap_or_else(|error| panic!("set opening fence selection: {error}"));
+    });
+    window_cx.update(|window, cx| window.draw(cx).clear(cx));
+    window_cx.update(|window, cx| window.draw(cx).clear(cx));
+
+    editor.update_in(window_cx, |editor, window, cx| {
+        editor.move_vertical(true, false, window, cx);
+    });
+    let down = editor.read_with(window_cx, |editor, _| editor.selection().head.offset);
+    assert_eq!(
+        source_line_for_offset(source, down),
+        source_line_for_offset(source, Utf8Offset::new(first))
+    );
+
+    editor.update_in(window_cx, |editor, window, cx| {
+        editor
+            .set_selection(collapsed(closing), cx)
+            .unwrap_or_else(|error| panic!("set closing fence selection: {error}"));
+        editor.move_vertical(false, false, window, cx);
+    });
+    let up = editor.read_with(window_cx, |editor, _| editor.selection().head.offset);
+    assert_eq!(
+        source_line_for_offset(source, up),
+        source_line_for_offset(source, Utf8Offset::new(second))
+    );
+}
+
 #[gpui::test]
 fn focused_caret_blinks_on_a_native_half_second_cadence(cx: &mut TestAppContext) {
     let (editor, cx) = cx.add_window_view(|window, cx| {

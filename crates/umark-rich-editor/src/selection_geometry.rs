@@ -284,6 +284,36 @@ pub fn visual_utf16_for_point(
     ))
 }
 
+/// Resolves one preferred window-space X coordinate on an exact visual line.
+///
+/// Vertical keyboard navigation uses this without inventing a pointer Y. Code
+/// clipping is honored, while the result remains clamped to an extended-
+/// grapheme boundary in the shaped line.
+#[must_use]
+pub fn visual_utf16_for_line_x(
+    line: &LaidOutRichLine,
+    preferred_x: Pixels,
+) -> Option<VisualUtf16Offset> {
+    let hit_x = line.text_clip_bounds.map_or(preferred_x, |clip| {
+        preferred_x.clamp(clip.origin.x, clip.origin.x + clip.size.width)
+    });
+    let local_x = hit_x - line.origin.x - line.text_inset_x;
+    let scalar_utf8 = if local_x <= Pixels::ZERO {
+        0
+    } else if local_x >= line.shaped.width() {
+        line.boundaries.len_utf8()
+    } else {
+        line.shaped
+            .index_for_x(local_x)?
+            .min(line.boundaries.len_utf8())
+    };
+    let local_utf8 = line.boundaries.nearest_grapheme_utf8(scalar_utf8)?;
+    let local_utf16 = line.boundaries.utf8_to_utf16(local_utf8)?;
+    Some(VisualUtf16Offset::new(
+        line.visual_utf16_start.get().checked_add(local_utf16)?,
+    ))
+}
+
 fn vertical_distance(point_y: Pixels, line: &LaidOutRichLine) -> f32 {
     if point_y < line.origin.y {
         f32::from(line.origin.y - point_y)
