@@ -126,14 +126,12 @@ pub struct ResolvedQuoteBar {
     pub paint: ResolvedPaintBounds,
     /// Semantic color token.
     pub color: RichPaletteToken,
+    /// Radius applied to both ends of the vertical marker.
+    pub corner_radius: f32,
     /// Rounded outer-container geometry, present only for the outer quote level.
     pub container_paint: Option<ResolvedPaintBounds>,
     /// Container background token.
     pub container_background: RichPaletteToken,
-    /// Container border token.
-    pub container_border: RichPaletteToken,
-    /// Container border width.
-    pub container_border_width: f32,
     /// Container corner radius.
     pub container_corner_radius: f32,
 }
@@ -699,10 +697,9 @@ fn resolve_primitive(
                 nesting_level: bar.nesting_level,
                 paint: ResolvedPaintBounds::try_new(bounds, viewport)?,
                 color: bar.color,
+                corner_radius: bar.corner_radius.get(),
                 container_paint,
                 container_background: bar.container_background,
-                container_border: bar.container_border,
-                container_border_width: bar.container_border_width.get(),
                 container_corner_radius: bar.container_corner_radius.get(),
             }))
         }

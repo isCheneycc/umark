@@ -267,6 +267,71 @@ pub fn focused_syntax_unit_at_source(
     }
 }
 
+/// Resolves the smallest safe syntax unit owned by an exact Selection head.
+///
+/// Unlike source-offset lookup, this preserves the caret side of a half-open
+/// boundary. A head resting on a previous exclusive end, blank source gap, or
+/// virtual block separator cannot activate the following unit.
+pub fn focused_syntax_unit_at_head(
+    projection: &RichProjection,
+    head: TextAnchor,
+) -> Result<FocusedSyntaxUnit, FocusedSyntaxError> {
+    let block_index =
+        projection
+            .block_for_focused_head(head)
+            .ok_or(FocusedSyntaxError::MissingOwner {
+                offset: head.offset,
+            })?;
+    focused_syntax_unit_in_block_at_head(projection, block_index, head)
+}
+
+pub(crate) fn focused_syntax_unit_in_block_at_head(
+    projection: &RichProjection,
+    block_index: usize,
+    head: TextAnchor,
+) -> Result<FocusedSyntaxUnit, FocusedSyntaxError> {
+    let block = projection
+        .block(block_index)
+        .ok_or(FocusedSyntaxError::MissingOwner {
+            offset: head.offset,
+        })?;
+    let whole_block = |unit_kind| FocusedSyntaxUnit {
+        owner_block_index: block_index,
+        source_span: block.source_span,
+        unit_kind,
+    };
+    match block.kind {
+        RichBlockKind::Paragraph | RichBlockKind::SyntheticEmpty => {
+            Ok(whole_block(FocusedSyntaxUnitKind::Paragraph))
+        }
+        RichBlockKind::Heading(_) => Ok(whole_block(FocusedSyntaxUnitKind::Heading)),
+        RichBlockKind::FencedCode => Ok(whole_block(FocusedSyntaxUnitKind::FencedCode)),
+        RichBlockKind::List { .. } => deepest_region_unit_at_head(
+            projection,
+            block_index,
+            head,
+            |kind| matches!(kind, RichSemanticRegionKind::ListItem { .. }),
+            FocusedSyntaxUnitKind::ListItem,
+        ),
+        RichBlockKind::BlockQuote => deepest_region_unit_at_head(
+            projection,
+            block_index,
+            head,
+            |kind| matches!(kind, RichSemanticRegionKind::QuoteParagraph),
+            FocusedSyntaxUnitKind::QuoteParagraph,
+        ),
+        RichBlockKind::ThematicBreak
+        | RichBlockKind::Table
+        | RichBlockKind::Raw(_)
+        | RichBlockKind::ReadOnlyStructured
+        | RichBlockKind::RawFallback
+        | RichBlockKind::PendingReparse => Err(FocusedSyntaxError::UnsupportedStructure {
+            block_index,
+            source_span: block.source_span,
+        }),
+    }
+}
+
 /// Separates a geometry miss from a genuinely unsupported Rich structure.
 ///
 /// This resolver is pure and never requests a product mode change.
@@ -276,6 +341,24 @@ pub fn focused_syntax_activation_at_source(
     source_offset: Utf8Offset,
 ) -> FocusedSyntaxActivation {
     match focused_syntax_unit_at_source(projection, source_offset) {
+        Ok(unit) => FocusedSyntaxActivation::Activate(unit),
+        Err(
+            FocusedSyntaxError::MissingOwner { .. }
+            | FocusedSyntaxError::MissingSemanticUnit { .. },
+        ) => FocusedSyntaxActivation::NoEditableUnit,
+        Err(FocusedSyntaxError::UnsupportedStructure { source_span, .. }) => {
+            FocusedSyntaxActivation::RequiresSplit { source_span }
+        }
+    }
+}
+
+/// Separates a Selection-head boundary miss from an unsupported Rich unit.
+#[must_use]
+pub fn focused_syntax_activation_at_head(
+    projection: &RichProjection,
+    head: TextAnchor,
+) -> FocusedSyntaxActivation {
+    match focused_syntax_unit_at_head(projection, head) {
         Ok(unit) => FocusedSyntaxActivation::Activate(unit),
         Err(
             FocusedSyntaxError::MissingOwner { .. }
@@ -314,6 +397,52 @@ fn deepest_region_unit(
             block_index,
             offset: source_offset,
         })?;
+    Ok(FocusedSyntaxUnit {
+        owner_block_index: block_index,
+        source_span: region.source_span,
+        unit_kind,
+    })
+}
+
+fn deepest_region_unit_at_head(
+    projection: &RichProjection,
+    block_index: usize,
+    head: TextAnchor,
+    accepts: impl Fn(&RichSemanticRegionKind) -> bool,
+    unit_kind: FocusedSyntaxUnitKind,
+) -> Result<FocusedSyntaxUnit, FocusedSyntaxError> {
+    let regions = projection
+        .semantic_regions(block_index)
+        .into_iter()
+        .flatten()
+        .filter(|region| accepts(&region.kind));
+    let region = match head.bias {
+        umark_document::AnchorBias::Before => regions
+            .filter(|region| {
+                region.source_span.end() == head.offset
+                    || (region.source_span.contains(head.offset)
+                        && region.source_span.start() != head.offset)
+            })
+            .max_by_key(|region| {
+                (
+                    region.source_span.end() == head.offset,
+                    region.depth,
+                    core::cmp::Reverse(region.source_span.len_bytes()),
+                )
+            }),
+        umark_document::AnchorBias::After => regions
+            .filter(|region| region.source_span.contains(head.offset))
+            .max_by_key(|region| {
+                (
+                    region.depth,
+                    core::cmp::Reverse(region.source_span.len_bytes()),
+                )
+            }),
+    }
+    .ok_or(FocusedSyntaxError::MissingSemanticUnit {
+        block_index,
+        offset: head.offset,
+    })?;
     Ok(FocusedSyntaxUnit {
         owner_block_index: block_index,
         source_span: region.source_span,

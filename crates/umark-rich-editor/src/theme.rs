@@ -82,8 +82,6 @@ pub struct RichPalette {
     pub quote_bar: Hsla,
     /// Block-quote container background.
     pub quote_background: Hsla,
-    /// Block-quote container border.
-    pub quote_border: Hsla,
     /// Fenced-code text.
     pub code_block_text: Hsla,
     /// Fenced-code background.
@@ -135,7 +133,6 @@ impl RichPalette {
             quote_text: color_to_hsla(theme.markdown.quote_text),
             quote_bar: color_to_hsla(theme.markdown.quote_bar),
             quote_background: color_to_hsla(theme.markdown.quote_background),
-            quote_border: color_to_hsla(theme.markdown.quote_border),
             code_block_text: color_to_hsla(theme.markdown.code_text),
             code_block_background: color_to_hsla(theme.markdown.code_background),
             code_block_border: color_to_hsla(theme.markdown.code_border),
@@ -165,7 +162,6 @@ impl RichPalette {
             RichPaletteToken::QuoteText => self.quote_text,
             RichPaletteToken::QuoteBar => self.quote_bar,
             RichPaletteToken::QuoteBackground => self.quote_background,
-            RichPaletteToken::QuoteBorder => self.quote_border,
             RichPaletteToken::CodeText => self.code_block_text,
             RichPaletteToken::CodeBackground => self.code_block_background,
             RichPaletteToken::CodeBorder => self.code_block_border,

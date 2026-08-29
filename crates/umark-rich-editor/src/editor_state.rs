@@ -257,6 +257,21 @@ impl RichEditorState {
         self.caret_bounds = None;
     }
 
+    /// Drops frame-local geometry at and after a block whose visual length or
+    /// measured height changed. Later blocks retain the same source identity,
+    /// but their global visual prefixes and window-space origins are stale.
+    pub fn invalidate_layouts_from(&mut self, block_index: usize) {
+        self.layouts
+            .retain(|layout| layout.block_index < block_index);
+        self.structured_hit_targets
+            .retain(|target| target.block_index < block_index);
+        self.focused_syntax_hit_targets
+            .retain(|target| target.owner_block_index < block_index);
+        self.presentation_horizontal_extent.clear();
+        self.hovered_table = None;
+        self.caret_bounds = None;
+    }
+
     /// Clears frame-local paint data while retaining the measured height
     /// index across a projection revision with unchanged block structure.
     pub fn invalidate_layouts_preserving_measurements(&mut self) {

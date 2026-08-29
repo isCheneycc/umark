@@ -287,10 +287,9 @@ pub(crate) fn render_block(
             let mut quoted_content = div()
                 .flex()
                 .flex_col()
+                .min_w_0()
+                .flex_1()
                 .gap(px(theme.typography.markdown.paragraph_spacing))
-                .pl(px(theme.typography.markdown.quote_indent))
-                .border_l_2()
-                .border_color(color_to_hsla(theme.markdown.quote_bar))
                 .text_color(color_to_hsla(theme.markdown.quote_text));
             for nested in &quote.blocks {
                 quoted_content = quoted_content.child(render_block(
@@ -305,12 +304,21 @@ pub(crate) fn render_block(
             }
             div()
                 .w_full()
+                .flex()
+                .items_stretch()
+                .gap(px(12.0))
                 .px(px(theme.typography.markdown.quote_indent))
                 .py(px(10.0))
                 .rounded(px(8.0))
-                .border_1()
-                .border_color(color_to_hsla(theme.markdown.quote_border))
                 .bg(color_to_hsla(theme.markdown.quote_background))
+                .child(
+                    div()
+                        .w(px(4.0))
+                        .flex_none()
+                        .self_stretch()
+                        .rounded(px(2.0))
+                        .bg(color_to_hsla(theme.markdown.quote_bar)),
+                )
                 .child(quoted_content)
                 .into_any_element()
         }

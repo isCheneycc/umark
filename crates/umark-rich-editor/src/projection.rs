@@ -756,6 +756,44 @@ impl RichProjection {
         }
     }
 
+    /// Finds the block owned by an exact Selection head.
+    ///
+    /// Source spans are half-open, while a caret can sit on either side of one
+    /// source boundary. `Before` at a following block start therefore stays
+    /// outside that block, and `After` at a previous block's exclusive end is
+    /// treated as separator/gap space. Mounted visual geometry may explicitly
+    /// name a block when the caret has actually entered its rendered row.
+    #[must_use]
+    pub(crate) fn block_for_focused_head(&self, head: TextAnchor) -> Option<usize> {
+        let insertion = self
+            .blocks
+            .partition_point(|block| block.source_span.start() <= head.offset);
+        let candidate = insertion.checked_sub(1)?;
+        let block = self.blocks.get(candidate)?;
+
+        if block.source_span.contains(head.offset) {
+            if candidate > 0 && block.source_span.start() == head.offset {
+                let previous = self.blocks.get(candidate - 1)?;
+                if previous.source_span.end() == head.offset {
+                    return (head.bias == AnchorBias::Before).then_some(candidate - 1);
+                }
+                if head.bias == AnchorBias::Before {
+                    return None;
+                }
+            }
+            return Some(candidate);
+        }
+        if block.source_span.is_empty() && block.source_span.start() == head.offset {
+            return Some(candidate);
+        }
+        if block.source_span.end() == head.offset {
+            if candidate + 1 == self.blocks.len() || head.bias == AnchorBias::Before {
+                return Some(candidate);
+            }
+        }
+        None
+    }
+
     /// Finds a projected block for a global virtual UTF-16 position.
     #[must_use]
     pub fn block_at_visual_utf16(&self, offset: VisualUtf16Offset) -> Option<usize> {

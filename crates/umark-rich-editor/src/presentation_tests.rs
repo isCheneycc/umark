@@ -77,11 +77,12 @@ fn nested_quotes_plan_exact_bounded_palette_rules() {
         outer.container_background,
         RichPaletteToken::QuoteBackground
     );
-    assert_eq!(outer.container_border, RichPaletteToken::QuoteBorder);
     assert_eq!(outer.container_corner_radius.get(), 8.0);
     assert_eq!(outer.container_padding_y.get(), 10.0);
     assert!(bars.iter().all(|bar| {
         bar.color == RichPaletteToken::QuoteBar
+            && bar.width.get() == 4.0
+            && bar.corner_radius.get() == 2.0
             && projection.blocks()[0]
                 .source_span
                 .contains(bar.source_span.start())

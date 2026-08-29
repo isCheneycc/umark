@@ -204,19 +204,24 @@ fn light_and_macchiato_share_identical_typography_metrics() {
 }
 
 #[test]
-fn block_quote_container_tokens_are_defined_for_both_appearances() {
+fn borderless_block_quote_tokens_are_defined_for_both_appearances() {
     let light = umark_light();
     let macchiato = catppuccin_macchiato();
 
-    assert_eq!(light.markdown.quote_background.to_css_hex(), "#f7f7f8");
-    assert_eq!(light.markdown.quote_border.to_css_hex(), "#e5e5ea");
+    assert_eq!(light.markdown.quote_text.to_css_hex(), "#6e6e73");
+    assert_eq!(light.markdown.quote_bar.to_css_hex(), "#aeaeb2");
+    assert_eq!(light.markdown.quote_background.to_css_hex(), "#f5f5f7");
+    assert_eq!(macchiato.markdown.quote_text.to_css_hex(), "#b8c0e0");
+    assert_eq!(macchiato.markdown.quote_bar.to_css_hex(), "#6e738d");
     assert_eq!(
         macchiato.markdown.quote_background.to_css_hex(),
-        "#363a4f66"
+        "#363a4f80"
     );
-    assert_eq!(macchiato.markdown.quote_border.to_css_hex(), "#494d64");
     assert_ne!(light.markdown.quote_background, light.editor.background);
-    assert_ne!(macchiato.markdown.quote_border, macchiato.editor.background);
+    assert_ne!(
+        macchiato.markdown.quote_background,
+        macchiato.editor.background
+    );
 }
 
 #[test]

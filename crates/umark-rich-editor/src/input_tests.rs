@@ -286,6 +286,23 @@ fn vertical_navigation_crosses_fenced_code_chrome_in_both_directions(cx: &mut Te
             source_line_for_offset(&source, Utf8Offset::new(first)),
             "ArrowDown must enter the first code content row for {line_ending:?}"
         );
+        editor.read_with(window_cx, |editor, cx| {
+            let focused = editor
+                .focused_syntax_region()
+                .unwrap_or_else(|| panic!("ArrowDown must reveal fenced-code source"));
+            assert_eq!(
+                focused.unit_kind,
+                crate::focused_syntax::FocusedSyntaxUnitKind::FencedCode
+            );
+            assert!(
+                projected_block_text(
+                    editor.projection().unwrap_or_else(|| panic!("projection")),
+                    editor.document().read(cx),
+                    focused.block_index(),
+                )
+                .starts_with("```rust")
+            );
+        });
 
         editor.update_in(window_cx, |editor, window, cx| {
             editor
@@ -299,7 +316,68 @@ fn vertical_navigation_crosses_fenced_code_chrome_in_both_directions(cx: &mut Te
             source_line_for_offset(&source, Utf8Offset::new(second)),
             "ArrowUp must enter the final code content row for {line_ending:?}"
         );
+        assert!(editor.read_with(window_cx, |editor, _| {
+            editor.focused_syntax_region().is_some_and(|focused| {
+                focused.unit_kind == crate::focused_syntax::FocusedSyntaxUnitKind::FencedCode
+            })
+        }));
     }
+}
+
+#[gpui::test]
+fn horizontal_navigation_into_rendered_inline_image_reveals_its_source(cx: &mut TestAppContext) {
+    let source = "before ![alt](image.png) after";
+    let image_start = source
+        .find("![alt]")
+        .unwrap_or_else(|| panic!("image start"));
+    let image_end = source
+        .find(") after")
+        .map(|offset| offset + 1)
+        .unwrap_or_else(|| panic!("image end"));
+    let (editor, window_cx) = cx.add_window_view(|window, cx| {
+        let document = cx.new(|_| DocumentBuffer::from_text(source));
+        let parsed = Arc::new(parse(document.read(cx)));
+        crate::editor::RichEditor::new(document, parsed, umark_theme::umark_light(), window, cx)
+            .unwrap_or_else(|error| panic!("inline image editor: {error}"))
+    });
+    let (revision, undo_len) = editor.read_with(window_cx, |editor, cx| {
+        (
+            editor.document().read(cx).revision(),
+            editor.document().read(cx).undo_history().undo_len(),
+        )
+    });
+
+    editor.update(window_cx, |editor, cx| {
+        editor
+            .set_selection(collapsed(image_start), cx)
+            .unwrap_or_else(|error| panic!("set image-edge selection: {error}"));
+        assert!(editor.focused_syntax_region().is_none());
+        editor.move_horizontal(true, false, cx);
+    });
+
+    editor.read_with(window_cx, |editor, cx| {
+        assert_eq!(editor.selection().head.offset, Utf8Offset::new(image_end));
+        let focused = editor
+            .focused_syntax_region()
+            .unwrap_or_else(|| panic!("moving onto the rendered image must reveal source"));
+        assert_eq!(
+            focused.unit_kind,
+            crate::focused_syntax::FocusedSyntaxUnitKind::Paragraph
+        );
+        assert_eq!(
+            projected_block_text(
+                editor.projection().unwrap_or_else(|| panic!("projection")),
+                editor.document().read(cx),
+                focused.block_index(),
+            ),
+            source
+        );
+        assert_eq!(editor.document().read(cx).revision(), revision);
+        assert_eq!(
+            editor.document().read(cx).undo_history().undo_len(),
+            undo_len
+        );
+    });
 }
 
 #[gpui::test]
@@ -1115,6 +1193,81 @@ fn fifty_single_clicks_on_list_rows_and_empty_space_never_request_split(cx: &mut
         assert_eq!(
             editor.document().read(cx).undo_history().undo_len(),
             undo_len
+        );
+    });
+}
+
+#[gpui::test]
+fn list_row_end_click_activates_only_the_row_containing_the_selection_head(
+    cx: &mut TestAppContext,
+) {
+    let source = "- first item\n- second item\n";
+    let (editor, window_cx) = cx.add_window_view(|window, cx| {
+        let document = cx.new(|_| DocumentBuffer::from_text(source));
+        let parsed = Arc::new(parse(document.read(cx)));
+        crate::editor::RichEditor::new(document, parsed, umark_theme::umark_light(), window, cx)
+            .unwrap_or_else(|error| panic!("list boundary editor: {error}"))
+    });
+    window_cx.update(|window, cx| window.draw(cx).clear(cx));
+    window_cx.update(|window, cx| window.draw(cx).clear(cx));
+
+    let (first_point, first_span) = editor.read_with(window_cx, |editor, _| {
+        let mut rows = editor
+            .state_ref()
+            .focused_syntax_hit_targets
+            .iter()
+            .filter(|target| target.unit_kind == crate::FocusedSyntaxUnitKind::ListItem)
+            .collect::<Vec<_>>();
+        rows.sort_by_key(|target| target.source_span.start());
+        let first = rows
+            .first()
+            .unwrap_or_else(|| panic!("first mounted list row"));
+        (
+            gpui::point(
+                first.bounds.origin.x + first.bounds.size.width - gpui::px(2.0),
+                first.bounds.origin.y + first.bounds.size.height / 2.0,
+            ),
+            first.source_span,
+        )
+    });
+    window_cx.simulate_click(first_point, Modifiers::default());
+    editor.read_with(window_cx, |editor, _| {
+        assert_eq!(
+            editor
+                .focused_syntax_region()
+                .map(|focused| focused.source_span),
+            Some(first_span),
+            "a caret at the first row end must not reveal the next marker"
+        );
+    });
+
+    window_cx.update(|window, cx| window.draw(cx).clear(cx));
+    let (second_point, second_span) = editor.read_with(window_cx, |editor, _| {
+        let mut rows = editor
+            .state_ref()
+            .focused_syntax_hit_targets
+            .iter()
+            .filter(|target| target.unit_kind == crate::FocusedSyntaxUnitKind::ListItem)
+            .collect::<Vec<_>>();
+        rows.sort_by_key(|target| target.source_span.start());
+        let second = rows
+            .get(1)
+            .unwrap_or_else(|| panic!("second mounted list row"));
+        (
+            gpui::point(
+                second.bounds.origin.x + second.bounds.size.width - gpui::px(2.0),
+                second.bounds.origin.y + second.bounds.size.height / 2.0,
+            ),
+            second.source_span,
+        )
+    });
+    window_cx.simulate_click(second_point, Modifiers::default());
+    editor.read_with(window_cx, |editor, _| {
+        assert_eq!(
+            editor
+                .focused_syntax_region()
+                .map(|focused| focused.source_span),
+            Some(second_span)
         );
     });
 }

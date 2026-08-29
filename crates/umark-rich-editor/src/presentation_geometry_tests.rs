@@ -496,9 +496,8 @@ fn quote_rules_resolve_each_semantic_level_without_losing_clip() {
         outer.container_background,
         crate::RichPaletteToken::QuoteBackground
     );
-    assert_eq!(outer.container_border, crate::RichPaletteToken::QuoteBorder);
     assert_eq!(outer.container_corner_radius, 8.0);
-    assert_eq!(outer.container_border_width, 1.0);
+    assert_eq!(outer.corner_radius, 2.0);
 }
 
 #[test]

@@ -31,7 +31,8 @@ pub const MAX_IMAGE_ERROR_BYTES: usize = 512;
 const TABLE_CELL_PADDING_X: f32 = 12.0;
 const TABLE_CELL_PADDING_Y: f32 = 7.0;
 const TABLE_GRID_WIDTH: f32 = 1.0;
-const QUOTE_BAR_WIDTH: f32 = 2.0;
+const QUOTE_BAR_WIDTH: f32 = 4.0;
+const QUOTE_BAR_CORNER_RADIUS: f32 = QUOTE_BAR_WIDTH / 2.0;
 const QUOTE_NESTING_INDENT: f32 = 8.0;
 /// Horizontal inset between the editor viewport and quote container.
 pub const QUOTE_CONTAINER_OUTER_MARGIN_X: f32 = 8.0;
@@ -68,8 +69,6 @@ pub enum RichPaletteToken {
     QuoteBar,
     /// Block quote container background.
     QuoteBackground,
-    /// Block quote container border.
-    QuoteBorder,
     /// Fenced-code text.
     CodeText,
     /// Fenced-code background.
@@ -201,14 +200,12 @@ pub struct QuoteBarPresentation {
     pub width: PresentationScalar,
     /// Semantic palette token.
     pub color: RichPaletteToken,
+    /// Radius applied to both ends of the vertical marker.
+    pub corner_radius: PresentationScalar,
     /// Whether this outermost quote level owns the rounded container.
     pub draws_container: bool,
     /// Container background token.
     pub container_background: RichPaletteToken,
-    /// Container border token.
-    pub container_border: RichPaletteToken,
-    /// Container border width.
-    pub container_border_width: PresentationScalar,
     /// Container corner radius.
     pub container_corner_radius: PresentationScalar,
     /// Horizontal margin between viewport and container.
@@ -750,12 +747,9 @@ where
                             )?,
                             width: PresentationScalar::from_f32(QUOTE_BAR_WIDTH)?,
                             color: RichPaletteToken::QuoteBar,
+                            corner_radius: PresentationScalar::from_f32(QUOTE_BAR_CORNER_RADIUS)?,
                             draws_container: region.depth == 0,
                             container_background: RichPaletteToken::QuoteBackground,
-                            container_border: RichPaletteToken::QuoteBorder,
-                            container_border_width: PresentationScalar::from_f32(
-                                BLOCK_BORDER_WIDTH,
-                            )?,
                             container_corner_radius: PresentationScalar::from_f32(
                                 QUOTE_CONTAINER_CORNER_RADIUS,
                             )?,

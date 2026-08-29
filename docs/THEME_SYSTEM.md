@@ -58,7 +58,7 @@ luminance), and `contrast_ratio` (symmetric WCAG contrast ratio). No GPUI
 |---|---|---|
 | `ChromeTheme` | 21 | window/titlebar/sidebar/content backgrounds, surfaces, borders, text hierarchy, accent + hover/pressed, selection, hover, destructive/warning/success, shadow |
 | `EditorTheme` | 17 | background/foreground, caret, active/inactive selection, current line, gutter, line numbers, whitespace, indent guides, find matches, composition/diagnostic underlines |
-| `MarkdownTheme` | 22 | body/headings, links, quotes, inline + fenced code, tables, tasks, thematic break, raw regions, image placeholder |
+| `MarkdownTheme` | 23 | body/headings, links, borderless quote text/bar/background, inline + fenced code, tables, tasks, thematic break, raw regions, image placeholder |
 | `SyntaxTheme` | 20 | semantic source classes (comment, keyword, string, heading marker, ...), never Tree-sitter capture names |
 | `QuickLookTheme` | 15 | narrow static-preview set; no CSS is generated in this crate |
 
@@ -107,6 +107,12 @@ The registry exposes `umark_light()`, `catppuccin_macchiato()`,
 fresh owned value; there are no mutable global references and no runtime file
 loading.
 
+Block quotes share one visual contract in Rich Editor and Preview: a theme
+background, a distinct quote text color, and a 4 px rounded vertical marker.
+There is deliberately no quote-border token or painted container outline.
+Light and Macchiato provide separate semantic colors while retaining identical
+geometry.
+
 ## Validation
 
 `UmarkTheme::validate()` enforces, in order:
@@ -125,7 +131,7 @@ Registry-level id uniqueness is a registry test (`builtin_theme_ids_are_unique`)
 
 ## Test coverage
 
-35 unit tests plus one doc-test cover color hex/alpha/luminance/contrast,
+36 unit tests plus one doc-test cover color hex/alpha/luminance/contrast,
 both built-in validations, id lookup and uniqueness, heading scale, syntax and
 Quick Look token completeness/opaqueness, `Send + Sync` (including a
 cross-thread move), clone independence, typography failure modes, and weight

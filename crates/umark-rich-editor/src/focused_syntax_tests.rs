@@ -1,9 +1,9 @@
-use umark_document::{DocumentBuffer, TextAnchor, Utf8Offset};
+use umark_document::{AnchorBias, DocumentBuffer, TextAnchor, Utf8Offset};
 use umark_markdown::{MarkdownOptions, parse_snapshot};
 
 use crate::focused_syntax::{
-    FocusedSyntaxActivation, FocusedSyntaxUnitKind, focused_syntax_activation_at_source,
-    focused_syntax_unit_at_source,
+    FocusedSyntaxActivation, FocusedSyntaxUnitKind, focused_syntax_activation_at_head,
+    focused_syntax_activation_at_source, focused_syntax_unit_at_source,
 };
 use crate::projection::{RichBlockKind, RichProjection, RichStyleKind};
 use crate::projection_map::{VisualSegmentKind, VisualSource};
@@ -470,5 +470,94 @@ fn semantic_unit_end_prefers_the_previous_unit_until_the_next_unit_starts() {
         let next = focused_syntax_unit_at_source(&projection, second.source_span.start())
             .unwrap_or_else(|error| panic!("next unit start must activate next: {error}"));
         assert_eq!(next.source_span, second.source_span);
+    }
+}
+
+#[test]
+fn selection_head_affinity_cannot_activate_the_next_block_from_the_previous_line() {
+    for line_ending in ["\n", "\r\n"] {
+        let source = format!("paragraph{line_ending}{line_ending}# heading{line_ending}");
+        let (_document, projection) = project(&source);
+        let first = projection.blocks()[0].source_span;
+        let second = projection.blocks()[1].source_span;
+
+        assert!(!matches!(
+            focused_syntax_activation_at_head(&projection, TextAnchor::after(first.end())),
+            FocusedSyntaxActivation::Activate(unit)
+                if unit.owner_block_index == 1
+        ));
+        for raw in first.end().get()..second.start().get() {
+            for bias in [AnchorBias::Before, AnchorBias::After] {
+                assert!(!matches!(
+                    focused_syntax_activation_at_head(
+                        &projection,
+                        TextAnchor::new(Utf8Offset::new(raw), bias),
+                    ),
+                    FocusedSyntaxActivation::Activate(unit)
+                        if unit.owner_block_index == 1
+                ));
+            }
+        }
+        assert_eq!(
+            focused_syntax_activation_at_head(&projection, TextAnchor::before(second.start())),
+            FocusedSyntaxActivation::NoEditableUnit
+        );
+        assert!(matches!(
+            focused_syntax_activation_at_head(&projection, TextAnchor::after(second.start())),
+            FocusedSyntaxActivation::Activate(unit)
+                if unit.owner_block_index == 1
+                    && unit.unit_kind == FocusedSyntaxUnitKind::Heading
+        ));
+
+        let separator = projection.blocks()[0]
+            .visual_map
+            .segments()
+            .last()
+            .unwrap_or_else(|| panic!("first block must retain a separator"));
+        let VisualSource::Anchor(separator_head) = separator.source() else {
+            panic!("block separator must retain a source anchor");
+        };
+        assert!(!matches!(
+            focused_syntax_activation_at_head(&projection, separator_head),
+            FocusedSyntaxActivation::Activate(unit)
+                if unit.owner_block_index == 1
+        ));
+    }
+}
+
+#[test]
+fn selection_head_affinity_preserves_semantic_exclusive_end_ownership() {
+    for line_ending in ["\n", "\r\n"] {
+        let source = format!("- first{line_ending}- second{line_ending}");
+        let (_document, projection) = project(&source);
+        let items = projection
+            .semantic_regions(0)
+            .unwrap_or_default()
+            .iter()
+            .filter(|region| matches!(region.kind, RichSemanticRegionKind::ListItem { .. }))
+            .collect::<Vec<_>>();
+        assert_eq!(items.len(), 2);
+        let first = items[0].source_span;
+        let second = items[1].source_span;
+
+        assert!(matches!(
+            focused_syntax_activation_at_head(&projection, TextAnchor::before(first.end())),
+            FocusedSyntaxActivation::Activate(unit) if unit.source_span == first
+        ));
+        assert!(!matches!(
+            focused_syntax_activation_at_head(&projection, TextAnchor::after(first.end())),
+            FocusedSyntaxActivation::Activate(unit) if unit.source_span == second
+        ));
+        assert!(!matches!(
+            focused_syntax_activation_at_head(&projection, TextAnchor::new(
+                second.start(),
+                AnchorBias::Before,
+            )),
+            FocusedSyntaxActivation::Activate(unit) if unit.source_span == second
+        ));
+        assert!(matches!(
+            focused_syntax_activation_at_head(&projection, TextAnchor::after(second.start())),
+            FocusedSyntaxActivation::Activate(unit) if unit.source_span == second
+        ));
     }
 }

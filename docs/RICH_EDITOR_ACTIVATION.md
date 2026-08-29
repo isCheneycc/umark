@@ -24,8 +24,8 @@ The final mounted-frame routing order is:
 
 1. structured atomic controls and native table surfaces;
 2. exact shaped-text hit testing;
-3. a mounted `FocusedSyntaxHitTarget` for List Item, Quote Paragraph, or Fenced
-   Code visual rows;
+3. a mounted `FocusedSyntaxHitTarget` for Paragraph, Heading, List Item, Quote
+   Paragraph, or Fenced Code visual rows;
 4. `NoEditableUnit`.
 
 Each hit target stores only block identity, an exact source span, unit kind,
@@ -37,8 +37,26 @@ row does not match it. Overlapping nested rows prefer the deepest semantic unit
 and then the smallest exact span.
 
 Vertical gaps, outer List whitespace, and the area after the final item are
-`NoEditableUnit`. They retain any currently valid focused region, create no
-document revision, and add no Undo item.
+`NoEditableUnit`. They never activate the following unit, create no document
+revision, and add no Undo item.
+
+The mounted row is authoritative when a source offset is visually ambiguous.
+In particular, the right edge of the previous row, its exclusive source end,
+and its virtual `BlockSeparator` cannot reveal the next row's marker merely
+because both positions map near the same canonical boundary.
+
+## Keyboard routing
+
+Collapsed horizontal and vertical movement carries the exact destination
+block together with the Selection head. Entering a parser-proven destination
+activates its Focused Syntax presentation, including an atomic inline image's
+source spelling and fenced-code markers. Extended selection keeps the existing
+selection path and does not collapse to a focused unit.
+
+Selection-head affinity remains significant at boundaries: `Before` stays on
+the preceding side, `After` at a previous exclusive end belongs to separator
+or gap space, and only a mounted destination row may disambiguate entry into
+the next unit.
 
 ## Viewport policy
 

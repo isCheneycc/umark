@@ -27,9 +27,13 @@ explicit navigation uses `AlignTop`.
 
 ## Projection patch
 
-`focused_syntax_unit_at_source` is the pure resolver. It selects the deepest
-parser-proven semantic region and returns a source/revision-local
-`FocusedSyntaxUnit`; mouse handling does not reconstruct these rules.
+`focused_syntax_unit_at_source` remains the source-offset resolver.
+`focused_syntax_unit_at_head` is the interactive resolver: it also consumes the
+Selection head's `Before`/`After` affinity so a previous exclusive end, blank
+gap, or virtual `BlockSeparator` cannot activate the following unit. Both
+select the deepest parser-proven semantic region and return a
+source/revision-local `FocusedSyntaxUnit`; input handlers do not reconstruct
+Markdown structure.
 
 `RichProjection::activate_focused_syntax` creates a local
 `FocusedSyntaxPatch`. It does not own Markdown text. Inside the selected span:
@@ -57,7 +61,8 @@ string are never materialized.
   retain their semantic bullets.
 - A task reveals only its active source marker and suppresses only that item's
   native checkbox to avoid duplication.
-- A quote keeps its quote bar and indentation and reveals only the active quote
+- A quote keeps its borderless theme background, quote text color, rounded
+  vertical marker, and indentation while revealing only the active quote
   paragraph markers.
 - A fenced-code unit keeps its code background, border, monospace metrics, and
   horizontal-overflow behavior. Its exact fences and info string are visible,
@@ -107,19 +112,26 @@ continues to use the existing complete Source Editor. Rich Editor has no
 dependency on it and no second `DocumentBuffer` exists.
 
 `MissingSemanticUnit` and `MissingOwner` are geometry misses, not proof of an
-unsupported structure. They now produce `NoEditableUnit`. Mounted List Item,
-Quote Paragraph, and Fenced Code row bounds extend through the right-side blank
-area so that only blank space on the same shaped row may retain that unit.
-Vertical gaps and outer block whitespace do nothing beyond focusing the Rich
-surface and preserve any valid active region.
+unsupported structure. They now produce `NoEditableUnit`. Mounted Paragraph,
+Heading, List Item, Quote Paragraph, and Fenced Code row bounds extend through
+the right-side blank area. The exact mounted row is authoritative when a
+source boundary is visually ambiguous, so the end of one row cannot reveal the
+next row's marker. Vertical gaps and outer block whitespace never activate the
+following unit.
+
+Collapsed keyboard navigation carries its destination block along with the
+Selection head and activates that unit after the caret truly enters it. This
+also replaces an atomic rendered inline module with its exact source spelling.
+Shift-extended navigation keeps the ordinary multi-unit selection path.
 
 ## Geometry and observability
 
 V1C's two-pass bounded reflow and V1D's `PreserveViewport`, `EnsureVisible`, and
 `AlignTop` policies remain authoritative. Marker width may create a real soft
 wrap, but changing state does not reset the block to a default height or swap
-its font metrics. Final mounted bounds remain validated as monotonic and
-non-overlapping.
+its font metrics. A focused patch changes global visual prefixes, so frame-local
+layout and hit geometry at and after its owner block are invalidated together.
+Final mounted bounds remain validated as monotonic and non-overlapping.
 
 Existing diagnostics retain only revision, source-span, block/unit identity,
 geometry, and reveal policy. Markdown text and clipboard/IME contents are not

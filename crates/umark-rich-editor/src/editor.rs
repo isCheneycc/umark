@@ -487,7 +487,7 @@ impl RichEditor {
         self.state
             .invalidate_block_measurement(focused.owner_block_index);
         self.state
-            .invalidate_block_layout(focused.owner_block_index);
+            .invalidate_layouts_from(focused.owner_block_index);
         self.state.layout_revision = projection.revision();
         self.image_requests_deferred = true;
         if let Some(viewport_anchor) = viewport_anchor {
@@ -500,21 +500,18 @@ impl RichEditor {
     fn activate_focused_syntax_region(
         &mut self,
         selection_anchor: TextAnchor,
-        mounted_fallback: Option<crate::focused_syntax::FocusedSyntaxUnit>,
+        geometry_target: Option<crate::focused_syntax::FocusedSyntaxUnit>,
         viewport_anchor: Option<PendingViewportAnchor>,
         cx: &mut Context<Self>,
     ) -> Result<(crate::focused_syntax::FocusedSyntaxActivation, bool), RichEditorError> {
-        let mut activation = crate::focused_syntax::focused_syntax_activation_at_source(
-            self.require_projection()?,
-            selection_anchor.offset,
-        );
-        if matches!(
-            activation,
-            crate::focused_syntax::FocusedSyntaxActivation::NoEditableUnit
-        ) && let Some(unit) = mounted_fallback
-        {
-            activation = crate::focused_syntax::FocusedSyntaxActivation::Activate(unit);
-        }
+        let activation = if let Some(unit) = geometry_target {
+            crate::focused_syntax::FocusedSyntaxActivation::Activate(unit)
+        } else {
+            crate::focused_syntax::focused_syntax_activation_at_head(
+                self.require_projection()?,
+                selection_anchor,
+            )
+        };
         let crate::focused_syntax::FocusedSyntaxActivation::Activate(unit) = activation else {
             let changed = if matches!(
                 activation,
@@ -580,7 +577,7 @@ impl RichEditor {
         self.set_pending_inline_format(None, cx);
         self.state
             .invalidate_block_measurement(unit.owner_block_index);
-        self.state.invalidate_block_layout(unit.owner_block_index);
+        self.state.invalidate_layouts_from(unit.owner_block_index);
         self.state.layout_revision = revision;
         self.state.selection = Selection::collapsed(selection_anchor);
         self.preferred_vertical_x = None;
@@ -1799,6 +1796,49 @@ impl RichEditor {
         cx: &mut Context<Self>,
     ) -> Result<bool, RichEditorError> {
         self.set_selection_with_reveal(selection, None, cx)
+    }
+
+    fn set_navigation_selection(
+        &mut self,
+        selection: Selection,
+        owner_block_index: usize,
+        cx: &mut Context<Self>,
+    ) -> Result<bool, RichEditorError> {
+        if !selection.is_collapsed() {
+            return self.set_selection(selection, cx);
+        }
+        let geometry_target = match crate::focused_syntax::focused_syntax_unit_in_block_at_head(
+            self.require_projection()?,
+            owner_block_index,
+            selection.head,
+        ) {
+            Ok(unit) => Some(unit),
+            Err(
+                crate::focused_syntax::FocusedSyntaxError::MissingSemanticUnit { .. }
+                | crate::focused_syntax::FocusedSyntaxError::UnsupportedStructure { .. },
+            ) => None,
+            Err(crate::focused_syntax::FocusedSyntaxError::MissingOwner { .. }) => {
+                return Err(RichEditorError::ProjectionPending);
+            }
+        };
+        let before = self.state.selection;
+        let (activation, presentation_changed) = self.activate_focused_syntax_region(
+            selection.head,
+            geometry_target,
+            Some(PendingViewportAnchor::ensure_visible(
+                selection.head,
+                DEFAULT_REVEAL_MARGIN,
+            )),
+            cx,
+        )?;
+        if matches!(
+            activation,
+            crate::focused_syntax::FocusedSyntaxActivation::Activate(_)
+        ) {
+            Ok(presentation_changed || before != self.state.selection)
+        } else {
+            self.set_selection(selection, cx)
+        }
     }
 
     fn set_selection_with_reveal(
@@ -3358,7 +3398,7 @@ impl RichEditor {
         }
         let result = self.horizontal_destination(current.head.offset, forward, cx);
         match result {
-            Ok(destination) => {
+            Ok((destination, owner_block_index)) => {
                 let head = TextAnchor::new(
                     destination,
                     if forward {
@@ -3372,7 +3412,12 @@ impl RichEditor {
                 } else {
                     Selection::collapsed(head)
                 };
-                if let Err(error) = self.set_selection(selection, cx) {
+                let result = if extend {
+                    self.set_selection(selection, cx)
+                } else {
+                    self.set_navigation_selection(selection, owner_block_index, cx)
+                };
+                if let Err(error) = result {
                     self.record_error("cursor movement", error, cx);
                 }
             }
@@ -3395,7 +3440,7 @@ impl RichEditor {
         if self.document.read(cx).composition().is_some() {
             return;
         }
-        let result: Result<Option<(TextAnchor, Pixels)>, RichEditorError> = (|| {
+        let result: Result<Option<(TextAnchor, Pixels, usize)>, RichEditorError> = (|| {
             let projection = self.require_projection()?;
             let current = self.state.selection;
             let visual =
@@ -3504,17 +3549,22 @@ impl RichEditor {
                         .clamp(content.start().get(), content.end().get()),
                 );
             }
-            Ok(Some((destination, preferred_x)))
+            Ok(Some((destination, preferred_x, target_layout.block_index)))
         })();
         match result {
-            Ok(Some((destination, preferred_x))) => {
+            Ok(Some((destination, preferred_x, owner_block_index))) => {
                 let current = self.state.selection;
                 let selection = if extend {
                     Selection::new(current.anchor, destination)
                 } else {
                     Selection::collapsed(destination)
                 };
-                match self.set_selection(selection, cx) {
+                let result = if extend {
+                    self.set_selection(selection, cx)
+                } else {
+                    self.set_navigation_selection(selection, owner_block_index, cx)
+                };
+                match result {
                     Ok(_) => self.preferred_vertical_x = Some(preferred_x),
                     Err(error) => self.record_error("vertical cursor movement", error, cx),
                 }
@@ -3680,9 +3730,9 @@ impl RichEditor {
         from: Utf8Offset,
         forward: bool,
         cx: &App,
-    ) -> Result<Utf8Offset, RichEditorError> {
+    ) -> Result<(Utf8Offset, usize), RichEditorError> {
         let projection = self.require_projection()?;
-        Self::horizontal_destination_in_projection(
+        Self::horizontal_destination_with_owner_in_projection(
             self.document.read(cx),
             projection,
             from,
@@ -3690,12 +3740,23 @@ impl RichEditor {
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn horizontal_destination_in_projection(
         document: &DocumentBuffer,
         projection: &RichProjection,
         from: Utf8Offset,
         forward: bool,
     ) -> Result<Utf8Offset, RichEditorError> {
+        Self::horizontal_destination_with_owner_in_projection(document, projection, from, forward)
+            .map(|(destination, _)| destination)
+    }
+
+    fn horizontal_destination_with_owner_in_projection(
+        document: &DocumentBuffer,
+        projection: &RichProjection,
+        from: Utf8Offset,
+        forward: bool,
+    ) -> Result<(Utf8Offset, usize), RichEditorError> {
         let current_block = projection
             .block_for_source(from)
             .ok_or(RichEditorError::ProjectionPending)?;
@@ -3715,7 +3776,7 @@ impl RichEditor {
                     block.source_span.start()
                 };
                 if (forward && edge > from) || (!forward && edge < from) {
-                    return Ok(edge);
+                    return Ok((edge, block_index));
                 }
                 continue;
             }
@@ -3738,7 +3799,10 @@ impl RichEditor {
                 match segment.kind() {
                     crate::projection_map::VisualSegmentKind::EditableIdentity => {
                         if !span.contains_inclusive_end(from) {
-                            return Ok(if forward { span.start() } else { span.end() });
+                            return Ok((
+                                if forward { span.start() } else { span.end() },
+                                block_index,
+                            ));
                         }
                         let fragment = document.slice_to_string(span)?;
                         let destination = if forward {
@@ -3747,11 +3811,11 @@ impl RichEditor {
                             crate::cursor::previous_grapheme(&fragment, span, from)?
                         };
                         if let Some(destination) = destination {
-                            return Ok(destination);
+                            return Ok((destination, block_index));
                         }
                     }
                     crate::projection_map::VisualSegmentKind::AtomicSemantic => {
-                        return Ok(if forward { span.end() } else { span.start() });
+                        return Ok((if forward { span.end() } else { span.start() }, block_index));
                     }
                     crate::projection_map::VisualSegmentKind::HiddenMarker
                     | crate::projection_map::VisualSegmentKind::SyntheticReadOnly
@@ -3759,7 +3823,7 @@ impl RichEditor {
                 }
             }
         }
-        Ok(from)
+        Ok((from, current_block))
     }
 
     /// Deletes the previous grapheme or parser-proven heading prefix.
@@ -4619,26 +4683,21 @@ impl RichEditor {
         match result {
             Ok(anchor) => {
                 if hit_block_index.is_some() {
-                    let mounted_fallback = focused_syntax_hit_target_for_point(
+                    let geometry_target = focused_syntax_hit_target_for_point(
                         &self.state.focused_syntax_hit_targets,
                         event.position,
                     )
                     .copied()
                     .map(crate::focused_syntax::FocusedSyntaxHitTarget::unit);
                     if self.document.read(cx).composition().is_some() {
-                        let mut requested =
-                            crate::focused_syntax::focused_syntax_activation_at_source(
-                                projection,
-                                anchor.offset,
-                            );
-                        if matches!(
-                            requested,
-                            crate::focused_syntax::FocusedSyntaxActivation::NoEditableUnit
-                        ) && let Some(unit) = mounted_fallback
-                        {
-                            requested =
-                                crate::focused_syntax::FocusedSyntaxActivation::Activate(unit);
-                        }
+                        let requested = geometry_target.map_or_else(
+                            || {
+                                crate::focused_syntax::focused_syntax_activation_at_head(
+                                    projection, anchor,
+                                )
+                            },
+                            crate::focused_syntax::FocusedSyntaxActivation::Activate,
+                        );
                         let same_unit = matches!(
                             requested,
                             crate::focused_syntax::FocusedSyntaxActivation::Activate(unit)
@@ -4667,7 +4726,7 @@ impl RichEditor {
                     ));
                     let activation = match self.activate_focused_syntax_region(
                         anchor,
-                        mounted_fallback,
+                        geometry_target,
                         viewport_anchor,
                         cx,
                     ) {
@@ -6063,16 +6122,17 @@ fn append_resolved_structured_paint(
                             resolved_bounds(container.bounds),
                             palette.resolve(bar.container_background),
                         )
-                        .corner_radii(px(bar.container_corner_radius))
-                        .border_widths(px(bar.container_border_width))
-                        .border_color(palette.resolve(bar.container_border)),
+                        .corner_radii(px(bar.container_corner_radius)),
                     );
                 }
                 if bar.paint.visible_bounds.is_some() {
-                    paint.foregrounds.push(fill(
-                        resolved_bounds(bar.paint.bounds),
-                        palette.resolve(bar.color),
-                    ));
+                    paint.foregrounds.push(
+                        fill(
+                            resolved_bounds(bar.paint.bounds),
+                            palette.resolve(bar.color),
+                        )
+                        .corner_radii(px(bar.corner_radius)),
+                    );
                 }
             }
             crate::presentation_geometry::ResolvedPresentationPrimitive::CodeBlock(code) => {
@@ -6610,6 +6670,44 @@ fn focused_syntax_hit_targets_for_layouts(
     let viewport_right = viewport.origin.x + viewport.size.width;
     let mut targets = Vec::new();
     for layout in layouts {
+        let block = projection
+            .block(layout.block_index)
+            .ok_or_else(|| String::from("focused hit target references a missing block"))?;
+        let whole_block_kind = match block.kind {
+            RichBlockKind::Paragraph | RichBlockKind::SyntheticEmpty => {
+                Some(crate::focused_syntax::FocusedSyntaxUnitKind::Paragraph)
+            }
+            RichBlockKind::Heading(_) => {
+                Some(crate::focused_syntax::FocusedSyntaxUnitKind::Heading)
+            }
+            _ => None,
+        };
+        if let Some(unit_kind) = whole_block_kind {
+            let range_start = layout.visual_utf8_start.get();
+            let range_end = range_start
+                .checked_add(
+                    block
+                        .visual_map
+                        .len_utf8()
+                        .get()
+                        .saturating_sub(usize::from(block.visual_map.has_block_separator())),
+                )
+                .ok_or_else(|| String::from("focused block hit-target range overflow"))?;
+            append_focused_syntax_hit_targets_for_range(
+                &mut targets,
+                layout,
+                viewport,
+                viewport_right,
+                range_start,
+                range_end,
+                crate::focused_syntax::FocusedSyntaxUnit {
+                    owner_block_index: layout.block_index,
+                    source_span: block.source_span,
+                    unit_kind,
+                },
+                0,
+            )?;
+        }
         let Some(regions) = projection.semantic_regions(layout.block_index) else {
             continue;
         };
@@ -6636,38 +6734,68 @@ fn focused_syntax_hit_targets_for_layouts(
                 .get()
                 .checked_add(region.visual_range.end().get())
                 .ok_or_else(|| String::from("focused hit-target range end overflow"))?;
-            for line in &layout.lines {
-                let line_start = line.visual_utf8_start.get();
-                let line_end = line_start
-                    .checked_add(line.boundaries.len_utf8())
-                    .ok_or_else(|| String::from("focused hit-target line end overflow"))?;
-                if range_start >= line_end || range_end <= line_start {
-                    continue;
-                }
-                let left = line.interaction_bounds.map_or_else(
-                    || (line.origin.x + line.text_inset_x).max(viewport.origin.x),
-                    |bounds| bounds.origin.x.max(viewport.origin.x),
-                );
-                let right = line.interaction_bounds.map_or(viewport_right, |bounds| {
-                    (bounds.origin.x + bounds.size.width).min(viewport_right)
-                });
-                if left >= right {
-                    continue;
-                }
-                targets.push(crate::focused_syntax::FocusedSyntaxHitTarget {
+            append_focused_syntax_hit_targets_for_range(
+                &mut targets,
+                layout,
+                viewport,
+                viewport_right,
+                range_start,
+                range_end,
+                crate::focused_syntax::FocusedSyntaxUnit {
                     owner_block_index: layout.block_index,
                     source_span: region.source_span,
                     unit_kind,
-                    depth: region.depth,
-                    bounds: Bounds::new(
-                        point(left, line.origin.y),
-                        size(right - left, line.height),
-                    ),
-                });
-            }
+                },
+                region.depth,
+            )?;
         }
     }
     Ok(targets)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_focused_syntax_hit_targets_for_range(
+    targets: &mut Vec<crate::focused_syntax::FocusedSyntaxHitTarget>,
+    layout: &crate::editor_state::LaidOutRichBlock,
+    viewport: Bounds<Pixels>,
+    viewport_right: Pixels,
+    range_start: usize,
+    range_end: usize,
+    unit: crate::focused_syntax::FocusedSyntaxUnit,
+    depth: u32,
+) -> Result<(), String> {
+    for line in &layout.lines {
+        let line_start = line.visual_utf8_start.get();
+        let line_end = line_start
+            .checked_add(line.boundaries.len_utf8())
+            .ok_or_else(|| String::from("focused hit-target line end overflow"))?;
+        let touches = if range_start == range_end {
+            line_start <= range_start && range_start <= line_end
+        } else {
+            range_start < line_end && range_end > line_start
+        };
+        if !touches {
+            continue;
+        }
+        let left = line.interaction_bounds.map_or_else(
+            || (line.origin.x + line.text_inset_x).max(viewport.origin.x),
+            |bounds| bounds.origin.x.max(viewport.origin.x),
+        );
+        let right = line.interaction_bounds.map_or(viewport_right, |bounds| {
+            (bounds.origin.x + bounds.size.width).min(viewport_right)
+        });
+        if left >= right {
+            continue;
+        }
+        targets.push(crate::focused_syntax::FocusedSyntaxHitTarget {
+            owner_block_index: unit.owner_block_index,
+            source_span: unit.source_span,
+            unit_kind: unit.unit_kind,
+            depth,
+            bounds: Bounds::new(point(left, line.origin.y), size(right - left, line.height)),
+        });
+    }
+    Ok(())
 }
 
 fn append_structured_selection_overlay(

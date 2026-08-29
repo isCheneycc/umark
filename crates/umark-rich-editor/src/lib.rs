@@ -64,7 +64,8 @@ pub use events::RichEditorEvent;
 pub use focused_syntax::{
     FocusedSyntaxActivation, FocusedSyntaxError, FocusedSyntaxHitTarget, FocusedSyntaxPatch,
     FocusedSyntaxRegion, FocusedSyntaxSegment, FocusedSyntaxUnit, FocusedSyntaxUnitKind,
-    RichBlockDisplayMode, SyntaxMarkerSegment, focused_syntax_activation_at_source,
+    RichBlockDisplayMode, SyntaxMarkerSegment, focused_syntax_activation_at_head,
+    focused_syntax_activation_at_source, focused_syntax_unit_at_head,
     focused_syntax_unit_at_source,
 };
 pub use formatting::{

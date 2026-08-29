@@ -25,8 +25,6 @@ pub struct MarkdownTheme {
     pub quote_bar: Color,
     /// Block quote container background.
     pub quote_background: Color,
-    /// Block quote container border.
-    pub quote_border: Color,
     /// Inline code text.
     pub inline_code_text: Color,
     /// Inline code background pill.
@@ -63,7 +61,7 @@ pub struct MarkdownTheme {
 
 impl MarkdownTheme {
     /// Returns the token names required by the semantic theme contract.
-    pub const TOKEN_NAMES: [&'static str; 24] = [
+    pub const TOKEN_NAMES: [&'static str; 23] = [
         "body_text",
         "heading_text",
         "link",
@@ -71,7 +69,6 @@ impl MarkdownTheme {
         "quote_text",
         "quote_bar",
         "quote_background",
-        "quote_border",
         "inline_code_text",
         "inline_code_background",
         "code_text",
