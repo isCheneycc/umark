@@ -25,7 +25,7 @@ The final mounted-frame routing order is:
 1. structured atomic controls and native table surfaces;
 2. exact shaped-text hit testing;
 3. a mounted `FocusedSyntaxHitTarget` for Paragraph, Heading, List Item, Quote
-   Paragraph, or Fenced Code visual rows;
+   Paragraph, Fenced Code, or Thematic Break visual rows;
 4. `NoEditableUnit`.
 
 Each hit target stores only block identity, an exact source span, unit kind,
@@ -81,8 +81,10 @@ changed. It contains no document text.
 
 ## Unsupported structures
 
-Table, raw HTML, front matter, Mermaid/PlantUML, thematic break, raw/read-only
-fallbacks, and giant bounded fallbacks remain non-editable in Rich mode.
+Table, raw HTML, front matter, Mermaid/PlantUML, raw/read-only fallbacks, and
+giant bounded fallbacks remain non-editable in Rich mode. A thematic break is
+a Focused Syntax unit: click or collapsed keyboard entry reveals the exact
+marker (`---`, `***`, `___`, or spaced equivalents) in place of the divider.
 
 - Single click selects or focuses the exact structure and stays in Edit mode.
 - Double click emits one `RequestEditInSplit` for the exact source span.

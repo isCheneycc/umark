@@ -7,7 +7,7 @@
 use core::fmt;
 
 use gpui::{Bounds, Pixels};
-use umark_document::{DocumentRevision, SourceSpan, TextAnchor, Utf8Offset};
+use umark_document::{AnchorBias, DocumentRevision, SourceSpan, TextAnchor, Utf8Offset};
 
 use crate::projection::{RichBlockKind, RichProjection, RichStyleRun};
 use crate::semantic_projection::RichSemanticRegionKind;
@@ -35,6 +35,8 @@ pub enum FocusedSyntaxUnitKind {
     QuoteParagraph,
     /// One complete fenced-code block.
     FencedCode,
+    /// One exact thematic-break marker (`---`, `***`, `___`, or spaced equivalents).
+    ThematicBreak,
 }
 
 /// Pure source-qualified editing-unit decision.
@@ -255,8 +257,8 @@ pub fn focused_syntax_unit_at_source(
             |kind| matches!(kind, RichSemanticRegionKind::QuoteParagraph),
             FocusedSyntaxUnitKind::QuoteParagraph,
         ),
-        RichBlockKind::ThematicBreak
-        | RichBlockKind::Table
+        RichBlockKind::ThematicBreak => thematic_break_unit(projection, block_index),
+        RichBlockKind::Table
         | RichBlockKind::Raw(_)
         | RichBlockKind::ReadOnlyStructured
         | RichBlockKind::RawFallback
@@ -320,8 +322,18 @@ pub(crate) fn focused_syntax_unit_in_block_at_head(
             |kind| matches!(kind, RichSemanticRegionKind::QuoteParagraph),
             FocusedSyntaxUnitKind::QuoteParagraph,
         ),
-        RichBlockKind::ThematicBreak
-        | RichBlockKind::Table
+        RichBlockKind::ThematicBreak => {
+            let unit = thematic_break_unit(projection, block_index)?;
+            if head_enters_span(head, unit.source_span) {
+                Ok(unit)
+            } else {
+                Err(FocusedSyntaxError::MissingSemanticUnit {
+                    block_index,
+                    offset: head.offset,
+                })
+            }
+        }
+        RichBlockKind::Table
         | RichBlockKind::Raw(_)
         | RichBlockKind::ReadOnlyStructured
         | RichBlockKind::RawFallback
@@ -368,6 +380,55 @@ pub fn focused_syntax_activation_at_head(
             FocusedSyntaxActivation::RequiresSplit { source_span }
         }
     }
+}
+
+/// Exact thematic-break marker span (`---`, `***`, `___`, or spaced equivalents).
+///
+/// The owning block may include a leading blank or trailing newline. Those
+/// bytes are not the editing unit; only the marker should become visible.
+pub(crate) fn thematic_break_marker_span(
+    projection: &RichProjection,
+    block_index: usize,
+) -> Option<SourceSpan> {
+    let block = projection.block(block_index)?;
+    if !matches!(block.kind, RichBlockKind::ThematicBreak) {
+        return None;
+    }
+    projection
+        .semantic_regions(block_index)
+        .into_iter()
+        .flatten()
+        .find_map(|region| {
+            matches!(
+                region.kind,
+                crate::semantic_projection::RichSemanticRegionKind::ThematicBreak
+            )
+            .then_some(region.source_span)
+        })
+        .or(Some(block.source_span))
+}
+
+fn thematic_break_unit(
+    projection: &RichProjection,
+    block_index: usize,
+) -> Result<FocusedSyntaxUnit, FocusedSyntaxError> {
+    let source_span = thematic_break_marker_span(projection, block_index).ok_or(
+        FocusedSyntaxError::MissingOwner {
+            offset: Utf8Offset::new(0),
+        },
+    )?;
+    Ok(FocusedSyntaxUnit {
+        owner_block_index: block_index,
+        source_span,
+        unit_kind: FocusedSyntaxUnitKind::ThematicBreak,
+    })
+}
+
+fn head_enters_span(head: TextAnchor, span: SourceSpan) -> bool {
+    if span.contains(head.offset) {
+        return span.start() != head.offset || head.bias != AnchorBias::Before;
+    }
+    span.end() == head.offset && head.bias == AnchorBias::Before
 }
 
 fn deepest_region_unit(

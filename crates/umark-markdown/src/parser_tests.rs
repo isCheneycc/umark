@@ -377,6 +377,48 @@ fn list_marker_spellings_are_exact_and_containers_inherit_child_safety() {
 }
 
 #[test]
+fn list_terminated_by_a_structural_block_keeps_lossless_items() {
+    // Comrak reports the final item one line ending past the list extent
+    // when a blank line and a following structural block close the list.
+    // The clamped item must stay inside its parent so the whole list keeps
+    // its rich, editable projection.
+    for source in [
+        "- a\n- b\n\n---\n",
+        "- a\n- b\n\n# heading\n",
+        "- a\n- b\n\n```\ncode\n```\n",
+        "1. a\n2. b\n\n---\n",
+    ] {
+        let (snapshot, parsed) = parse(source);
+        let list = &parsed.block_tree.blocks[0];
+        assert_eq!(list.kind, ParsedBlockKind::List, "{source:?}");
+        assert_eq!(
+            list.editability,
+            Editability::LosslessEditable,
+            "list before a structural block must stay lossless for {source:?}"
+        );
+        let last = list
+            .children
+            .last()
+            .unwrap_or_else(|| panic!("items for {source:?}"));
+        assert_eq!(
+            last.editability,
+            Editability::LosslessEditable,
+            "{source:?}"
+        );
+        assert!(
+            last.span.end() <= list.span.end(),
+            "the final item must not escape its list for {source:?}"
+        );
+        assert!(
+            parsed.diagnostics.is_empty(),
+            "no detached-mapping diagnostics expected for {source:?}: {:?}",
+            parsed.diagnostics
+        );
+        assert_eq!(snapshot.materialize_text(), source);
+    }
+}
+
+#[test]
 fn multiline_and_nested_block_quotes_require_every_exact_marker() {
     let source = "> first\n> second\n";
     let (snapshot, parsed) = parse(source);

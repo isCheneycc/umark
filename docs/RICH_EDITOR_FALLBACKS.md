@@ -13,7 +13,7 @@ The first block editor distinguishes these inert classes:
 | Class | Rich presentation policy | Mutation policy |
 | --- | --- | --- |
 | Table | Structured read-only table when the render model is complete | Edit in Split |
-| Thematic break | Read-only semantic divider | Edit in Split |
+| Thematic break | Semantic divider; Focused Syntax reveals the exact marker | Edit the revealed marker in Rich |
 | Raw HTML | Escaped/inert source; never executed | Edit in Split |
 | Front matter | Inert metadata, collapsed by default | Edit in Split |
 | Mermaid | Labelled inert diagram source | Edit in Split |

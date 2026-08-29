@@ -39,10 +39,10 @@ pub fn thematic_break_marker(
         .flatten()
 }
 
-/// Routes Backspace, double-click, or direct mutation to Split.
+/// Routes an unfocused thematic-break mutation to Split.
 ///
-/// A thematic break has no caret-bearing Rich representation, so converting
-/// it back into paragraph source would be a structural guess.
+/// Focused Syntax Reveal now exposes the exact marker in Rich. This helper
+/// remains for callers that still treat an unfocused divider as structured.
 #[must_use]
 pub fn request_thematic_break_edit(
     marker_span: SourceSpan,

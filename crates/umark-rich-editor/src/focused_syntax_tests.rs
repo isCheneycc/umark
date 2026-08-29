@@ -271,6 +271,41 @@ fn fenced_code_reveal_keeps_code_style_and_removes_duplicate_language_badge() {
 }
 
 #[test]
+fn thematic_break_reveal_replaces_the_divider_with_exact_source() {
+    let source = "before\n\n---\n\nafter\n";
+    let (document, mut projection) = project(source);
+    let unit = focused_syntax_unit_at_source(&projection, offset(source, "---"))
+        .unwrap_or_else(|error| panic!("thematic unit: {error}"));
+    assert_eq!(unit.unit_kind, FocusedSyntaxUnitKind::ThematicBreak);
+    assert_eq!(
+        document
+            .slice_to_string(unit.source_span)
+            .unwrap_or_else(|error| panic!("thematic marker slice: {error}")),
+        "---"
+    );
+    assert_eq!(
+        block_text(&document, &projection, unit.owner_block_index),
+        "────────"
+    );
+    let (_restore, patch) = projection
+        .activate_focused_syntax(&document, unit)
+        .unwrap_or_else(|error| panic!("thematic syntax patch: {error}"));
+    assert_eq!(
+        block_text(&document, &projection, unit.owner_block_index),
+        "---"
+    );
+    assert!(!patch.source_overrides.is_empty());
+    assert!(
+        projection
+            .semantic_regions(unit.owner_block_index)
+            .into_iter()
+            .flatten()
+            .all(|region| !matches!(region.kind, RichSemanticRegionKind::ThematicBreak)),
+        "focused thematic break must drop the divider region so source text can paint"
+    );
+}
+
+#[test]
 fn fifty_activate_restore_cycles_do_not_drift_projection_or_document() {
     let source = "## Heading\n\nParagraph **bold**.\n";
     let (document, mut projection) = project(source);
@@ -324,6 +359,14 @@ fn activation_distinguishes_editable_units_from_explicit_split_structures() {
         focused_syntax_activation_at_source(&projection, offset(paragraph, "Paragraph")),
         FocusedSyntaxActivation::Activate(unit)
             if unit.unit_kind == FocusedSyntaxUnitKind::Paragraph
+    ));
+
+    let thematic = "---\n";
+    let (_document, projection) = project(thematic);
+    assert!(matches!(
+        focused_syntax_activation_at_source(&projection, offset(thematic, "---")),
+        FocusedSyntaxActivation::Activate(unit)
+            if unit.unit_kind == FocusedSyntaxUnitKind::ThematicBreak
     ));
 
     for source in [

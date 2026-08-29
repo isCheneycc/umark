@@ -73,6 +73,7 @@ fn fixture_from_projection(
             horizontal_scroll_owner: None,
             shaped: ShapedLine::default().with_len(line_text.len()),
             height: px(20.0),
+            inline_code_ranges: Vec::new(),
         });
     }
     let block_height = lines.len().max(1) as f32 * 20.0;
@@ -351,6 +352,7 @@ fn code_chrome_uses_only_its_visual_range_and_resolves_badge() {
         horizontal_scroll_owner: None,
         shaped: ShapedLine::default().with_len(4),
         height: px(20.0),
+        inline_code_ranges: Vec::new(),
     });
     layout.height += px(20.0);
     let resolved = match resolve_structured_presentation(&plan, &layout, viewport(), px(0.0)) {

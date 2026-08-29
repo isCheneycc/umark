@@ -11,7 +11,7 @@ editable.
 Only one unit can be active:
 
 ```text
-Paragraph | Heading | ListItem | QuoteParagraph | FencedCode
+Paragraph | Heading | ListItem | QuoteParagraph | FencedCode | ThematicBreak
 ```
 
 Escape hides the markers and returns the unit to its normal Rich presentation.
@@ -113,8 +113,8 @@ dependency on it and no second `DocumentBuffer` exists.
 
 `MissingSemanticUnit` and `MissingOwner` are geometry misses, not proof of an
 unsupported structure. They now produce `NoEditableUnit`. Mounted Paragraph,
-Heading, List Item, Quote Paragraph, and Fenced Code row bounds extend through
-the right-side blank area. The exact mounted row is authoritative when a
+Heading, List Item, Quote Paragraph, Fenced Code, and Thematic Break row
+bounds extend through the right-side blank area. The exact mounted row is authoritative when a
 source boundary is visually ambiguous, so the end of one row cannot reveal the
 next row's marker. Vertical gaps and outer block whitespace never activate the
 following unit.

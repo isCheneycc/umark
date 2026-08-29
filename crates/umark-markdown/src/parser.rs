@@ -465,6 +465,16 @@ impl<'snapshot, 'source> Converter<'snapshot, 'source> {
             let (child_value, child_sourcepos) = node_value_and_sourcepos(child);
             let item_id = self.ids.allocate()?;
             let item_span = self.span_for_value(&child_value, child_sourcepos)?;
+            // Comrak reports the final item one line ending past the list's
+            // own extent when a blank line and a following structural block
+            // (thematic break, heading, fence) terminate the list. The list
+            // extent is authoritative: clamping keeps the item mapping inside
+            // its parent instead of degrading the entire list to read-only.
+            let item_span = if item_span.end() > span.end() && item_span.start() < span.end() {
+                SourceSpan::try_new(item_span.start(), span.end())?
+            } else {
+                item_span
+            };
             let item_mapping = self.add_mapping(item_id, item_span, Some(id), top_level)?;
             let (task, task_metadata, item_list) = match child_value {
                 NodeValue::Item(item_list) => (None, None, item_list),

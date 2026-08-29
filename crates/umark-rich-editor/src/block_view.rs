@@ -96,9 +96,7 @@ impl RichBlockViewModel {
             interaction: if giant
                 || matches!(
                     block.kind,
-                    RichBlockKind::Raw(_)
-                        | RichBlockKind::RawFallback
-                        | RichBlockKind::ThematicBreak
+                    RichBlockKind::Raw(_) | RichBlockKind::RawFallback
                 ) {
                 RichBlockInteraction::EditInSplit
             } else if block.permits_identity_editing() {

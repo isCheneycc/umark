@@ -644,8 +644,10 @@ impl RichEditor {
                         && block.permits_identity_editing()
                         && block.kind == RichBlockKind::FencedCode
                 }
+                umark_render_model::RenderBlockKind::ThematicBreak => {
+                    block.kind == RichBlockKind::ThematicBreak
+                }
                 umark_render_model::RenderBlockKind::Table(_)
-                | umark_render_model::RenderBlockKind::ThematicBreak
                 | umark_render_model::RenderBlockKind::Raw(_) => false,
             }
         });
@@ -1666,12 +1668,46 @@ impl RichEditor {
     }
 
     fn source_anchor_window_y(&self, source_anchor: TextAnchor, cx: &App) -> Option<f32> {
+        self.caret_bounds_for_anchor(&self.state.layouts, source_anchor, cx)
+            .map(|bounds| f32::from(bounds.origin.y))
+    }
+
+    /// Caret rectangle for a source anchor, resolved against its owner block.
+    ///
+    /// A block-boundary visual offset is shared by the previous block's empty
+    /// separator row and the next block's first line, so a purely visual
+    /// lookup paints a caret that entered a block start (for example a
+    /// revealed `---` marker) one row above the block. Ownership follows the
+    /// source anchor: a caret inside the following block paints on that
+    /// block's line, while a caret resting on the blank source gap keeps the
+    /// separator row.
+    pub(crate) fn caret_bounds_for_anchor(
+        &self,
+        layouts: &[crate::editor_state::LaidOutRichBlock],
+        anchor: TextAnchor,
+        cx: &App,
+    ) -> Option<Bounds<Pixels>> {
         let projection = self.projection.as_ref()?;
         let visual = projection
-            .source_anchor_to_visual_utf16(self.document.read(cx), source_anchor)
+            .source_anchor_to_visual_utf16(self.document.read(cx), anchor)
             .ok()?;
-        crate::selection_geometry::caret_bounds(&self.state.layouts, visual)
-            .map(|bounds| f32::from(bounds.origin.y))
+        let owner = projection
+            .block_for_source(anchor.offset)
+            .filter(|block_index| {
+                projection.block(*block_index).is_some_and(|block| {
+                    anchor.offset > block.source_span.start()
+                        || (anchor.offset == block.source_span.start()
+                            && anchor.bias == AnchorBias::After)
+                })
+            });
+        if let Some(owner) = owner
+            && let Some(layout) = layouts.iter().find(|layout| layout.block_index == owner)
+            && let Some(bounds) =
+                crate::selection_geometry::caret_bounds(core::slice::from_ref(layout), visual)
+        {
+            return Some(bounds);
+        }
+        crate::selection_geometry::caret_bounds(layouts, visual)
     }
 
     fn preserved_viewport_anchor(
@@ -1798,7 +1834,7 @@ impl RichEditor {
         self.set_selection_with_reveal(selection, None, cx)
     }
 
-    fn set_navigation_selection(
+    pub(crate) fn set_navigation_selection(
         &mut self,
         selection: Selection,
         owner_block_index: usize,
@@ -3390,8 +3426,22 @@ impl RichEditor {
             } else {
                 current.ordered_span().start()
             };
-            let selection = Selection::collapsed_at(edge, AnchorBias::After);
-            if let Err(error) = self.set_selection(selection, cx) {
+            let owner_block_index = self
+                .projection
+                .as_ref()
+                .and_then(|projection| projection.block_for_source(edge));
+            let result = if let Some(owner_block_index) = owner_block_index {
+                let head = self.projection.as_ref().map_or(
+                    TextAnchor::new(edge, AnchorBias::After),
+                    |projection| {
+                        navigation_head_in_projection(projection, edge, forward, owner_block_index)
+                    },
+                );
+                self.set_navigation_selection(Selection::collapsed(head), owner_block_index, cx)
+            } else {
+                self.set_selection(Selection::collapsed_at(edge, AnchorBias::After), cx)
+            };
+            if let Err(error) = result {
                 self.record_error("cursor movement", error, cx);
             }
             return;
@@ -3399,12 +3449,22 @@ impl RichEditor {
         let result = self.horizontal_destination(current.head.offset, forward, cx);
         match result {
             Ok((destination, owner_block_index)) => {
-                let head = TextAnchor::new(
-                    destination,
-                    if forward {
-                        AnchorBias::After
-                    } else {
-                        AnchorBias::Before
+                let head = self.projection.as_ref().map_or(
+                    TextAnchor::new(
+                        destination,
+                        if forward {
+                            AnchorBias::After
+                        } else {
+                            AnchorBias::Before
+                        },
+                    ),
+                    |projection| {
+                        navigation_head_in_projection(
+                            projection,
+                            destination,
+                            forward,
+                            owner_block_index,
+                        )
                     },
                 );
                 let selection = if extend {
@@ -3443,15 +3503,28 @@ impl RichEditor {
         let result: Result<Option<(TextAnchor, Pixels, usize)>, RichEditorError> = (|| {
             let projection = self.require_projection()?;
             let current = self.state.selection;
-            let visual =
-                projection.source_anchor_to_visual_utf16(self.document.read(cx), current.head)?;
-            let current_block = projection
+            let assigned_block = projection
                 .block_for_source(current.head.offset)
                 .ok_or(RichEditorError::ProjectionPending)?;
             let viewport = self
                 .state
                 .viewport_bounds
                 .ok_or(RichEditorError::ProjectionPending)?;
+            if let Some(marker) =
+                crate::focused_syntax::thematic_break_marker_span(projection, assigned_block)
+                && forward
+                && current.head.offset < marker.start()
+            {
+                let preferred_x = self.preferred_vertical_x.unwrap_or(Pixels::ZERO);
+                return Ok(Some((
+                    TextAnchor::after(marker.start()),
+                    preferred_x,
+                    assigned_block,
+                )));
+            }
+            let current_block = assigned_block;
+            let visual =
+                projection.source_anchor_to_visual_utf16(self.document.read(cx), current.head)?;
             let current_layout = self.navigation_layout(current_block, viewport, window, cx)?;
             let current_line = current_layout
                 .lines
@@ -3502,6 +3575,19 @@ impl RichEditor {
                 let Some(adjacent) = adjacent else {
                     return Ok(None);
                 };
+                if let Some(destination) =
+                    thematic_break_navigation_destination(projection, adjacent)
+                {
+                    let preferred_x = self.preferred_vertical_x.or_else(|| {
+                        crate::selection_geometry::caret_bounds(
+                            core::slice::from_ref(&current_layout),
+                            visual,
+                        )
+                        .map(|bounds| bounds.origin.x)
+                    });
+                    let preferred_x = preferred_x.ok_or(RichEditorError::ProjectionPending)?;
+                    return Ok(Some((destination, preferred_x, adjacent)));
+                }
                 let layout = self.navigation_layout(adjacent, viewport, window, cx)?;
                 let indices = self.navigation_line_indices(projection, adjacent, &layout, cx)?;
                 let line_index = if forward {
@@ -3522,6 +3608,11 @@ impl RichEditor {
                 .map(|bounds| bounds.origin.x)
             });
             let preferred_x = preferred_x.ok_or(RichEditorError::ProjectionPending)?;
+            if let Some(destination) =
+                thematic_break_navigation_destination(projection, target_layout.block_index)
+            {
+                return Ok(Some((destination, preferred_x, target_layout.block_index)));
+            }
             let target = target_layout
                 .lines
                 .get(target_index)
@@ -3529,6 +3620,11 @@ impl RichEditor {
             let target_visual =
                 crate::selection_geometry::visual_utf16_for_line_x(target, preferred_x)
                     .ok_or(RichEditorError::ProjectionPending)?;
+            let target_visual = snap_vertical_target_off_atomics(
+                projection,
+                target_layout.block_index,
+                target_visual,
+            );
             let mut destination = projection.visual_utf16_to_source_anchor(
                 self.document.read(cx),
                 target_visual,
@@ -3549,6 +3645,12 @@ impl RichEditor {
                         .clamp(content.start().get(), content.end().get()),
                 );
             }
+            let destination = navigation_head_in_projection(
+                projection,
+                destination.offset,
+                forward,
+                target_layout.block_index,
+            );
             Ok(Some((destination, preferred_x, target_layout.block_index)))
         })();
         match result {
@@ -3657,6 +3759,26 @@ impl RichEditor {
                 })
                 .collect::<Vec<_>>()
         };
+        if matches!(block.kind, RichBlockKind::ThematicBreak) {
+            if let Some(marker) =
+                crate::focused_syntax::thematic_break_marker_span(projection, block_index)
+            {
+                let marker_visual = projection.source_anchor_to_visual_utf16(
+                    self.document.read(cx),
+                    TextAnchor::after(marker.start()),
+                )?;
+                if let Some(index) = layout.lines.iter().position(|line| {
+                    line.contains_visual_utf16(marker_visual)
+                        || line.next_visual_utf16_start == marker_visual
+                }) {
+                    return Ok(vec![index]);
+                }
+            }
+            if !layout.lines.is_empty() {
+                return Ok(vec![0]);
+            }
+            return Err(RichEditorError::ProjectionPending);
+        }
         if real_block_lines.is_empty() {
             return Err(RichEditorError::ProjectionPending);
         }
@@ -3769,6 +3891,14 @@ impl RichEditor {
             let block = projection
                 .block(block_index)
                 .ok_or(RichEditorError::ProjectionPending)?;
+            if matches!(block.kind, RichBlockKind::ThematicBreak) {
+                if let Some(destination) =
+                    thematic_break_horizontal_destination(document, block, from, forward)?
+                {
+                    return Ok((destination, block_index));
+                }
+                continue;
+            }
             if !block.permits_identity_editing() {
                 let edge = if forward {
                     block.source_span.end()
@@ -4637,11 +4767,99 @@ impl RichEditor {
         let Some(projection) = self.projection.as_ref() else {
             return;
         };
-        let hit_layout = self.state.layouts.iter().find(|layout| {
-            event.position.y >= layout.origin.y
-                && event.position.y <= layout.origin.y + layout.height
-        });
+        let hit_layout = self
+            .state
+            .layouts
+            .iter()
+            .filter(|layout| {
+                event.position.y >= layout.origin.y
+                    && event.position.y <= layout.origin.y + layout.height
+            })
+            .find(|layout| {
+                projection
+                    .block(layout.block_index)
+                    .is_some_and(|block| matches!(block.kind, RichBlockKind::ThematicBreak))
+            })
+            .or_else(|| {
+                self.state.layouts.iter().find(|layout| {
+                    event.position.y >= layout.origin.y
+                        && event.position.y <= layout.origin.y + layout.height
+                })
+            });
         let hit_block_index = hit_layout.map(|layout| layout.block_index);
+        let thematic_click = self
+            .state
+            .focused_syntax_hit_targets
+            .iter()
+            .rev()
+            .find(|target| {
+                target.unit_kind == crate::focused_syntax::FocusedSyntaxUnitKind::ThematicBreak
+                    && target.bounds.contains(&event.position)
+            })
+            .map(|target| target.owner_block_index)
+            .or(hit_block_index.filter(|index| {
+                projection
+                    .block(*index)
+                    .is_some_and(|block| matches!(block.kind, RichBlockKind::ThematicBreak))
+            }));
+        if let Some(block_index) = thematic_click {
+            let supported = self
+                .projection
+                .as_ref()
+                .and_then(|projection| projection.block(block_index))
+                .is_some_and(|block| {
+                    Self::block_supports_focused_syntax(self.parsed.as_deref(), block_index, block)
+                });
+            let source_span =
+                crate::focused_syntax::thematic_break_marker_span(projection, block_index)
+                    .or_else(|| projection.block(block_index).map(|block| block.source_span));
+            if supported && let Some(source_span) = source_span {
+                let anchor = TextAnchor::after(source_span.start());
+                let unit = crate::focused_syntax::FocusedSyntaxUnit {
+                    owner_block_index: block_index,
+                    source_span,
+                    unit_kind: crate::focused_syntax::FocusedSyntaxUnitKind::ThematicBreak,
+                };
+                let viewport_anchor = Some(PendingViewportAnchor::ensure_visible(
+                    anchor,
+                    DEFAULT_REVEAL_MARGIN,
+                ));
+                match self.activate_focused_syntax_region(anchor, Some(unit), viewport_anchor, cx) {
+                    Ok((crate::focused_syntax::FocusedSyntaxActivation::Activate(_), _)) => {
+                        self.drag_anchor = (event.click_count == 1).then_some(anchor);
+                        if let Err(error) =
+                            self.set_selection_without_reveal(Selection::collapsed(anchor), cx)
+                        {
+                            self.record_error("thematic break selection", error, cx);
+                        }
+                    }
+                    Ok((
+                        crate::focused_syntax::FocusedSyntaxActivation::RequiresSplit {
+                            source_span,
+                        },
+                        _,
+                    )) => {
+                        self.drag_anchor = None;
+                        if event.click_count >= 2 {
+                            cx.emit(RichEditorEvent::RequestEditInSplit { source_span });
+                        } else if let Err(error) = self.set_selection(
+                            crate::selection::from_ordered_span(
+                                source_span,
+                                false,
+                                AnchorBias::Before,
+                                AnchorBias::After,
+                            ),
+                            cx,
+                        ) {
+                            self.record_error("unsupported block selection", error, cx);
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(error) => self.record_error("thematic break activation", error, cx),
+                }
+                return;
+            }
+        }
         if let Some(layout) = hit_layout
             && let Some(block) = projection.block(layout.block_index)
         {
@@ -5414,14 +5632,8 @@ fn apply_pending_viewport_anchor(
     };
     let (caret, current_scroll, maximum_scroll) = {
         let editor = editor.read(cx);
-        let projection = editor
-            .projection
-            .as_ref()
-            .ok_or_else(|| String::from("viewport anchor requires an accepted projection"))?;
-        let visual = projection
-            .source_anchor_to_visual_utf16(editor.document.read(cx), pending.source_anchor)
-            .map_err(|error| format!("viewport anchor source mapping failed: {error}"))?;
-        let caret = crate::selection_geometry::caret_bounds(layouts, visual)
+        let caret = editor
+            .caret_bounds_for_anchor(layouts, pending.source_anchor, cx)
             .ok_or_else(|| String::from("viewport anchor is not mounted after bounded reflow"))?;
         let maximum =
             (editor.state.block_viewport.total_height() - f32::from(bounds.size.height)).max(0.0);
@@ -5733,19 +5945,9 @@ impl Element for RichEditorElement {
             && self.editor.read(cx).state.focus_handle.is_focused(window)
             && self.editor.read(cx).caret_visible
         {
-            let visual = {
-                let editor = self.editor.read(cx);
-                editor.projection.as_ref().and_then(|projection| {
-                    projection
-                        .source_anchor_to_visual_utf16(
-                            editor.document.read(cx),
-                            editor.state.selection.head,
-                        )
-                        .ok()
-                })
-            };
-            visual
-                .and_then(|visual| crate::selection_geometry::caret_bounds(&layouts, visual))
+            let editor = self.editor.read(cx);
+            editor
+                .caret_bounds_for_anchor(&layouts, editor.state.selection.head, cx)
                 .map(|rect| fill(rect, palette.caret))
         } else {
             None
@@ -5779,9 +5981,28 @@ impl Element for RichEditorElement {
         if let Some(background) = prepaint.background.take() {
             window.paint_quad(background);
         }
+        let inline_code_pill =
+            crate::theme::RichPalette::new(&self.editor.read(cx).state.theme).inline_code_background;
         window.with_content_mask(Some(prepaint.content_mask), |window| {
             for background in prepaint.structured.backgrounds.drain(..) {
                 window.paint_quad(background);
+            }
+            for layout in &prepaint.layouts {
+                if prepaint
+                    .structured
+                    .suppressed_text_blocks
+                    .contains(&layout.block_index)
+                {
+                    continue;
+                }
+                let hidden = prepaint
+                    .structured
+                    .hidden_visual_ranges
+                    .get(&layout.block_index)
+                    .map_or(&[][..], Vec::as_slice);
+                for line in &layout.lines {
+                    paint_inline_code_pills(line, hidden, inline_code_pill, window);
+                }
             }
             for selection in prepaint.selections.drain(..) {
                 window.paint_quad(selection);
@@ -5886,12 +6107,12 @@ impl Element for RichEditorElement {
     }
 }
 
-fn paint_projected_line(
+/// Line-local UTF-8 ranges that survive the hidden-range exclusions, in the
+/// exact order the text fragments are painted.
+fn visible_line_ranges(
     line: &crate::editor_state::LaidOutRichLine,
     hidden: &[Range<usize>],
-    window: &mut Window,
-    cx: &mut App,
-) -> Result<(), String> {
+) -> Result<Vec<Range<usize>>, String> {
     let line_start = line.visual_utf8_start.get();
     let line_end = line_start
         .checked_add(line.boundaries.len_utf8())
@@ -5905,18 +6126,90 @@ fn paint_projected_line(
         })
         .collect::<Vec<_>>();
     exclusions.sort_by_key(|range| (range.start, range.end));
+    let mut visible = Vec::with_capacity(exclusions.len().saturating_add(1));
     let mut cursor = 0usize;
     for exclusion in exclusions {
         let start = exclusion.start.max(cursor).min(line.boundaries.len_utf8());
         if cursor < start {
-            paint_shaped_fragment(line, cursor..start, window, cx)?;
+            visible.push(cursor..start);
         }
         cursor = cursor.max(exclusion.end.min(line.boundaries.len_utf8()));
     }
     if cursor < line.boundaries.len_utf8() {
-        paint_shaped_fragment(line, cursor..line.boundaries.len_utf8(), window, cx)?;
+        visible.push(cursor..line.boundaries.len_utf8());
+    }
+    Ok(visible)
+}
+
+fn paint_projected_line(
+    line: &crate::editor_state::LaidOutRichLine,
+    hidden: &[Range<usize>],
+    window: &mut Window,
+    cx: &mut App,
+) -> Result<(), String> {
+    for range in visible_line_ranges(line, hidden)? {
+        paint_shaped_fragment(line, range, window, cx)?;
     }
     Ok(())
+}
+
+/// Horizontal padding a pill extends past its code glyphs on each side.
+const INLINE_CODE_PILL_OUTSET_X: f32 = 2.0;
+/// Vertical inset from the logical line box on both the top and bottom edge.
+const INLINE_CODE_PILL_INSET_Y: f32 = 2.0;
+/// Pill corner radius, matching the QuickLook preview inline-code chip.
+const INLINE_CODE_PILL_RADIUS: f32 = 4.0;
+
+/// Paints one rounded background pill behind every visible inline-code range
+/// of the line. Runs before selection quads so an active selection stays
+/// readable on top of the pill.
+fn paint_inline_code_pills(
+    line: &crate::editor_state::LaidOutRichLine,
+    hidden: &[Range<usize>],
+    color: gpui::Hsla,
+    window: &mut Window,
+) {
+    if line.inline_code_ranges.is_empty() {
+        return;
+    }
+    let visible = match visible_line_ranges(line, hidden) {
+        Ok(visible) => visible,
+        Err(error) => {
+            eprintln!("rich editor inline-code pill skipped: {error}");
+            return;
+        }
+    };
+    let paint = |window: &mut Window| {
+        for code in &line.inline_code_ranges {
+            for fragment in &visible {
+                let start = code.start.max(fragment.start);
+                let end = code.end.min(fragment.end);
+                if start >= end {
+                    continue;
+                }
+                let text_x = line.origin.x + line.text_inset_x;
+                let x_start = text_x + line.shaped.x_for_index(start);
+                let x_end = text_x + line.shaped.x_for_index(end);
+                let bounds = Bounds {
+                    origin: point(
+                        x_start - px(INLINE_CODE_PILL_OUTSET_X),
+                        line.origin.y + px(INLINE_CODE_PILL_INSET_Y),
+                    ),
+                    size: size(
+                        x_end - x_start + px(INLINE_CODE_PILL_OUTSET_X * 2.0),
+                        line.height - px(INLINE_CODE_PILL_INSET_Y * 2.0),
+                    ),
+                };
+                window.paint_quad(fill(bounds, color).corner_radii(px(INLINE_CODE_PILL_RADIUS)));
+            }
+        }
+    };
+    match line.text_clip_bounds {
+        Some(bounds) => {
+            window.with_content_mask(Some(ContentMask { bounds }), |window| paint(window));
+        }
+        None => paint(window),
+    }
 }
 
 fn paint_shaped_fragment(
@@ -6658,6 +6951,167 @@ pub(crate) fn focused_syntax_hit_target_for_point(
         })
 }
 
+fn thematic_break_navigation_destination(
+    projection: &RichProjection,
+    block_index: usize,
+) -> Option<TextAnchor> {
+    crate::focused_syntax::thematic_break_marker_span(projection, block_index)
+        .map(|span| TextAnchor::after(span.start()))
+}
+
+/// Snaps a vertical-navigation landing offset off an atomic segment interior.
+///
+/// The preferred-x landing position can fall strictly inside an atomic
+/// semantic spelling (a rendered list marker, checkbox, or image). Those
+/// interiors are intentionally unmapped, so without snapping the whole
+/// vertical move fails and the caret refuses to leave its line. Pointer
+/// hit-testing already resolves such positions to the nearer edge; keyboard
+/// landings follow the same rule.
+fn snap_vertical_target_off_atomics(
+    projection: &RichProjection,
+    block_index: usize,
+    visual: crate::visual_text_index::VisualUtf16Offset,
+) -> crate::visual_text_index::VisualUtf16Offset {
+    let Some(block) = projection.block(block_index) else {
+        return visual;
+    };
+    let Some(prefix) = projection.visual_index().block(block_index) else {
+        return visual;
+    };
+    let base = prefix.utf16_start().get();
+    let Some(local) = visual.get().checked_sub(base) else {
+        return visual;
+    };
+    for segment in block.visual_map.segments() {
+        if !matches!(
+            segment.kind(),
+            crate::projection_map::VisualSegmentKind::AtomicSemantic
+        ) {
+            continue;
+        }
+        let range = segment.visual_utf16_range();
+        let (start, end) = (range.start().get(), range.end().get());
+        if local > start && local < end {
+            let snapped = if local - start <= end - local {
+                start
+            } else {
+                end
+            };
+            return crate::visual_text_index::VisualUtf16Offset::new(base + snapped);
+        }
+    }
+    visual
+}
+
+/// Chooses the anchor bias that keeps a navigation destination owned by the
+/// block it visually landed in.
+///
+/// Direction-derived bias reads a caret on a block's exclusive end as
+/// resting on the inter-block gap, so ownership-gated syntax units (list
+/// items, quote paragraphs, thematic breaks) refused to reveal there even
+/// though the pointer path activates the same position through geometry
+/// hit-targets. The direction default stays authoritative unless only the
+/// flipped bias makes the owner block accept the head, which keeps interior
+/// motion, gap-resting carets, and unsupported structures unchanged.
+fn navigation_head_in_projection(
+    projection: &RichProjection,
+    destination: Utf8Offset,
+    forward: bool,
+    owner_block_index: usize,
+) -> TextAnchor {
+    let default_bias = if forward {
+        AnchorBias::After
+    } else {
+        AnchorBias::Before
+    };
+    let flipped_bias = if forward {
+        AnchorBias::Before
+    } else {
+        AnchorBias::After
+    };
+    let owned = |bias: AnchorBias| {
+        crate::focused_syntax::focused_syntax_unit_in_block_at_head(
+            projection,
+            owner_block_index,
+            TextAnchor::new(destination, bias),
+        )
+        .is_ok()
+    };
+    if !owned(default_bias) && owned(flipped_bias) {
+        TextAnchor::new(destination, flipped_bias)
+    } else {
+        TextAnchor::new(destination, default_bias)
+    }
+}
+
+fn thematic_break_horizontal_destination(
+    document: &DocumentBuffer,
+    block: &crate::projection::RichBlockProjection,
+    from: Utf8Offset,
+    forward: bool,
+) -> Result<Option<Utf8Offset>, RichEditorError> {
+    let segments: Box<dyn Iterator<Item = &crate::projection_map::VisualSegment>> = if forward {
+        Box::new(block.visual_map.segments().iter())
+    } else {
+        Box::new(block.visual_map.segments().iter().rev())
+    };
+    for segment in segments {
+        let crate::projection_map::VisualSource::Span(span) = segment.source() else {
+            continue;
+        };
+        if forward && span.end() <= from {
+            continue;
+        }
+        if !forward && span.start() >= from {
+            continue;
+        }
+        match segment.kind() {
+            crate::projection_map::VisualSegmentKind::EditableIdentity => {
+                if !span.contains_inclusive_end(from) {
+                    return Ok(Some(if forward { span.start() } else { span.end() }));
+                }
+                let fragment = document.slice_to_string(span)?;
+                let destination = if forward {
+                    crate::cursor::next_grapheme(&fragment, span, from)?
+                } else {
+                    crate::cursor::previous_grapheme(&fragment, span, from)?
+                };
+                if let Some(destination) = destination {
+                    return Ok(Some(destination));
+                }
+            }
+            crate::projection_map::VisualSegmentKind::AtomicSemantic => {
+                // Entering the unfocused marker lands on the near edge so the
+                // reveal can bind the caret to the unit; leaving an interior
+                // position still snaps to the far edge in one step.
+                return Ok(Some(if forward {
+                    if from < span.start() {
+                        span.start()
+                    } else {
+                        span.end()
+                    }
+                } else if from > span.end() {
+                    span.end()
+                } else {
+                    span.start()
+                }));
+            }
+            crate::projection_map::VisualSegmentKind::HiddenMarker
+            | crate::projection_map::VisualSegmentKind::SyntheticReadOnly
+            | crate::projection_map::VisualSegmentKind::BlockSeparator => {}
+        }
+    }
+    if (forward && block.source_span.end() > from) || (!forward && block.source_span.start() < from)
+    {
+        return Ok(Some(if forward {
+            block.source_span.end()
+        } else {
+            block.source_span.start()
+        }));
+    }
+    Ok(None)
+}
+
 fn focused_syntax_hit_targets_for_layouts(
     editor: &RichEditor,
     layouts: &[crate::editor_state::LaidOutRichBlock],
@@ -6679,6 +7133,9 @@ fn focused_syntax_hit_targets_for_layouts(
             }
             RichBlockKind::Heading(_) => {
                 Some(crate::focused_syntax::FocusedSyntaxUnitKind::Heading)
+            }
+            RichBlockKind::ThematicBreak => {
+                Some(crate::focused_syntax::FocusedSyntaxUnitKind::ThematicBreak)
             }
             _ => None,
         };
@@ -6781,9 +7238,14 @@ fn append_focused_syntax_hit_targets_for_range(
             || (line.origin.x + line.text_inset_x).max(viewport.origin.x),
             |bounds| bounds.origin.x.max(viewport.origin.x),
         );
-        let right = line.interaction_bounds.map_or(viewport_right, |bounds| {
-            (bounds.origin.x + bounds.size.width).min(viewport_right)
-        });
+        let right = if unit.unit_kind == crate::focused_syntax::FocusedSyntaxUnitKind::ThematicBreak
+        {
+            viewport_right
+        } else {
+            line.interaction_bounds.map_or(viewport_right, |bounds| {
+                (bounds.origin.x + bounds.size.width).min(viewport_right)
+            })
+        };
         if left >= right {
             continue;
         }
@@ -7173,6 +7635,7 @@ fn shape_block(
                 horizontal_scroll_owner: code_owner,
                 shaped,
                 height: line_height,
+                inline_code_ranges: inline_code_ranges_for_line(block, local_start, local_end),
             });
         }
     }
@@ -7344,6 +7807,29 @@ fn effective_content_span(block: &crate::projection::RichBlockProjection) -> Sou
     }
 }
 
+/// Line-local UTF-8 ranges of inline-code style runs intersecting the
+/// block-local slice `line_start..line_end`. The paint phase draws one
+/// rounded background pill behind each returned range.
+pub(crate) fn inline_code_ranges_for_line(
+    block: &crate::projection::RichBlockProjection,
+    line_start: usize,
+    line_end: usize,
+) -> Vec<Range<usize>> {
+    let mut ranges: Vec<Range<usize>> = Vec::new();
+    for style in &block.style_runs {
+        if style.kind != crate::projection::RichStyleKind::InlineCode {
+            continue;
+        }
+        let start = style.range.start().get().max(line_start);
+        let end = style.range.end().get().min(line_end);
+        if start < end {
+            ranges.push((start - line_start)..(end - line_start));
+        }
+    }
+    ranges.sort_by_key(|range| (range.start, range.end));
+    ranges
+}
+
 pub(crate) fn text_runs_for_line(
     theme: &UmarkTheme,
     block: &crate::projection::RichBlockProjection,
@@ -7382,7 +7868,6 @@ pub(crate) fn text_runs_for_line(
             (start < end).then(|| {
                 let mut font = base_font.clone();
                 let mut color = base_color;
-                let mut background_color = None;
                 let mut strikethrough = None;
                 for style in &block.style_runs {
                     if style.range.start().get() > start || style.range.end().get() < end {
@@ -7408,7 +7893,9 @@ pub(crate) fn text_runs_for_line(
                             font.family = crate::theme::font_family(&metrics.font);
                             font.weight = crate::theme::font_weight(metrics.weight);
                             color = palette.inline_code_text;
-                            background_color = Some(palette.inline_code_background);
+                            // The background pill is painted separately with
+                            // rounded corners; a flat TextRun background would
+                            // cover those corners with a square quad.
                         }
                         crate::projection::RichStyleKind::Link => color = palette.link,
                         crate::projection::RichStyleKind::Raw => color = palette.raw_text,
@@ -7448,7 +7935,7 @@ pub(crate) fn text_runs_for_line(
                     len: end - start,
                     font,
                     color,
-                    background_color,
+                    background_color: None,
                     underline: None,
                     strikethrough,
                 }

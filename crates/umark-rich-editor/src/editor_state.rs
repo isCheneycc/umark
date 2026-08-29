@@ -40,6 +40,9 @@ pub struct LaidOutRichLine {
     pub shaped: gpui::ShapedLine,
     /// Allocated logical-line height.
     pub height: Pixels,
+    /// Line-local UTF-8 ranges of rendered inline-code content, painted as
+    /// rounded background pills behind the shaped text.
+    pub inline_code_ranges: Vec<core::ops::Range<usize>>,
 }
 
 impl LaidOutRichLine {

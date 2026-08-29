@@ -786,10 +786,10 @@ impl RichProjection {
         if block.source_span.is_empty() && block.source_span.start() == head.offset {
             return Some(candidate);
         }
-        if block.source_span.end() == head.offset {
-            if candidate + 1 == self.blocks.len() || head.bias == AnchorBias::Before {
-                return Some(candidate);
-            }
+        if block.source_span.end() == head.offset
+            && (candidate + 1 == self.blocks.len() || head.bias == AnchorBias::Before)
+        {
+            return Some(candidate);
         }
         None
     }
@@ -1147,6 +1147,7 @@ fn remap_focused_semantic_regions(
                     crate::semantic_projection::RichSemanticRegionKind::BulletMarker
                         | crate::semantic_projection::RichSemanticRegionKind::TaskCheckbox(_)
                         | crate::semantic_projection::RichSemanticRegionKind::Image(_)
+                        | crate::semantic_projection::RichSemanticRegionKind::ThematicBreak
                 ))
         })
         .map(|region| {

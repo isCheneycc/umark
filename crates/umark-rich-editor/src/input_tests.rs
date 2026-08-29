@@ -325,6 +325,271 @@ fn vertical_navigation_crosses_fenced_code_chrome_in_both_directions(cx: &mut Te
 }
 
 #[gpui::test]
+fn vertical_navigation_into_a_heading_reveals_its_source(cx: &mut TestAppContext) {
+    let source = "paragraph\n\n## Heading\n";
+    let heading = source
+        .find("Heading")
+        .unwrap_or_else(|| panic!("heading needle"));
+    let (editor, window_cx) = cx.add_window_view(|window, cx| {
+        let document = cx.new(|_| DocumentBuffer::from_text(source));
+        let parsed = Arc::new(parse(document.read(cx)));
+        crate::editor::RichEditor::new(document, parsed, umark_theme::umark_light(), window, cx)
+            .unwrap_or_else(|error| panic!("heading keyboard editor: {error}"))
+    });
+    window_cx.update(|window, cx| window.draw(cx).clear(cx));
+    window_cx.update(|window, cx| window.draw(cx).clear(cx));
+
+    editor.update_in(window_cx, |editor, window, cx| {
+        editor
+            .set_selection(collapsed("paragraph".len()), cx)
+            .unwrap_or_else(|error| panic!("set paragraph selection: {error}"));
+        assert!(editor.focused_syntax_region().is_none());
+        editor.move_vertical(true, false, window, cx);
+    });
+
+    editor.read_with(window_cx, |editor, cx| {
+        assert_eq!(
+            source_line_for_offset(source, editor.selection().head.offset),
+            source_line_for_offset(source, Utf8Offset::new(heading)),
+            "ArrowDown must enter the heading line"
+        );
+        let focused = editor
+            .focused_syntax_region()
+            .unwrap_or_else(|| panic!("ArrowDown into a heading must reveal source"));
+        assert_eq!(
+            focused.unit_kind,
+            crate::focused_syntax::FocusedSyntaxUnitKind::Heading
+        );
+        assert!(
+            projected_block_text(
+                editor.projection().unwrap_or_else(|| panic!("projection")),
+                editor.document().read(cx),
+                focused.block_index(),
+            )
+            .starts_with("##")
+        );
+    });
+}
+
+#[gpui::test]
+fn vertical_navigation_into_a_thematic_break_reveals_its_source(cx: &mut TestAppContext) {
+    let source = "above\n\n---\n\nbelow";
+    let marker = source
+        .find("---")
+        .unwrap_or_else(|| panic!("thematic marker"));
+    let (editor, window_cx) = cx.add_window_view(|window, cx| {
+        let document = cx.new(|_| DocumentBuffer::from_text(source));
+        let parsed = Arc::new(parse(document.read(cx)));
+        crate::editor::RichEditor::new(document, parsed, umark_theme::umark_light(), window, cx)
+            .unwrap_or_else(|error| panic!("thematic keyboard editor: {error}"))
+    });
+    window_cx.update(|window, cx| window.draw(cx).clear(cx));
+    window_cx.update(|window, cx| window.draw(cx).clear(cx));
+
+    editor.update_in(window_cx, |editor, window, cx| {
+        editor
+            .set_selection(collapsed("above".len()), cx)
+            .unwrap_or_else(|error| panic!("set paragraph selection: {error}"));
+        editor.move_vertical(true, false, window, cx);
+    });
+
+    editor.read_with(window_cx, |editor, cx| {
+        assert_eq!(
+            source_line_for_offset(source, editor.selection().head.offset),
+            source_line_for_offset(source, Utf8Offset::new(marker)),
+            "ArrowDown must enter the thematic-break line"
+        );
+        let focused = editor
+            .focused_syntax_region()
+            .unwrap_or_else(|| panic!("ArrowDown onto a divider must reveal ---"));
+        assert_eq!(
+            focused.unit_kind,
+            crate::focused_syntax::FocusedSyntaxUnitKind::ThematicBreak
+        );
+        assert_eq!(
+            projected_block_text(
+                editor.projection().unwrap_or_else(|| panic!("projection")),
+                editor.document().read(cx),
+                focused.block_index(),
+            ),
+            "---"
+        );
+    });
+}
+
+#[gpui::test]
+fn horizontal_navigation_into_a_thematic_break_reveals_its_source(cx: &mut TestAppContext) {
+    let source = "above\n\n---\n\nbelow";
+    let marker = source
+        .find("---")
+        .unwrap_or_else(|| panic!("thematic marker"));
+    let (editor, window_cx) = cx.add_window_view(|window, cx| {
+        let document = cx.new(|_| DocumentBuffer::from_text(source));
+        let parsed = Arc::new(parse(document.read(cx)));
+        crate::editor::RichEditor::new(document, parsed, umark_theme::umark_light(), window, cx)
+            .unwrap_or_else(|error| panic!("thematic horizontal editor: {error}"))
+    });
+    window_cx.update(|window, cx| window.draw(cx).clear(cx));
+    window_cx.update(|window, cx| window.draw(cx).clear(cx));
+
+    editor.update(window_cx, |editor, cx| {
+        editor
+            .set_selection(collapsed("above".len()), cx)
+            .unwrap_or_else(|error| panic!("set paragraph selection: {error}"));
+        editor.move_horizontal(true, false, cx);
+    });
+
+    editor.read_with(window_cx, |editor, cx| {
+        assert_eq!(
+            editor.selection().head.offset,
+            Utf8Offset::new(marker),
+            "ArrowRight must land on the thematic-break marker"
+        );
+        let focused = editor
+            .focused_syntax_region()
+            .unwrap_or_else(|| panic!("ArrowRight onto a divider must reveal ---"));
+        assert_eq!(
+            focused.unit_kind,
+            crate::focused_syntax::FocusedSyntaxUnitKind::ThematicBreak
+        );
+        assert_eq!(
+            projected_block_text(
+                editor.projection().unwrap_or_else(|| panic!("projection")),
+                editor.document().read(cx),
+                focused.block_index(),
+            ),
+            "---"
+        );
+    });
+}
+
+#[gpui::test]
+fn clicking_a_thematic_break_reveals_its_source_instead_of_selecting_the_divider(
+    cx: &mut TestAppContext,
+) {
+    let source = "above\n\n---\n\nbelow";
+    let (editor, window_cx) = cx.add_window_view(|window, cx| {
+        let document = cx.new(|_| DocumentBuffer::from_text(source));
+        let parsed = Arc::new(parse(document.read(cx)));
+        crate::editor::RichEditor::new(document, parsed, umark_theme::umark_light(), window, cx)
+            .unwrap_or_else(|error| panic!("thematic click editor: {error}"))
+    });
+    window_cx.update(|window, cx| window.draw(cx).clear(cx));
+    window_cx.update(|window, cx| window.draw(cx).clear(cx));
+
+    let point = editor.read_with(window_cx, |editor, _| {
+        let projection = editor
+            .projection()
+            .unwrap_or_else(|| panic!("thematic click projection"));
+        let block_index = projection
+            .blocks()
+            .iter()
+            .position(|block| matches!(block.kind, RichBlockKind::ThematicBreak))
+            .unwrap_or_else(|| panic!("thematic-break block"));
+        let layout = editor
+            .state_ref()
+            .layouts
+            .iter()
+            .find(|layout| layout.block_index == block_index)
+            .unwrap_or_else(|| panic!("mounted thematic-break layout"));
+        let viewport = editor
+            .viewport_bounds()
+            .unwrap_or_else(|| panic!("mounted thematic-break viewport"));
+        gpui::point(
+            viewport.origin.x + viewport.size.width / 2.0,
+            layout.origin.y + layout.height / 2.0,
+        )
+    });
+    window_cx.simulate_click(point, Modifiers::default());
+
+    editor.read_with(window_cx, |editor, cx| {
+        let marker = source
+            .find("---")
+            .unwrap_or_else(|| panic!("thematic marker"));
+        let focused = editor.focused_syntax_region().unwrap_or_else(|| {
+            panic!(
+                "clicking a divider must reveal ---; last_error={:?}",
+                editor.last_error()
+            )
+        });
+        assert_eq!(
+            focused.unit_kind,
+            crate::focused_syntax::FocusedSyntaxUnitKind::ThematicBreak
+        );
+        assert_eq!(
+            editor.selection().head.offset,
+            Utf8Offset::new(marker),
+            "clicking a divider must place the caret on ---"
+        );
+        assert_eq!(
+            projected_block_text(
+                editor.projection().unwrap_or_else(|| panic!("projection")),
+                editor.document().read(cx),
+                focused.block_index(),
+            ),
+            "---"
+        );
+        assert!(
+            editor.selection().is_collapsed(),
+            "clicking a divider must not leave a whole-span selection overlay"
+        );
+    });
+}
+
+#[gpui::test]
+fn arrow_down_from_the_blank_line_above_a_divider_enters_the_marker(cx: &mut TestAppContext) {
+    let source = "above\n\n---\n\n## Heading\n";
+    let marker = source
+        .find("---")
+        .unwrap_or_else(|| panic!("thematic marker"));
+    let blank_above = marker
+        .checked_sub(1)
+        .unwrap_or_else(|| panic!("blank line above divider"));
+    let (editor, window_cx) = cx.add_window_view(|window, cx| {
+        let document = cx.new(|_| DocumentBuffer::from_text(source));
+        let parsed = Arc::new(parse(document.read(cx)));
+        crate::editor::RichEditor::new(document, parsed, umark_theme::umark_light(), window, cx)
+            .unwrap_or_else(|error| panic!("blank-above thematic editor: {error}"))
+    });
+    window_cx.update(|window, cx| window.draw(cx).clear(cx));
+    window_cx.update(|window, cx| window.draw(cx).clear(cx));
+
+    editor.update_in(window_cx, |editor, window, cx| {
+        editor
+            .set_selection(collapsed(blank_above), cx)
+            .unwrap_or_else(|error| panic!("set blank-line selection: {error}"));
+        assert!(
+            editor.focused_syntax_region().is_none(),
+            "a caret above the divider must not reveal ---"
+        );
+        editor.move_vertical(true, false, window, cx);
+    });
+
+    editor.read_with(window_cx, |editor, cx| {
+        assert_eq!(
+            editor.selection().head.offset,
+            Utf8Offset::new(marker),
+            "ArrowDown from the blank line must land on ---"
+        );
+        let focused = editor
+            .focused_syntax_region()
+            .unwrap_or_else(|| panic!("ArrowDown from the blank line must reveal ---"));
+        assert_eq!(
+            focused.unit_kind,
+            crate::focused_syntax::FocusedSyntaxUnitKind::ThematicBreak
+        );
+        assert_eq!(
+            projected_block_text(
+                editor.projection().unwrap_or_else(|| panic!("projection")),
+                editor.document().read(cx),
+                focused.block_index(),
+            ),
+            "---"
+        );
+    });
+}
+
+#[gpui::test]
 fn horizontal_navigation_into_rendered_inline_image_reveals_its_source(cx: &mut TestAppContext) {
     let source = "before ![alt](image.png) after";
     let image_start = source
@@ -4242,9 +4507,15 @@ fn semantic_inline_style_runs_reach_gpui_text_runs() {
             .any(|run| run.font.weight == gpui::FontWeight::BOLD)
     );
     assert!(runs.iter().any(|run| run.strikethrough.is_some()));
+    let code_font = crate::theme::font_family(&theme.typography.markdown.inline_code.font);
     assert!(
         runs.iter()
-            .any(|run| run.background_color == Some(palette.inline_code_background))
+            .any(|run| run.font.family == code_font && run.color == palette.inline_code_text),
+        "inline code must switch to the monospace code font and color"
+    );
+    assert!(
+        runs.iter().all(|run| run.background_color.is_none()),
+        "inline code background is painted as a rounded pill, not a flat run background"
     );
     assert!(runs.iter().any(|run| run.color == palette.link));
     assert_eq!(
@@ -4257,6 +4528,409 @@ fn semantic_inline_style_runs_reach_gpui_text_runs() {
 fn entity_input_handler_is_implemented_for_rich_editor() {
     fn assert_handler<T: gpui::EntityInputHandler>() {}
     assert_handler::<crate::RichEditor>();
+}
+
+#[gpui::test]
+fn caret_entering_a_divider_paints_on_the_marker_line_not_the_row_above(cx: &mut TestAppContext) {
+    let source = "above\n\n---\n\n## Heading\n";
+    let marker = source
+        .find("---")
+        .unwrap_or_else(|| panic!("thematic marker"));
+    let (editor, window_cx) = cx.add_window_view(|window, cx| {
+        let document = cx.new(|_| DocumentBuffer::from_text(source));
+        let parsed = Arc::new(parse(document.read(cx)));
+        crate::editor::RichEditor::new(document, parsed, umark_theme::umark_light(), window, cx)
+            .unwrap_or_else(|error| panic!("caret geometry editor: {error}"))
+    });
+    window_cx.update(|window, cx| window.draw(cx).clear(cx));
+    window_cx.update(|window, cx| window.draw(cx).clear(cx));
+
+    let caret_and_marker_rows = |window_cx: &mut gpui::VisualTestContext| {
+        window_cx.update(|window, cx| window.draw(cx).clear(cx));
+        editor.read_with(window_cx, |editor, cx| {
+            let projection = editor.projection().unwrap_or_else(|| panic!("projection"));
+            let thematic = projection
+                .blocks()
+                .iter()
+                .position(|block| matches!(block.kind, RichBlockKind::ThematicBreak))
+                .unwrap_or_else(|| panic!("thematic block"));
+            let layouts = &editor.state_ref().layouts;
+            let marker_row = layouts
+                .iter()
+                .find(|layout| layout.block_index == thematic)
+                .and_then(|layout| layout.lines.first())
+                .map(|line| line.origin.y)
+                .unwrap_or_else(|| panic!("mounted thematic line"));
+            let caret_row = editor
+                .caret_bounds_for_anchor(layouts, editor.selection().head, cx)
+                .map(|bounds| bounds.origin.y)
+                .unwrap_or_else(|| panic!("mounted caret"));
+            (caret_row, marker_row)
+        })
+    };
+
+    // ArrowDown from the paragraph must paint the caret on the revealed
+    // marker line, not on the empty separator row above the divider.
+    editor.update_in(window_cx, |editor, window, cx| {
+        editor
+            .set_selection(collapsed(3), cx)
+            .unwrap_or_else(|error| panic!("set paragraph selection: {error}"));
+        editor.move_vertical(true, false, window, cx);
+    });
+    editor.read_with(window_cx, |editor, _| {
+        assert_eq!(editor.selection().head.offset, Utf8Offset::new(marker));
+    });
+    let (caret_row, marker_row) = caret_and_marker_rows(window_cx);
+    assert_eq!(
+        caret_row, marker_row,
+        "ArrowDown into a divider must paint the caret on the --- line"
+    );
+
+    // Clicking the divider must also paint the caret on the marker line.
+    editor.update_in(window_cx, |editor, _, cx| {
+        editor
+            .set_selection(collapsed(source.find("Heading").unwrap_or_default()), cx)
+            .unwrap_or_else(|error| panic!("set heading selection: {error}"));
+    });
+    window_cx.update(|window, cx| window.draw(cx).clear(cx));
+    let point = editor.read_with(window_cx, |editor, _| {
+        let projection = editor.projection().unwrap_or_else(|| panic!("projection"));
+        let thematic = projection
+            .blocks()
+            .iter()
+            .position(|block| matches!(block.kind, RichBlockKind::ThematicBreak))
+            .unwrap_or_else(|| panic!("thematic block"));
+        let layout = editor
+            .state_ref()
+            .layouts
+            .iter()
+            .find(|layout| layout.block_index == thematic)
+            .unwrap_or_else(|| panic!("mounted thematic layout"));
+        let viewport = editor
+            .viewport_bounds()
+            .unwrap_or_else(|| panic!("viewport"));
+        gpui::point(
+            viewport.origin.x + viewport.size.width / 2.0,
+            layout.origin.y + layout.height / 2.0,
+        )
+    });
+    window_cx.simulate_click(point, Modifiers::default());
+    editor.read_with(window_cx, |editor, _| {
+        assert_eq!(editor.selection().head.offset, Utf8Offset::new(marker));
+    });
+    let (caret_row, marker_row) = caret_and_marker_rows(window_cx);
+    assert_eq!(
+        caret_row, marker_row,
+        "clicking a divider must paint the caret on the --- line"
+    );
+
+    // A caret resting on the blank source gap above the divider keeps the
+    // separator row and must not jump down onto the marker line.
+    editor.update_in(window_cx, |editor, _, cx| {
+        editor
+            .set_selection(collapsed(marker - 1), cx)
+            .unwrap_or_else(|error| panic!("set blank-gap selection: {error}"));
+    });
+    let (caret_row, marker_row) = caret_and_marker_rows(window_cx);
+    assert!(
+        caret_row < marker_row,
+        "a blank-gap caret must stay on the separator row above the divider"
+    );
+    editor.read_with(window_cx, |editor, _| {
+        assert!(
+            editor.focused_syntax_region().is_none(),
+            "a blank-gap caret must not reveal ---"
+        );
+    });
+}
+
+#[gpui::test]
+fn walking_right_through_a_revealed_divider_keeps_the_marker_visible(cx: &mut TestAppContext) {
+    let source = "above\n\n---\n\nbelow";
+    let marker = source
+        .find("---")
+        .unwrap_or_else(|| panic!("thematic marker"));
+    let below = source.find("below").unwrap_or_else(|| panic!("below"));
+    let (editor, window_cx) = cx.add_window_view(|window, cx| {
+        let document = cx.new(|_| DocumentBuffer::from_text(source));
+        let parsed = Arc::new(parse(document.read(cx)));
+        crate::editor::RichEditor::new(document, parsed, umark_theme::umark_light(), window, cx)
+            .unwrap_or_else(|error| panic!("divider walk editor: {error}"))
+    });
+    window_cx.update(|window, cx| window.draw(cx).clear(cx));
+    window_cx.update(|window, cx| window.draw(cx).clear(cx));
+
+    editor.update(window_cx, |editor, cx| {
+        editor
+            .set_selection(collapsed("above".len()), cx)
+            .unwrap_or_else(|error| panic!("set paragraph selection: {error}"));
+        editor.move_horizontal(true, false, cx);
+    });
+    let assert_revealed = |window_cx: &mut gpui::VisualTestContext,
+                           expected_offset: usize,
+                           expected_bias: AnchorBias,
+                           step: &str| {
+        editor.read_with(window_cx, |editor, _| {
+            assert_eq!(
+                (editor.selection().head.offset, editor.selection().head.bias),
+                (Utf8Offset::new(expected_offset), expected_bias),
+                "unexpected head after {step}"
+            );
+            let focused = editor
+                .focused_syntax_region()
+                .unwrap_or_else(|| panic!("divider must stay revealed after {step}"));
+            assert_eq!(
+                focused.unit_kind,
+                crate::focused_syntax::FocusedSyntaxUnitKind::ThematicBreak
+            );
+        });
+    };
+    assert_revealed(window_cx, marker, AnchorBias::After, "entering the marker");
+
+    // Walking to the exclusive marker end must keep the reveal active and
+    // bind the caret to the marker via a Before-biased head.
+    for _ in 0..3 {
+        editor.update(window_cx, |editor, cx| {
+            editor.move_horizontal(true, false, cx);
+        });
+    }
+    assert_revealed(
+        window_cx,
+        marker + 3,
+        AnchorBias::Before,
+        "reaching the marker end",
+    );
+
+    // One more step exits the unit and re-renders the divider.
+    editor.update(window_cx, |editor, cx| {
+        editor.move_horizontal(true, false, cx);
+    });
+    editor.read_with(window_cx, |editor, _| {
+        assert_eq!(editor.selection().head.offset, Utf8Offset::new(below));
+        let focused = editor
+            .focused_syntax_region()
+            .unwrap_or_else(|| panic!("leaving the divider must move the reveal"));
+        assert_ne!(
+            focused.unit_kind,
+            crate::focused_syntax::FocusedSyntaxUnitKind::ThematicBreak,
+            "the divider must re-render after the caret leaves it"
+        );
+    });
+
+    // ArrowLeft from the following paragraph re-enters at the marker end.
+    editor.update(window_cx, |editor, cx| {
+        editor.move_horizontal(false, false, cx);
+    });
+    assert_revealed(
+        window_cx,
+        marker + 3,
+        AnchorBias::Before,
+        "re-entering from the right",
+    );
+    for _ in 0..3 {
+        editor.update(window_cx, |editor, cx| {
+            editor.move_horizontal(false, false, cx);
+        });
+    }
+    assert_revealed(
+        window_cx,
+        marker,
+        AnchorBias::After,
+        "walking back to the marker start",
+    );
+}
+
+#[gpui::test]
+fn vertical_navigation_landing_inside_a_rendered_list_marker_snaps_to_its_edge(
+    cx: &mut TestAppContext,
+) {
+    let source = "每一步:\n\n1. 阅读当前代码。\n2. 只实现本步骤范围。\n3. 添加真实测试。\n4. 执行本步骤验证命令。\n5. 更新 `docs/IMPLEMENTATION_STATUS.md`。\n6. 新增对应的 docs/STEP_*_HANDOFF.md。\n7. 建立一个独立 Git commit。\n8. 若所有验收通过,自动进入下一步。\n9. 若失败,生成 docs/BLOCKED_<STEP>.md,然后停止。\n\n不要把多个重大步骤压进一个 commit。\n";
+    let (editor, window_cx) = cx.add_window_view(|window, cx| {
+        let document = cx.new(|_| DocumentBuffer::from_text(source));
+        let parsed = Arc::new(parse(document.read(cx)));
+        crate::editor::RichEditor::new(document, parsed, umark_theme::umark_light(), window, cx)
+            .unwrap_or_else(|error| panic!("marker snap editor: {error}"))
+    });
+    window_cx.update(|window, cx| window.draw(cx).clear(cx));
+    window_cx.update(|window, cx| window.draw(cx).clear(cx));
+
+    // Reveal an item, then park the caret inside its now-editable source
+    // marker so the preferred x of the vertical move lands strictly inside
+    // the *rendered* atomic marker of the neighbor item.
+    let probe = |window_cx: &mut gpui::VisualTestContext,
+                 marker: &str,
+                 forward: bool,
+                 neighbor: &str,
+                 label: &str| {
+        let marker_start = source
+            .find(marker)
+            .unwrap_or_else(|| panic!("marker {marker}"));
+        let content = marker_start + marker.len();
+        editor.update_in(window_cx, |editor, _, cx| {
+            let projection = editor.projection().unwrap_or_else(|| panic!("projection"));
+            let owner = projection
+                .block_for_source(Utf8Offset::new(content))
+                .unwrap_or_else(|| panic!("owner for {label}"));
+            editor
+                .set_navigation_selection(collapsed(content), owner, cx)
+                .unwrap_or_else(|error| panic!("reveal for {label}: {error}"));
+        });
+        window_cx.update(|window, cx| window.draw(cx).clear(cx));
+        editor.update_in(window_cx, |editor, _, cx| {
+            editor
+                .set_selection(collapsed(marker_start + 1), cx)
+                .unwrap_or_else(|error| panic!("marker caret for {label}: {error}"));
+        });
+        window_cx.update(|window, cx| window.draw(cx).clear(cx));
+        editor.update_in(window_cx, |editor, window, cx| {
+            editor.move_vertical(forward, false, window, cx);
+        });
+        window_cx.update(|window, cx| window.draw(cx).clear(cx));
+        editor.read_with(window_cx, |editor, _| {
+            assert_eq!(
+                editor.last_error(),
+                None,
+                "vertical move must not fail for {label}"
+            );
+            let head = editor.selection().head.offset.get();
+            let neighbor_start = source
+                .find(neighbor)
+                .unwrap_or_else(|| panic!("neighbor {neighbor}"));
+            let neighbor_end = source[neighbor_start..]
+                .find('\n')
+                .map(|at| neighbor_start + at)
+                .unwrap_or(source.len());
+            assert!(
+                (neighbor_start..=neighbor_end).contains(&head),
+                "{label}: caret must land inside the neighbor item, got {head} \
+                 (expected {neighbor_start}..={neighbor_end})"
+            );
+        });
+    };
+
+    probe(window_cx, "5. ", false, "4. 执行", "item5 ArrowUp");
+    probe(window_cx, "7. ", true, "8. 若所有", "item7 ArrowDown");
+}
+
+#[gpui::test]
+fn vertical_navigation_landing_on_a_block_end_reveals_its_source(cx: &mut TestAppContext) {
+    let source = "a very long paragraph line used to push preferred x far right\n\n> qu\n\nanother very long trailing paragraph used to push preferred x far right\n";
+    let quote_end = source
+        .find("> qu")
+        .map(|start| start + "> qu".len())
+        .unwrap_or_else(|| panic!("quote end"));
+    let (editor, window_cx) = cx.add_window_view(|window, cx| {
+        let document = cx.new(|_| DocumentBuffer::from_text(source));
+        let parsed = Arc::new(parse(document.read(cx)));
+        crate::editor::RichEditor::new(document, parsed, umark_theme::umark_light(), window, cx)
+            .unwrap_or_else(|error| panic!("block-end navigation editor: {error}"))
+    });
+    window_cx.update(|window, cx| window.draw(cx).clear(cx));
+    window_cx.update(|window, cx| window.draw(cx).clear(cx));
+
+    // ArrowDown from the end of the long first line lands past the short
+    // quote line's last grapheme: exactly the block's exclusive end.
+    editor.update_in(window_cx, |editor, window, cx| {
+        editor
+            .set_selection(collapsed(source.find('\n').unwrap_or_default()), cx)
+            .unwrap_or_else(|error| panic!("set long-line selection: {error}"));
+        editor.move_vertical(true, false, window, cx);
+    });
+    editor.read_with(window_cx, |editor, _| {
+        assert_eq!(
+            (editor.selection().head.offset, editor.selection().head.bias),
+            (Utf8Offset::new(quote_end), AnchorBias::Before),
+            "ArrowDown must land on the quote end owned by the quote"
+        );
+        let focused = editor
+            .focused_syntax_region()
+            .unwrap_or_else(|| panic!("a caret on the quote end must reveal its source"));
+        assert_eq!(
+            focused.unit_kind,
+            crate::focused_syntax::FocusedSyntaxUnitKind::QuoteParagraph
+        );
+    });
+
+    // ArrowUp from the end of the long trailing paragraph lands on the same
+    // position and must reveal as well.
+    editor.update_in(window_cx, |editor, window, cx| {
+        editor
+            .set_selection(collapsed(source.trim_end().len()), cx)
+            .unwrap_or_else(|error| panic!("set trailing selection: {error}"));
+        editor.move_vertical(false, false, window, cx);
+    });
+    editor.read_with(window_cx, |editor, _| {
+        assert_eq!(
+            (editor.selection().head.offset, editor.selection().head.bias),
+            (Utf8Offset::new(quote_end), AnchorBias::Before),
+            "ArrowUp must land on the quote end owned by the quote"
+        );
+        let focused = editor
+            .focused_syntax_region()
+            .unwrap_or_else(|| panic!("ArrowUp onto the quote end must reveal its source"));
+        assert_eq!(
+            focused.unit_kind,
+            crate::focused_syntax::FocusedSyntaxUnitKind::QuoteParagraph
+        );
+    });
+}
+
+#[test]
+fn inline_code_inside_an_ordered_list_projects_pill_ranges_per_line() {
+    // Item 9 of the user's real plan document: a code span whose content
+    // contains an HTML-looking `<STEP>` placeholder inside a long CJK list.
+    let source = "每一步：\n\n1. 阅读当前代码、相关 ADR、上一份 handoff 和 `docs/IMPLEMENTATION_STATUS.md`。\n2. 只实现本步骤范围。\n9. 若失败，生成 `docs/BLOCKED_<STEP>.md`，保留最小复现，然后停止。\n\n不要把多个重大步骤压进一个 commit。\n";
+    let document = DocumentBuffer::from_text(source);
+    let projection = project(&document);
+    let list = projection
+        .blocks()
+        .iter()
+        .find(|block| matches!(block.kind, RichBlockKind::List { .. }))
+        .unwrap_or_else(|| panic!("the ordered list must project as a rich list"));
+    let list_text = {
+        let index = projection
+            .blocks()
+            .iter()
+            .position(|block| core::ptr::eq(block, list))
+            .unwrap_or_else(|| panic!("list index"));
+        projected_block_text(&projection, &document, index)
+    };
+    assert!(
+        !list_text.contains('`'),
+        "rendered list text must hide the backtick markers: {list_text:?}"
+    );
+    let code_start = list_text
+        .find("docs/BLOCKED_<STEP>.md")
+        .unwrap_or_else(|| panic!("code span content must stay in the rendered text"));
+    let code_end = code_start + "docs/BLOCKED_<STEP>.md".len();
+
+    // The last logical line of the list owns exactly one pill covering the
+    // code span, expressed in line-local UTF-8 offsets.
+    let line_start = list_text[..code_start]
+        .rfind('\n')
+        .map_or(0, |offset| offset + 1);
+    let line_end = list_text[line_start..]
+        .find('\n')
+        .map_or(list_text.len(), |offset| line_start + offset);
+    let ranges = crate::editor::inline_code_ranges_for_line(list, line_start, line_end);
+    assert_eq!(
+        ranges,
+        vec![(code_start - line_start)..(code_end - line_start)],
+        "the item-9 line must carry one pill range over its code span"
+    );
+
+    // A line without any code span carries no pill ranges.
+    let plain_start = list_text
+        .find("2. ")
+        .unwrap_or_else(|| panic!("plain item"));
+    let plain_end = plain_start
+        + list_text[plain_start..]
+            .find('\n')
+            .unwrap_or_else(|| panic!("plain item line end"));
+    assert!(
+        crate::editor::inline_code_ranges_for_line(list, plain_start, plain_end).is_empty(),
+        "a plain list line must not paint a pill"
+    );
 }
 
 #[test]

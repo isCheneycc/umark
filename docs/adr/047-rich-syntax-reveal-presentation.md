@@ -19,9 +19,9 @@ the base presentation. A source-bounded local patch exposes exact hidden and
 atomic source spelling only in the deepest safe unit and remaps retained Rich
 style and semantic regions around those segments.
 
-The safe unit kinds are Paragraph, Heading, ListItem, QuoteParagraph, and
-FencedCode. At most one unit is active. Long-lived identity uses `TextAnchor`
-and re-resolution, never `RenderNodeId`.
+The safe unit kinds are Paragraph, Heading, ListItem, QuoteParagraph,
+FencedCode, and ThematicBreak. At most one unit is active. Long-lived identity
+uses `TextAnchor` and re-resolution, never `RenderNodeId`.
 
 `SyntaxMarker` is the sole new required style semantic and derives from the
 existing syntax punctuation palette. The task checkbox and fenced-code language
@@ -44,8 +44,8 @@ oversized blocks keep the existing `RequestEditInSplit` contract.
 
 ## Consequences
 
-Heading, paragraph, inline, list, quote, task, and fenced-code appearance stays
-Rich while exact Markdown becomes editable. Marker width can legitimately
+Heading, paragraph, inline, list, quote, task, fenced-code, and thematic-break
+appearance stays Rich while exact Markdown becomes editable. Marker width can legitimately
 change wrapping, but the unit's typography and vertical semantics do not change
 merely because it is active.
 
