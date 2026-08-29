@@ -6,7 +6,7 @@ use crate::focused_syntax::{
     focused_syntax_unit_at_source,
 };
 use crate::projection::{RichBlockKind, RichProjection, RichStyleKind};
-use crate::projection_map::VisualSegmentKind;
+use crate::projection_map::{VisualSegmentKind, VisualSource};
 use crate::semantic_projection::RichSemanticRegionKind;
 use crate::visual_text_index::{VisualRange, VisualUtf8Offset};
 
@@ -368,4 +368,107 @@ fn activation_treats_list_semantic_gaps_as_no_editable_unit() {
         focused_syntax_activation_at_source(&projection, gap),
         FocusedSyntaxActivation::NoEditableUnit
     );
+}
+
+#[test]
+fn adjacent_block_gaps_never_activate_the_following_syntax_unit() {
+    for line_ending in ["\n", "\r\n"] {
+        for (first, second, expected_kind) in [
+            ("paragraph", "# heading", FocusedSyntaxUnitKind::Heading),
+            ("# heading", "paragraph", FocusedSyntaxUnitKind::Paragraph),
+            ("> quote", "paragraph", FocusedSyntaxUnitKind::Paragraph),
+            (
+                "paragraph",
+                "```rust\ncode\n```",
+                FocusedSyntaxUnitKind::FencedCode,
+            ),
+        ] {
+            let first = first.replace('\n', line_ending);
+            let second = second.replace('\n', line_ending);
+            let source = format!("{first}{line_ending}{line_ending}{second}{line_ending}");
+            let (_document, projection) = project(&source);
+            assert!(projection.blocks().len() >= 2, "fixture: {source:?}");
+            let first_span = projection.blocks()[0].source_span;
+            let second_span = projection.blocks()[1].source_span;
+
+            for raw in first_span.end().get()..second_span.start().get() {
+                assert_eq!(
+                    focused_syntax_activation_at_source(&projection, Utf8Offset::new(raw)),
+                    FocusedSyntaxActivation::NoEditableUnit,
+                    "gap offset {raw} must not activate the second block in {source:?}"
+                );
+            }
+            assert!(matches!(
+                focused_syntax_activation_at_source(&projection, second_span.start()),
+                FocusedSyntaxActivation::Activate(unit) if unit.unit_kind == expected_kind
+            ));
+        }
+    }
+}
+
+#[test]
+fn virtual_block_separator_anchor_does_not_activate_the_next_block() {
+    let source = "paragraph\n\n# heading\n";
+    let (_document, projection) = project(source);
+    let separator = projection.blocks()[0]
+        .visual_map
+        .segments()
+        .last()
+        .unwrap_or_else(|| panic!("first block must end with a virtual separator"));
+    assert_eq!(separator.kind(), VisualSegmentKind::BlockSeparator);
+    let VisualSource::Anchor(anchor) = separator.source() else {
+        panic!("block separator must be source anchored");
+    };
+    assert_ne!(
+        projection.block_for_focused_source(anchor.offset),
+        Some(1),
+        "virtual separator must never inherit the following block"
+    );
+    assert_eq!(
+        focused_syntax_activation_at_source(&projection, anchor.offset),
+        FocusedSyntaxActivation::NoEditableUnit
+    );
+}
+
+#[test]
+fn semantic_unit_end_prefers_the_previous_unit_until_the_next_unit_starts() {
+    for source in [
+        "- first\n- second\n",
+        "- first\r\n- second\r\n",
+        "> first\n>\n> second\n",
+        "> first\r\n>\r\n> second\r\n",
+    ] {
+        let (_document, projection) = project(source);
+        let accepted = projection
+            .semantic_regions(0)
+            .unwrap_or_default()
+            .iter()
+            .filter(|region| {
+                matches!(
+                    region.kind,
+                    RichSemanticRegionKind::ListItem { .. }
+                        | RichSemanticRegionKind::QuoteParagraph
+                )
+            })
+            .collect::<Vec<_>>();
+        assert!(accepted.len() >= 2, "fixture: {source:?}");
+        let first = accepted[0];
+        let second = accepted[1];
+        assert!(first.source_span.end() <= second.source_span.start());
+
+        let unit = focused_syntax_unit_at_source(&projection, first.source_span.end())
+            .unwrap_or_else(|error| panic!("previous unit endpoint must stay previous: {error}"));
+        assert_eq!(unit.source_span, first.source_span);
+        for raw in first.source_span.end().get().saturating_add(1)..second.source_span.start().get()
+        {
+            assert_eq!(
+                focused_syntax_activation_at_source(&projection, Utf8Offset::new(raw)),
+                FocusedSyntaxActivation::NoEditableUnit,
+                "semantic gap offset {raw} must stay inactive in {source:?}"
+            );
+        }
+        let next = focused_syntax_unit_at_source(&projection, second.source_span.start())
+            .unwrap_or_else(|error| panic!("next unit start must activate next: {error}"));
+        assert_eq!(next.source_span, second.source_span);
+    }
 }

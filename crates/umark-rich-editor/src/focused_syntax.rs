@@ -220,12 +220,11 @@ pub fn focused_syntax_unit_at_source(
     projection: &RichProjection,
     source_offset: Utf8Offset,
 ) -> Result<FocusedSyntaxUnit, FocusedSyntaxError> {
-    let block_index =
-        projection
-            .block_for_source(source_offset)
-            .ok_or(FocusedSyntaxError::MissingOwner {
-                offset: source_offset,
-            })?;
+    let block_index = projection.block_for_focused_source(source_offset).ok_or(
+        FocusedSyntaxError::MissingOwner {
+            offset: source_offset,
+        },
+    )?;
     let block = projection
         .block(block_index)
         .ok_or(FocusedSyntaxError::MissingOwner {
@@ -300,10 +299,13 @@ fn deepest_region_unit(
         .into_iter()
         .flatten()
         .filter(|region| {
-            accepts(&region.kind) && region.source_span.contains_inclusive_end(source_offset)
+            accepts(&region.kind)
+                && (region.source_span.contains(source_offset)
+                    || region.source_span.end() == source_offset)
         })
         .max_by_key(|region| {
             (
+                region.source_span.contains(source_offset),
                 region.depth,
                 core::cmp::Reverse(region.source_span.len_bytes()),
             )

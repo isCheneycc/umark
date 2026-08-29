@@ -733,6 +733,29 @@ impl RichProjection {
         (insertion < self.blocks.len()).then_some(insertion)
     }
 
+    /// Finds the block semantically entered by a Focused Syntax caret.
+    ///
+    /// Unlike [`Self::block_for_source`], this never assigns an unmapped gap
+    /// or a virtual block separator to the following block. A terminal caret
+    /// at the end of the final real block remains owned by that block so
+    /// appending text at end-of-document keeps its editing presentation.
+    #[must_use]
+    pub(crate) fn block_for_focused_source(&self, offset: Utf8Offset) -> Option<usize> {
+        let insertion = self
+            .blocks
+            .partition_point(|block| block.source_span.start() <= offset);
+        let candidate = insertion.checked_sub(1)?;
+        let block = self.blocks.get(candidate)?;
+        if block.source_span.contains(offset)
+            || (block.source_span.is_empty() && block.source_span.start() == offset)
+            || (candidate + 1 == self.blocks.len() && block.source_span.end() == offset)
+        {
+            Some(candidate)
+        } else {
+            None
+        }
+    }
+
     /// Finds a projected block for a global virtual UTF-16 position.
     #[must_use]
     pub fn block_at_visual_utf16(&self, offset: VisualUtf16Offset) -> Option<usize> {
