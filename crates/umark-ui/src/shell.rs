@@ -127,7 +127,7 @@ use crate::{
         EffectiveDocumentLayout, MIN_SPLIT_PANE_WIDTH, SPLIT_DIVIDER_WIDTH, resolve_document_layout,
     },
     theme_adapter::{ShellPalette, ShellTypography, sync_component_theme},
-    title_bar::{TitleBarHandlers, render_workspace_title_bar},
+    title_bar::{TitleBarHandlers, TitleBarPresentation, render_workspace_title_bar},
     update_dialog::{UpdateUiHandlers, UpdateUiState, render_update_dialog_content},
     workspace_ui::WorkspaceUiModel,
 };
@@ -15757,13 +15757,15 @@ impl Render for UmarkRoot {
         let toggle_right_weak = toggle_left_weak.clone();
         let title_bar = render_workspace_title_bar(
             &palette,
-            layout.left_visible,
-            layout.right_visible,
-            animated_left_total,
-            animated_right_total,
-            left_divider_opacity,
-            right_divider_opacity,
-            mode_state,
+            TitleBarPresentation {
+                left_visible: layout.left_visible,
+                right_visible: layout.right_visible,
+                left_column_width: animated_left_total,
+                right_column_width: animated_right_total,
+                left_divider_opacity,
+                right_divider_opacity,
+                mode: mode_state,
+            },
             mode_handlers,
             TitleBarHandlers {
                 toggle_left: Rc::new(move |_, cx| {

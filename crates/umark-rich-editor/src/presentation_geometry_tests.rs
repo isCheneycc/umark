@@ -485,10 +485,10 @@ fn quote_rules_resolve_each_semantic_level_without_losing_clip() {
     let outer = bars
         .iter()
         .find(|bar| bar.container_paint.is_some())
-        .expect("outer quote must resolve one shared rounded container");
+        .unwrap_or_else(|| panic!("outer quote must resolve one shared rounded container"));
     let container = outer
         .container_paint
-        .expect("outer quote container geometry must exist");
+        .unwrap_or_else(|| panic!("outer quote container geometry must exist"));
     assert_eq!(container.bounds.x, 108.0);
     assert_eq!(container.bounds.width, 304.0);
     assert_eq!(container.bounds.height, 60.0);

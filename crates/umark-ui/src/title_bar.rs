@@ -66,6 +66,25 @@ pub struct TitleBarHandlers {
     pub toggle_right: TitleBarHandler,
 }
 
+/// Complete renderer state used to place title-bar controls and sidebar chrome.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct TitleBarPresentation {
+    /// Whether the file sidebar is semantically visible.
+    pub left_visible: bool,
+    /// Whether the outline sidebar is semantically visible.
+    pub right_visible: bool,
+    /// Current animated width of the file-sidebar column and divider.
+    pub left_column_width: f32,
+    /// Current animated width of the outline-sidebar column and divider.
+    pub right_column_width: f32,
+    /// Current animated opacity of the file-sidebar divider.
+    pub left_divider_opacity: f32,
+    /// Current animated opacity of the outline-sidebar divider.
+    pub right_divider_opacity: f32,
+    /// Enabled and active states for Edit, Preview, and Split.
+    pub mode: ModeSwitcherState,
+}
+
 /// Renders the title bar while preserving native macOS Traffic Lights.
 ///
 /// `TitleBar` owns only the public GPUI window-move behavior. Its left safe
@@ -81,21 +100,23 @@ pub fn render_title_bar(
 ) -> AnyElement {
     render_workspace_title_bar(
         palette,
-        left_visible,
-        right_visible,
-        if left_visible {
-            LEFT_SIDEBAR_DEFAULT_WIDTH + SIDEBAR_DIVIDER_WIDTH
-        } else {
-            0.0
+        TitleBarPresentation {
+            left_visible,
+            right_visible,
+            left_column_width: if left_visible {
+                LEFT_SIDEBAR_DEFAULT_WIDTH + SIDEBAR_DIVIDER_WIDTH
+            } else {
+                0.0
+            },
+            right_column_width: if right_visible {
+                RIGHT_SIDEBAR_DEFAULT_WIDTH + SIDEBAR_DIVIDER_WIDTH
+            } else {
+                0.0
+            },
+            left_divider_opacity: if left_visible { 1.0 } else { 0.0 },
+            right_divider_opacity: if right_visible { 1.0 } else { 0.0 },
+            mode: ModeSwitcherState::default(),
         },
-        if right_visible {
-            RIGHT_SIDEBAR_DEFAULT_WIDTH + SIDEBAR_DIVIDER_WIDTH
-        } else {
-            0.0
-        },
-        if left_visible { 1.0 } else { 0.0 },
-        if right_visible { 1.0 } else { 0.0 },
-        ModeSwitcherState::default(),
         ModeSwitcherHandlers {
             edit: std::rc::Rc::new(|_, _| {}),
             preview: std::rc::Rc::new(|_, _| {}),
@@ -112,16 +133,19 @@ pub fn render_title_bar(
 #[must_use]
 pub fn render_workspace_title_bar(
     palette: &ShellPalette,
-    left_visible: bool,
-    right_visible: bool,
-    left_column_width: f32,
-    right_column_width: f32,
-    left_divider_opacity: f32,
-    right_divider_opacity: f32,
-    mode_state: ModeSwitcherState,
+    presentation: TitleBarPresentation,
     mode_handlers: ModeSwitcherHandlers,
     handlers: TitleBarHandlers,
 ) -> AnyElement {
+    let TitleBarPresentation {
+        left_visible,
+        right_visible,
+        left_column_width,
+        right_column_width,
+        left_divider_opacity,
+        right_divider_opacity,
+        mode: mode_state,
+    } = presentation;
     let toggle_left = handlers.toggle_left;
     let toggle_right = handlers.toggle_right;
     let left_column_width = safe_title_bar_column_width(left_column_width);

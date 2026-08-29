@@ -71,7 +71,7 @@ fn nested_quotes_plan_exact_bounded_palette_rules() {
     let outer = bars
         .iter()
         .find(|bar| bar.draws_container)
-        .expect("the outer quote must own the shared container");
+        .unwrap_or_else(|| panic!("the outer quote must own the shared container"));
     assert_eq!(outer.nesting_level, 0);
     assert_eq!(
         outer.container_background,
