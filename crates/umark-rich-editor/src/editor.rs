@@ -5821,6 +5821,19 @@ fn append_resolved_structured_paint(
     for primitive in &resolved.primitives {
         match primitive {
             crate::presentation_geometry::ResolvedPresentationPrimitive::QuoteBar(bar) => {
+                if let Some(container) = bar.container_paint
+                    && container.visible_bounds.is_some()
+                {
+                    paint.backgrounds.push(
+                        fill(
+                            resolved_bounds(container.bounds),
+                            palette.resolve(bar.container_background),
+                        )
+                        .corner_radii(px(bar.container_corner_radius))
+                        .border_widths(px(bar.container_border_width))
+                        .border_color(palette.resolve(bar.container_border)),
+                    );
+                }
                 if bar.paint.visible_bounds.is_some() {
                     paint.foregrounds.push(fill(
                         resolved_bounds(bar.paint.bounds),
@@ -6532,9 +6545,9 @@ fn resolved_primitive_bottom(
     primitive: &crate::presentation_geometry::ResolvedPresentationPrimitive,
 ) -> f32 {
     let bounds = match primitive {
-        crate::presentation_geometry::ResolvedPresentationPrimitive::QuoteBar(value) => {
-            value.paint.bounds
-        }
+        crate::presentation_geometry::ResolvedPresentationPrimitive::QuoteBar(value) => value
+            .container_paint
+            .map_or(value.paint.bounds, |container| container.bounds),
         crate::presentation_geometry::ResolvedPresentationPrimitive::CodeBlock(value) => {
             let chrome_bottom = value.paint.bounds.y + value.paint.bounds.height;
             return value
@@ -6651,9 +6664,16 @@ fn shape_block(
         bounds.origin.x,
         bounds.origin.y + px(top) - editor.state.scroll_y,
     );
+    let quote_wrap_inset = if matches!(block.kind, RichBlockKind::BlockQuote) {
+        px(crate::presentation::QUOTE_CONTENT_INSET_X
+            + crate::presentation::QUOTE_CONTENT_TRAILING_INSET_X)
+    } else {
+        Pixels::ZERO
+    };
     let wrap_width = (bounds.size.width
         - crate::selection_geometry::TEXT_INSET_X
-        - crate::selection_geometry::TEXT_TRAILING_INSET_X)
+        - crate::selection_geometry::TEXT_TRAILING_INSET_X
+        - quote_wrap_inset)
         .max(px(1.0));
     let slices = crate::selection_geometry::logical_line_slices(&text);
     let mut lines = Vec::with_capacity(slices.len());

@@ -97,6 +97,8 @@ pub fn theme() -> UmarkTheme {
         link_hover: Color::from_rgb_hex(SKY),
         quote_text: Color::from_rgb_hex(SUBTEXT1),
         quote_bar: Color::from_rgb_hex(SURFACE2),
+        quote_background: Color::from_rgb_hex(SURFACE0).with_alpha(0x66),
+        quote_border: Color::from_rgb_hex(SURFACE1),
         inline_code_text: Color::from_rgb_hex(TEXT),
         inline_code_background: Color::from_rgb_hex(SURFACE0),
         code_text: Color::from_rgb_hex(TEXT),

@@ -462,6 +462,11 @@ fn table_scrolls_beneath_stable_clip_and_resolves_grid_and_alignment() {
 #[test]
 fn quote_rules_resolve_each_semantic_level_without_losing_clip() {
     let (plan, layout) = fixture("> > first\n> > second\n");
+    assert_eq!(layout.height, px(80.0));
+    assert_eq!(
+        layout.lines[0].text_inset_x,
+        crate::selection_geometry::TEXT_INSET_X + px(16.0)
+    );
     let resolved = match resolve_structured_presentation(&plan, &layout, viewport(), px(0.0)) {
         Ok(resolved) => resolved,
         Err(error) => panic!("quote geometry must resolve: {error}"),
@@ -477,6 +482,23 @@ fn quote_rules_resolve_each_semantic_level_without_losing_clip() {
     assert_eq!(bars.len(), 2);
     assert!(bars.iter().all(|bar| bar.paint.visible_bounds.is_some()));
     assert_ne!(bars[0].paint.bounds.x, bars[1].paint.bounds.x);
+    let outer = bars
+        .iter()
+        .find(|bar| bar.container_paint.is_some())
+        .expect("outer quote must resolve one shared rounded container");
+    let container = outer
+        .container_paint
+        .expect("outer quote container geometry must exist");
+    assert_eq!(container.bounds.x, 108.0);
+    assert_eq!(container.bounds.width, 304.0);
+    assert_eq!(container.bounds.height, 60.0);
+    assert_eq!(
+        outer.container_background,
+        crate::RichPaletteToken::QuoteBackground
+    );
+    assert_eq!(outer.container_border, crate::RichPaletteToken::QuoteBorder);
+    assert_eq!(outer.container_corner_radius, 8.0);
+    assert_eq!(outer.container_border_width, 1.0);
 }
 
 #[test]

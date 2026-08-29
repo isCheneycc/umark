@@ -67,6 +67,19 @@ fn nested_quotes_plan_exact_bounded_palette_rules() {
         .collect::<Vec<_>>();
     assert_eq!(bars.len(), 2);
     assert!(bars.iter().any(|bar| bar.nesting_level == 1));
+    assert_eq!(bars.iter().filter(|bar| bar.draws_container).count(), 1);
+    let outer = bars
+        .iter()
+        .find(|bar| bar.draws_container)
+        .expect("the outer quote must own the shared container");
+    assert_eq!(outer.nesting_level, 0);
+    assert_eq!(
+        outer.container_background,
+        RichPaletteToken::QuoteBackground
+    );
+    assert_eq!(outer.container_border, RichPaletteToken::QuoteBorder);
+    assert_eq!(outer.container_corner_radius.get(), 8.0);
+    assert_eq!(outer.container_padding_y.get(), 10.0);
     assert!(bars.iter().all(|bar| {
         bar.color == RichPaletteToken::QuoteBar
             && projection.blocks()[0]

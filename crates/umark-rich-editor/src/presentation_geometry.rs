@@ -16,7 +16,8 @@ use umark_theme::CodeBlockMetrics;
 use crate::editor_state::{LaidOutRichBlock, LaidOutRichLine};
 use crate::presentation::{
     CodeBlockPresentation, ImagePresentationRequest, ImagePresentationState, PresentationRect,
-    RichPaletteToken, RichPresentationPrimitive, RichStructuredPresentationPlan,
+    QUOTE_CONTENT_INSET_X, RichPaletteToken, RichPresentationPrimitive,
+    RichStructuredPresentationPlan,
 };
 use crate::selection_geometry::TEXT_INSET_X;
 use crate::semantic_projection::{BoundedText, RawSemanticDescriptor};
@@ -125,6 +126,16 @@ pub struct ResolvedQuoteBar {
     pub paint: ResolvedPaintBounds,
     /// Semantic color token.
     pub color: RichPaletteToken,
+    /// Rounded outer-container geometry, present only for the outer quote level.
+    pub container_paint: Option<ResolvedPaintBounds>,
+    /// Container background token.
+    pub container_background: RichPaletteToken,
+    /// Container border token.
+    pub container_border: RichPaletteToken,
+    /// Container border width.
+    pub container_border_width: f32,
+    /// Container corner radius.
+    pub container_corner_radius: f32,
 }
 
 /// A resolved fenced-code language badge.
@@ -445,6 +456,34 @@ pub fn apply_structured_layout_insets(
     }
     validate_layout(layout)?;
 
+    let quote_containers = plan
+        .primitives
+        .iter()
+        .filter_map(|primitive| match primitive {
+            RichPresentationPrimitive::QuoteBar(quote) if quote.draws_container => Some(quote),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    if quote_containers.len() > 1 {
+        return Err(GeometryError::InvalidLayoutGeometry);
+    }
+    if let Some(quote) = quote_containers.first().copied() {
+        let padding_y = quote.container_padding_y.get();
+        if !extent_is_valid(padding_y) {
+            return Err(GeometryError::InvalidLayoutGeometry);
+        }
+        let (first_touched, last_touched) = touched_line_range(layout, quote.visual_range)?;
+        for line in &mut layout.lines[first_touched..=last_touched] {
+            line.origin.y += gpui::px(padding_y);
+            line.text_inset_x += gpui::px(QUOTE_CONTENT_INSET_X);
+        }
+        let total_padding = checked_add(padding_y, padding_y)?;
+        for line in &mut layout.lines[last_touched.saturating_add(1)..] {
+            line.origin.y += gpui::px(total_padding);
+        }
+        layout.height += gpui::px(total_padding);
+    }
+
     let mut code_blocks = plan
         .primitives
         .iter()
@@ -639,11 +678,32 @@ fn resolve_primitive(
                 bar.width.get(),
                 range.bottom - range.top,
             )?;
+            let container_paint = if bar.draws_container {
+                let margin = bar.container_outer_margin_x.get();
+                let padding_y = bar.container_padding_y.get();
+                let x = checked_add(viewport.x, margin)?;
+                let right = checked_sub(viewport.right()?, margin)?;
+                let top = checked_sub(range.top, padding_y)?;
+                let container = ResolvedPresentationRect::try_new(
+                    x,
+                    top,
+                    checked_sub(right, x)?,
+                    checked_add(range.bottom - range.top, checked_add(padding_y, padding_y)?)?,
+                )?;
+                Some(ResolvedPaintBounds::try_new(container, viewport)?)
+            } else {
+                None
+            };
             Ok(ResolvedPresentationPrimitive::QuoteBar(ResolvedQuoteBar {
                 source_span: bar.source_span,
                 nesting_level: bar.nesting_level,
                 paint: ResolvedPaintBounds::try_new(bounds, viewport)?,
                 color: bar.color,
+                container_paint,
+                container_background: bar.container_background,
+                container_border: bar.container_border,
+                container_border_width: bar.container_border_width.get(),
+                container_corner_radius: bar.container_corner_radius.get(),
             }))
         }
         RichPresentationPrimitive::CodeBlock(code) => {

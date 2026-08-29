@@ -284,7 +284,7 @@ pub(crate) fn render_block(
                     theme,
                 );
             }
-            let mut content = div()
+            let mut quoted_content = div()
                 .flex()
                 .flex_col()
                 .gap(px(theme.typography.markdown.paragraph_spacing))
@@ -293,7 +293,7 @@ pub(crate) fn render_block(
                 .border_color(color_to_hsla(theme.markdown.quote_bar))
                 .text_color(color_to_hsla(theme.markdown.quote_text));
             for nested in &quote.blocks {
-                content = content.child(render_block(
+                quoted_content = quoted_content.child(render_block(
                     nested,
                     theme,
                     image_states,
@@ -303,7 +303,16 @@ pub(crate) fn render_block(
                     cx,
                 ));
             }
-            content.into_any_element()
+            div()
+                .w_full()
+                .px(px(theme.typography.markdown.quote_indent))
+                .py(px(10.0))
+                .rounded(px(8.0))
+                .border_1()
+                .border_color(color_to_hsla(theme.markdown.quote_border))
+                .bg(color_to_hsla(theme.markdown.quote_background))
+                .child(quoted_content)
+                .into_any_element()
         }
         RenderBlockKind::List(list) => {
             if block_exceeds_budget(block) {

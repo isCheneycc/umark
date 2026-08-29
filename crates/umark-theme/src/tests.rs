@@ -204,6 +204,22 @@ fn light_and_macchiato_share_identical_typography_metrics() {
 }
 
 #[test]
+fn block_quote_container_tokens_are_defined_for_both_appearances() {
+    let light = umark_light();
+    let macchiato = catppuccin_macchiato();
+
+    assert_eq!(light.markdown.quote_background.to_css_hex(), "#f7f7f8");
+    assert_eq!(light.markdown.quote_border.to_css_hex(), "#e5e5ea");
+    assert_eq!(
+        macchiato.markdown.quote_background.to_css_hex(),
+        "#363a4f66"
+    );
+    assert_eq!(macchiato.markdown.quote_border.to_css_hex(), "#494d64");
+    assert_ne!(light.markdown.quote_background, light.editor.background);
+    assert_ne!(macchiato.markdown.quote_border, macchiato.editor.background);
+}
+
+#[test]
 fn syntax_tokens_are_present_and_opaque() {
     for theme in builtin_themes() {
         let count = theme.syntax.colors().count();

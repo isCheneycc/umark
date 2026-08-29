@@ -70,6 +70,8 @@ pub fn theme() -> UmarkTheme {
         link_hover: accent.with_alpha(0xCC),
         quote_text: Color::from_rgb_hex(0x6E_6E_73),
         quote_bar: Color::from_rgb_hex(0xD2_D2_D7),
+        quote_background: Color::from_rgb_hex(0xF7_F7_F8),
+        quote_border: Color::from_rgb_hex(0xE5_E5_EA),
         inline_code_text: Color::from_rgb_hex(0x1D_1D_1F),
         inline_code_background: Color::from_rgb_hex(0xF2_F2_F4),
         code_text: Color::from_rgb_hex(0x1D_1D_1F),

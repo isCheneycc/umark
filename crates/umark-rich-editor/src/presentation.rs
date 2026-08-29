@@ -33,6 +33,15 @@ const TABLE_CELL_PADDING_Y: f32 = 7.0;
 const TABLE_GRID_WIDTH: f32 = 1.0;
 const QUOTE_BAR_WIDTH: f32 = 2.0;
 const QUOTE_NESTING_INDENT: f32 = 8.0;
+/// Horizontal inset between the editor viewport and quote container.
+pub const QUOTE_CONTAINER_OUTER_MARGIN_X: f32 = 8.0;
+/// Vertical padding inside the rounded quote container.
+pub const QUOTE_CONTAINER_PADDING_Y: f32 = 10.0;
+/// Extra horizontal inset between quote rules and projected text.
+pub const QUOTE_CONTENT_INSET_X: f32 = 16.0;
+/// Extra trailing inset reserved while wrapping quote text.
+pub const QUOTE_CONTENT_TRAILING_INSET_X: f32 = 16.0;
+const QUOTE_CONTAINER_CORNER_RADIUS: f32 = 8.0;
 const BLOCK_BORDER_WIDTH: f32 = 1.0;
 const BLOCK_HORIZONTAL_INSET: f32 = 8.0;
 const BADGE_PADDING_X: f32 = 7.0;
@@ -57,6 +66,10 @@ pub enum RichPaletteToken {
     QuoteText,
     /// Block quote vertical rule.
     QuoteBar,
+    /// Block quote container background.
+    QuoteBackground,
+    /// Block quote container border.
+    QuoteBorder,
     /// Fenced-code text.
     CodeText,
     /// Fenced-code background.
@@ -188,6 +201,20 @@ pub struct QuoteBarPresentation {
     pub width: PresentationScalar,
     /// Semantic palette token.
     pub color: RichPaletteToken,
+    /// Whether this outermost quote level owns the rounded container.
+    pub draws_container: bool,
+    /// Container background token.
+    pub container_background: RichPaletteToken,
+    /// Container border token.
+    pub container_border: RichPaletteToken,
+    /// Container border width.
+    pub container_border_width: PresentationScalar,
+    /// Container corner radius.
+    pub container_corner_radius: PresentationScalar,
+    /// Horizontal margin between viewport and container.
+    pub container_outer_margin_x: PresentationScalar,
+    /// Vertical padding inside the container.
+    pub container_padding_y: PresentationScalar,
 }
 
 /// A finite logical-pixel scalar stored with total equality.
@@ -723,6 +750,21 @@ where
                             )?,
                             width: PresentationScalar::from_f32(QUOTE_BAR_WIDTH)?,
                             color: RichPaletteToken::QuoteBar,
+                            draws_container: region.depth == 0,
+                            container_background: RichPaletteToken::QuoteBackground,
+                            container_border: RichPaletteToken::QuoteBorder,
+                            container_border_width: PresentationScalar::from_f32(
+                                BLOCK_BORDER_WIDTH,
+                            )?,
+                            container_corner_radius: PresentationScalar::from_f32(
+                                QUOTE_CONTAINER_CORNER_RADIUS,
+                            )?,
+                            container_outer_margin_x: PresentationScalar::from_f32(
+                                QUOTE_CONTAINER_OUTER_MARGIN_X,
+                            )?,
+                            container_padding_y: PresentationScalar::from_f32(
+                                QUOTE_CONTAINER_PADDING_Y,
+                            )?,
                         },
                     ));
                 }
