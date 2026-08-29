@@ -438,6 +438,75 @@ fn multiline_and_nested_block_quotes_require_every_exact_marker() {
 }
 
 #[test]
+fn block_quotes_preserve_utf8_boundaries_for_multilingual_line_endings() {
+    for line_ending in ["\n", "\r\n"] {
+        for body in [
+            "中文结尾。",
+            "Emoji 😀",
+            "日本語",
+            "한글",
+            "combining e\u{301}",
+        ] {
+            let source = format!("> {body}{line_ending}");
+            let (snapshot, parsed) = parse(&source);
+            let quote = &parsed.block_tree.blocks[0];
+            let markers = parsed
+                .marker_map
+                .markers_for_owner(quote.id)
+                .filter(|marker| marker.kind == MarkerKind::BlockQuoteMarker)
+                .collect::<Vec<_>>();
+            assert_eq!(markers.len(), 1, "source={source:?}");
+            assert_eq!(slice(&snapshot, markers[0].span), ">");
+            assert_eq!(snapshot.materialize_text(), source);
+        }
+    }
+}
+
+#[test]
+fn unicode_block_quotes_parse_in_multiline_nested_and_followed_layouts() {
+    for line_ending in ["\n", "\r\n"] {
+        let multiline = [
+            "> 中文结尾。",
+            "> Emoji 😀",
+            "> 日本語",
+            "> 한글",
+            "> combining e\u{301}",
+        ]
+        .join(line_ending)
+            + line_ending;
+        let (snapshot, parsed) = parse(&multiline);
+        assert_eq!(snapshot.materialize_text(), multiline);
+        assert!(parsed.render_document.validate().is_ok());
+
+        let nested = [
+            "> > 中文结尾。",
+            "> > Emoji 😀",
+            "",
+            "后续段落",
+            "",
+            "- 后续列表",
+        ]
+        .join(line_ending)
+            + line_ending;
+        let (nested_snapshot, nested_parsed) = parse(&nested);
+        assert_eq!(nested_snapshot.materialize_text(), nested);
+        assert!(nested_parsed.render_document.validate().is_ok());
+        let outer = &nested_parsed.block_tree.blocks[0];
+        let inner = &outer.children[0];
+        for quote in [outer, inner] {
+            assert_eq!(
+                nested_parsed
+                    .marker_map
+                    .markers_for_owner(quote.id)
+                    .filter(|marker| marker.kind == MarkerKind::BlockQuoteMarker)
+                    .count(),
+                2
+            );
+        }
+    }
+}
+
+#[test]
 fn fenced_indented_unclosed_and_unsupported_code_are_distinct() {
     let source = "``` rust extra\ncode\n```\n\n    indented\n\n```mermaid\ngraph TD\n```\n\n~~~swift\nunclosed\n";
     let (_, parsed) = parse(source);

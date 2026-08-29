@@ -95,7 +95,8 @@ use crate::{
     },
     document_surface::{
         SOURCE_EDITOR_DEMO_TEXT, render_document_error_surface, render_document_loading_surface,
-        render_workspace_empty_document_surface, render_workspace_welcome_surface,
+        render_markdown_analysis_error_surface, render_workspace_empty_document_surface,
+        render_workspace_welcome_surface,
     },
     file_sidebar::{WorkspaceSidebarHandlers, render_workspace_file_sidebar},
     image_import::{
@@ -6800,6 +6801,17 @@ impl UmarkRoot {
                     .map(|session| session.analysis_mut().accept_classified(completion));
                 match acceptance {
                     Some(AnalysisCompletionAcceptance::Accepted) => {
+                        if let Some(error) = this
+                            .sessions
+                            .get(&session_id)
+                            .and_then(|session| session.analysis().last_error())
+                        {
+                            eprintln!(
+                                "Umark Markdown analysis failed: session={} revision={} error={error}",
+                                session_id.get(),
+                                completion_revision.get()
+                            );
+                        }
                         this.project_accepted_document_analysis(session_id, cx);
                     }
                     Some(
@@ -14252,6 +14264,29 @@ impl UmarkRoot {
         self.schedule_document_analysis(id, true, cx);
     }
 
+    fn render_markdown_analysis_failure_surface(
+        &self,
+        id: DocumentSessionId,
+        message: SharedString,
+        palette: &ShellPalette,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let retry_id = id;
+        let split_id = id;
+        render_markdown_analysis_error_surface(
+            message,
+            palette,
+            cx.listener(move |this, _, _, cx| {
+                this.retry_document_analysis(retry_id, cx);
+            }),
+            cx.listener(move |this, _, window, cx| {
+                if this.tabs.active() == Some(split_id) {
+                    this.set_active_view_mode(DocumentViewMode::Split, window, cx);
+                }
+            }),
+        )
+    }
+
     fn render_native_preview_surface(
         &self,
         id: DocumentSessionId,
@@ -14281,6 +14316,22 @@ impl UmarkRoot {
             _ => None,
         };
         let preview_for_menu = preview.clone();
+        if let DocumentAnalysisState::Failed {
+            error,
+            last_good: None,
+        } = session.analysis().state()
+        {
+            let surface = self.render_markdown_analysis_failure_surface(
+                id,
+                error.to_string().into(),
+                palette,
+                cx,
+            );
+            return match preview_for_menu {
+                Some(preview) => self.render_preview_menu_adapter(id, preview, surface, cx),
+                None => surface,
+            };
+        }
         let mut surface = v_flex()
             .relative()
             .size_full()
@@ -14309,7 +14360,7 @@ impl UmarkRoot {
                             div()
                                 .text_xs()
                                 .text_color(palette.text_muted)
-                                .child("Latest parse failed · showing last good preview"),
+                                .child("Current Markdown parse failed · showing last good preview"),
                         )
                         .child(
                             gpui_component::button::Button::new("retry-preview-analysis")
@@ -14828,6 +14879,30 @@ impl UmarkRoot {
         palette: &ShellPalette,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
+        if let DocumentAnalysisState::Failed {
+            error,
+            last_good: None,
+        } = session.analysis().state()
+        {
+            return self.render_markdown_analysis_failure_surface(
+                session_id,
+                error.to_string().into(),
+                palette,
+                cx,
+            );
+        }
+        let last_good_error = match session.analysis().state() {
+            DocumentAnalysisState::Failed {
+                error,
+                last_good: Some(_),
+            } => Some(error.to_string()),
+            DocumentAnalysisState::Unparsed
+            | DocumentAnalysisState::Pending { .. }
+            | DocumentAnalysisState::Ready { .. }
+            | DocumentAnalysisState::Failed {
+                last_good: None, ..
+            } => None,
+        };
         match &session.load_state {
             DocumentLoadState::Ready { session, .. } => {
                 let editor = session.rich_editor().clone();
@@ -14850,7 +14925,47 @@ impl UmarkRoot {
                     })
                     .child(editor.clone())
                     .into_any_element();
-                self.render_rich_menu_adapter(editor, viewport, Some(session_id), cx)
+                let surface = self.render_rich_menu_adapter(editor, viewport, Some(session_id), cx);
+                if let Some(error) = last_good_error {
+                    let retry_id = session_id;
+                    div()
+                        .relative()
+                        .size_full()
+                        .child(surface)
+                        .child(
+                            h_flex()
+                                .absolute()
+                                .top_2()
+                                .right_2()
+                                .items_center()
+                                .gap_2()
+                                .max_w(px(720.0))
+                                .px_3()
+                                .py_2()
+                                .rounded_md()
+                                .bg(palette.window_background)
+                                .border_1()
+                                .border_color(palette.border_subtle)
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(palette.text_muted)
+                                        .child(format!(
+                                            "Current Markdown parse failed · showing last good Edit view · {error}"
+                                        )),
+                                )
+                                .child(
+                                    Button::new("retry-rich-analysis")
+                                        .label("Retry")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.retry_document_analysis(retry_id, cx);
+                                        })),
+                                ),
+                        )
+                        .into_any_element()
+                } else {
+                    surface
+                }
             }
             DocumentLoadState::Loading(_) | DocumentLoadState::Failed { .. } => div()
                 .size_full()
@@ -17068,8 +17183,33 @@ mod tests {
             .unwrap_or_else(|| panic!("native preview surface renderer must exist"));
         assert!(!preview_surface.contains("NATIVE PREVIEW · READ-ONLY"));
         assert!(!preview_surface.contains(".h(px(36.0))"));
-        assert!(preview_surface.contains("Latest parse failed · showing last good preview"));
+        assert!(
+            preview_surface.contains("Current Markdown parse failed · showing last good preview")
+        );
         assert!(preview_surface.contains("retry-preview-analysis"));
+        assert!(preview_surface.contains("render_markdown_analysis_failure_surface"));
+        assert!(preview_surface.contains("error.to_string().into()"));
+    }
+
+    #[test]
+    fn first_analysis_failure_exposes_source_access_in_preview_and_edit() {
+        let shell_source = include_str!("shell.rs");
+        let rich_surface = shell_source
+            .split("fn render_rich_document_surface")
+            .nth(1)
+            .and_then(|source| source.split("fn render_split_document_surface").next())
+            .unwrap_or_else(|| panic!("Rich document surface renderer must exist"));
+        assert!(rich_surface.contains("last_good: None"));
+        assert!(rich_surface.contains("render_markdown_analysis_failure_surface"));
+        assert!(rich_surface.contains("showing last good Edit view"));
+        assert!(rich_surface.contains("retry-rich-analysis"));
+
+        let error_surface = include_str!("document_surface.rs");
+        assert!(error_surface.contains("Markdown parsing failed"));
+        assert!(error_surface.contains("The source remains available and editable in Split mode."));
+        assert!(error_surface.contains("failed-markdown-analysis-retry"));
+        assert!(error_surface.contains("failed-markdown-analysis-open-split"));
+        assert!(error_surface.contains(".label(\"Open in Split\")"));
     }
 
     #[gpui::test]

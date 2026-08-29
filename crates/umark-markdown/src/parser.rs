@@ -1569,7 +1569,11 @@ impl Converter<'_, '_> {
         span: SourceSpan,
     ) -> Result<bool, MarkdownError> {
         let start_line = self.snapshot.utf8_to_line(span.start())?;
-        let end_probe = Utf8Offset::new(span.end().get().saturating_sub(1));
+        let end_probe = if span.is_empty() {
+            span.start()
+        } else {
+            self.snapshot.previous_utf8_boundary(span.end())?
+        };
         let end_line = self.snapshot.utf8_to_line(end_probe)?;
         let first_line_span = self.snapshot.line_content_span(start_line)?;
         let first_line_markers =

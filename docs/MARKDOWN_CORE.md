@@ -101,6 +101,13 @@ an endpoint inside a Chinese character, Emoji, combining sequence encoding,
 or any other multibyte scalar. One-past-the-document-end is accepted only when
 it is a real document boundary.
 
+Marker extraction that needs the final character's line never subtracts one
+raw byte from a half-open span. It asks
+`DocumentSnapshot::previous_utf8_boundary`, which converts the exact end byte
+to a character index, moves by one character, and converts back to UTF-8. This
+keeps block-quote markers valid when a line ends in Chinese, Emoji, Japanese,
+Korean, or a combining mark under LF and CRLF.
+
 Comrak 0.54 also emits a documented-by-test container sentinel whose end is a
 later line at column zero (for example `1:1-3:0` for a list ending immediately
 before line three). Umark accepts that one shape only when the end line strictly

@@ -149,6 +149,13 @@ Markdown:
 Task controls are display-only. Code is never executed, and Step 9A does not
 claim language-specific Rust, JavaScript, Python, or other grammar injection.
 
+If the first analysis of a document fails, Preview displays the concrete
+parser error with Retry and `Open in Split`; it does not collapse the failure
+to `Preview unavailable`. Source remains usable in Split. If an earlier
+analysis succeeded, Preview retains that last-good document and shows that the
+current Markdown revision failed instead of replacing the surface with an
+empty state.
+
 Raw HTML is escaped and inert. Front matter with `HiddenMetadata` stays out of
 normal Preview output. Unsupported extensions such as Mermaid or PlantUML and
 parse fallbacks use a bounded read-only source presentation with an honest

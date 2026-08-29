@@ -285,3 +285,59 @@ pub fn render_document_error_surface(
         )
         .into_any_element()
 }
+
+/// Renders an explicit Markdown-analysis failure while keeping Source access
+/// available through Split mode.
+#[must_use]
+pub fn render_markdown_analysis_error_surface(
+    message: SharedString,
+    palette: &ShellPalette,
+    on_retry: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    on_open_split: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    v_flex()
+        .size_full()
+        .items_center()
+        .justify_center()
+        .gap_2()
+        .px_8()
+        .bg(palette.content_background)
+        .text_color(palette.text_primary)
+        .child(
+            div()
+                .text_lg()
+                .font_medium()
+                .child("Markdown parsing failed"),
+        )
+        .child(
+            div()
+                .max_w(px(620.0))
+                .text_sm()
+                .text_color(palette.destructive)
+                .child(message),
+        )
+        .child(
+            div()
+                .max_w(px(620.0))
+                .text_xs()
+                .text_color(palette.text_muted)
+                .child("The source remains available and editable in Split mode."),
+        )
+        .child(
+            h_flex()
+                .gap_2()
+                .pt_2()
+                .child(
+                    Button::new("failed-markdown-analysis-retry")
+                        .label("Retry")
+                        .on_click(on_retry),
+                )
+                .child(
+                    Button::new("failed-markdown-analysis-open-split")
+                        .primary()
+                        .label("Open in Split")
+                        .on_click(on_open_split),
+                ),
+        )
+        .into_any_element()
+}

@@ -1494,6 +1494,18 @@ impl DocumentSnapshot {
         char_to_utf8(&self.rope, offset)
     }
 
+    /// Returns the UTF-8 boundary immediately before `offset`.
+    ///
+    /// `offset` must itself be an exact UTF-8 boundary. At the start of the
+    /// snapshot there is no earlier character, so the start boundary is
+    /// returned unchanged. The conversion moves through the character index;
+    /// it never assumes that one byte is one character.
+    pub fn previous_utf8_boundary(&self, offset: Utf8Offset) -> Result<Utf8Offset, DocumentError> {
+        let char_offset = self.utf8_to_char(offset)?;
+        let previous = char_offset.get().saturating_sub(1);
+        self.char_to_utf8(CharOffset::new(previous))
+    }
+
     /// Converts a char offset to its UTF-16 code-unit boundary.
     pub fn char_to_utf16(&self, offset: CharOffset) -> Result<Utf16Offset, DocumentError> {
         char_to_utf16(&self.rope, offset)
@@ -2367,6 +2379,26 @@ mod tests {
             assert_eq!(must_ok(buffer.utf8_to_utf16(end_utf8)), end_utf16);
             assert_eq!(must_ok(buffer.utf16_to_utf8(end_utf16)), end_utf8);
         }
+    }
+
+    #[test]
+    fn snapshot_previous_utf8_boundary_moves_by_character_not_byte() {
+        let buffer = DocumentBuffer::from_text("A中😀e\u{301}");
+        let snapshot = buffer.snapshot();
+
+        for (offset, expected) in [(0, 0), (1, 0), (4, 1), (8, 4), (9, 8), (11, 9)] {
+            assert_eq!(
+                must_ok(snapshot.previous_utf8_boundary(Utf8Offset::new(offset))),
+                Utf8Offset::new(expected)
+            );
+        }
+        assert!(matches!(
+            snapshot.previous_utf8_boundary(Utf8Offset::new(2)),
+            Err(DocumentError::InvalidUtf8Boundary {
+                requested: 2,
+                valid_length: 11
+            })
+        ));
     }
 
     #[test]

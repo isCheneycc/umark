@@ -29,6 +29,12 @@ UTF-8 scalar and a code unit inside a surrogate pair. A legal one-past-the-end
 document position is accepted; an index beyond the corresponding length is
 not clamped.
 
+`DocumentSnapshot::previous_utf8_boundary` accepts an exact UTF-8 boundary,
+converts it to `CharOffset`, moves to the preceding character, and converts
+back. It returns the unchanged document start when no preceding character
+exists. Callers must use this operation instead of subtracting a byte from a
+half-open span end.
+
 Ropey's tree summaries make byte, char, UTF-16, and line index conversions
 normally O(log n), plus work bounded to the located rope chunk. Conversion
 operates through Ropey indexing/chunk APIs and never materializes the complete

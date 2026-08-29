@@ -191,8 +191,12 @@ After a document becomes Ready, the Shell obtains a committed snapshot,
 prepares analysis, runs the parser job on GPUI's background executor, and fans
 one accepted `Arc<ParsedDocument>` to Rich, its Render Document to Preview,
 and its Outline through the same analysis owner. Pending and accepted-error
-states preserve last-good structures while showing their status. No parse runs
-during render, in the input callback, or on the GPUI thread.
+states preserve last-good structures while showing their status. A first parse
+failure shows the exact parser error in Preview and Edit; Edit also offers
+`Open in Split`, where Source remains available. When a last-good analysis
+exists, Rich and Preview retain it and identify the current revision failure.
+Parser failures are recorded without logging Markdown source text. No parse
+runs during render, in the input callback, or on the GPUI thread.
 
 The editable development sample uses the same pipeline with a 60 ms GPUI
 debounce. Composition prevents committed snapshot/job creation; commit or
