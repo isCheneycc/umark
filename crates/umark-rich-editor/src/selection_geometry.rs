@@ -7,6 +7,12 @@ use crate::visual_text_index::{VisualRange, VisualUtf16Offset};
 
 /// Horizontal inset for Rich Editor block text.
 pub const TEXT_INSET_X: Pixels = px(20.0);
+/// Trailing safe area for wrapped Rich Editor text.
+///
+/// The extra content inset keeps the final glyph column clear of the macOS
+/// overlay scroller and the window edge without moving the established leading
+/// reading edge.
+pub const TEXT_TRAILING_INSET_X: Pixels = px(40.0);
 
 /// Exact UTF-8/UTF-16 scalar-boundary index for one bounded visual block.
 ///

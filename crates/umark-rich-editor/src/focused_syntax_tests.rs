@@ -162,6 +162,15 @@ fn list_reveal_is_limited_to_the_deepest_selected_item() {
         "selected item must reveal syntax: {text:?}"
     );
     assert!(!text.contains("- first **bold**"));
+    let bullet_regions = projection
+        .semantic_regions(0)
+        .into_iter()
+        .flatten()
+        .filter(|region| matches!(region.kind, RichSemanticRegionKind::BulletMarker))
+        .collect::<Vec<_>>();
+    assert_eq!(bullet_regions.len(), 1);
+    assert_eq!(bullet_regions[0].source_span.start(), Utf8Offset::new(0));
+    assert_eq!(bullet_regions[0].source_span.end(), Utf8Offset::new(1));
     assert!(
         block
             .style_runs
@@ -255,7 +264,8 @@ fn fenced_code_reveal_keeps_code_style_and_removes_duplicate_language_badge() {
             .flatten()
             .any(|region| matches!(
                 &region.kind,
-                RichSemanticRegionKind::FencedCode(code) if code.language.is_none()
+                RichSemanticRegionKind::FencedCode(code)
+                    if code.language.is_none() && code.syntax_fences_visible
             ))
     );
 }

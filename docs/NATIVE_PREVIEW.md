@@ -182,8 +182,8 @@ share one semantic rendering path.
 
 Step 16C-V2B-1 aligns Preview fenced-code chrome with the same Markdown
 content column as paragraphs. The renderer consumes `CodeBlockMetrics` for
-20 px outer margin, 16 px horizontal body padding, 14/16 px body top/bottom
-padding, badge offsets, and the shared radius. Its Header and Copy control
+20 px outer margin, 16 px four-sided body padding, 12/12 px badge top/right
+offsets, and the shared radius. Its Header and Copy control
 remain Preview-specific; the bounded giant-code fallback stays visible and
 uses the same inner geometry. Rich and Preview therefore share box, text,
 font, line-height, and radius semantics without sharing GPUI components.

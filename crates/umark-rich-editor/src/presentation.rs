@@ -37,6 +37,7 @@ const BLOCK_BORDER_WIDTH: f32 = 1.0;
 const BLOCK_HORIZONTAL_INSET: f32 = 8.0;
 const BADGE_PADDING_X: f32 = 7.0;
 const BADGE_HEIGHT: f32 = 20.0;
+const LIST_BULLET_DIAMETER: f32 = 6.0;
 const TASK_CONTROL_SIZE: f32 = 16.0;
 const IMAGE_PLACEHOLDER_HEIGHT: f32 = 96.0;
 
@@ -239,6 +240,12 @@ pub struct CodeBlockPresentation {
     pub layout: CodeBlockMetrics,
     /// Semantic parent indentation already consumed by a containing list.
     pub parent_indent_x: f32,
+    /// Active text line height used to exchange resting chrome for visible
+    /// source-fence rows without changing the outer block height.
+    pub line_height: PresentationScalar,
+    /// Whether the focused lossless projection currently exposes both fence
+    /// rows as shaped text.
+    pub syntax_fences_visible: bool,
     /// Optional bounded language badge.
     pub language_badge: Option<CodeLanguageBadgePresentation>,
 }
@@ -481,6 +488,19 @@ pub struct TaskControlPresentation {
     pub color: RichPaletteToken,
 }
 
+/// A native circular marker for one inactive unordered-list item.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ListBulletPresentation {
+    /// Exact canonical `-`, `*`, or `+` source range.
+    pub source_span: SourceSpan,
+    /// Exact block-local semantic marker range, including retained spacing.
+    pub visual_range: VisualRange<VisualUtf8Offset>,
+    /// Filled circle diameter.
+    pub diameter: PresentationScalar,
+    /// Marker palette token.
+    pub color: RichPaletteToken,
+}
+
 /// A structured paint primitive. Inline variants retain a visual range so the
 /// GPUI adapter can resolve final bounds from its shaped lines.
 #[derive(Clone, Debug, PartialEq)]
@@ -499,6 +519,8 @@ pub enum RichPresentationPrimitive {
     Image(ImagePresentation),
     /// An atomic task control.
     TaskControl(TaskControlPresentation),
+    /// A native unordered-list circle.
+    ListBullet(ListBulletPresentation),
 }
 
 /// Bounded renderer-neutral plan for one mounted top-level block.
@@ -665,6 +687,16 @@ where
                 | RichSemanticRegionKind::QuoteParagraph
                 | RichSemanticRegionKind::FencedCodeInfo(_)
                 | RichSemanticRegionKind::TableCell(_) => {}
+                RichSemanticRegionKind::BulletMarker => {
+                    self.primitives.push(RichPresentationPrimitive::ListBullet(
+                        ListBulletPresentation {
+                            source_span: region.source_span,
+                            visual_range: region.visual_range,
+                            diameter: PresentationScalar::from_f32(LIST_BULLET_DIAMETER)?,
+                            color: RichPaletteToken::Muted,
+                        },
+                    ));
+                }
                 RichSemanticRegionKind::TaskCheckbox(state) => {
                     self.primitives.push(RichPresentationPrimitive::TaskControl(
                         TaskControlPresentation {
@@ -735,6 +767,8 @@ where
                             corner_radius: code_layout.corner_radius,
                             layout: code_layout,
                             parent_indent_x,
+                            line_height: PresentationScalar::from_f32(self.metrics.line_height)?,
+                            syntax_fences_visible: code.syntax_fences_visible,
                             language_badge,
                         },
                     ));

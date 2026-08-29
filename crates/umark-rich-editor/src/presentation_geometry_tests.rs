@@ -1,8 +1,9 @@
 use gpui::{ShapedLine, point, px, size};
-use umark_document::DocumentBuffer;
+use umark_document::{DocumentBuffer, Utf8Offset};
 use umark_markdown::{MarkdownOptions, parse_snapshot};
 
 use crate::editor_state::{LaidOutRichBlock, LaidOutRichLine};
+use crate::focused_syntax::focused_syntax_unit_at_source;
 use crate::presentation::{
     ImagePresentationState, PresentationTextRole, RichPresentationMetrics,
     RichPresentationPrimitive, plan_structured_presentation,
@@ -28,6 +29,13 @@ fn fixture(source: &str) -> (crate::RichStructuredPresentationPlan, LaidOutRichB
         Ok(projection) => projection,
         Err(error) => panic!("geometry fixture must project: {error}"),
     };
+    fixture_from_projection(&document, &projection)
+}
+
+fn fixture_from_projection(
+    document: &DocumentBuffer,
+    projection: &RichProjection,
+) -> (crate::RichStructuredPresentationPlan, LaidOutRichBlock) {
     let Some(block) = projection.block(0) else {
         panic!("geometry fixture needs a projected block");
     };
@@ -39,10 +47,7 @@ fn fixture(source: &str) -> (crate::RichStructuredPresentationPlan, LaidOutRichB
             Ok(range) => range,
             Err(error) => panic!("geometry fixture range must be ordered: {error}"),
         };
-    let text = match block
-        .visual_map
-        .text_for_utf8_range(&document, visual_range)
-    {
+    let text = match block.visual_map.text_for_utf8_range(document, visual_range) {
         Ok(text) => text,
         Err(error) => panic!("geometry fixture text must resolve: {error}"),
     };
@@ -85,7 +90,7 @@ fn fixture(source: &str) -> (crate::RichStructuredPresentationPlan, LaidOutRichB
         Err(error) => panic!("geometry metrics must be valid: {error}"),
     };
     let plan = match plan_structured_presentation(
-        &projection,
+        projection,
         0,
         metrics,
         |text, role| {
@@ -118,6 +123,27 @@ fn fixture(source: &str) -> (crate::RichStructuredPresentationPlan, LaidOutRichB
         panic!("structured fixture insets must resolve: {error}");
     }
     (plan, layout)
+}
+
+fn focused_code_fixture(
+    source: &str,
+    needle: &str,
+) -> (crate::RichStructuredPresentationPlan, LaidOutRichBlock) {
+    let document = DocumentBuffer::from_text(source);
+    let parsed = parse_snapshot(&document.snapshot(), &MarkdownOptions::default())
+        .unwrap_or_else(|error| panic!("focused geometry fixture must parse: {error}"));
+    let mut projection = RichProjection::build(&document, &parsed)
+        .unwrap_or_else(|error| panic!("focused geometry fixture must project: {error}"));
+    let source_offset = source
+        .find(needle)
+        .map(Utf8Offset::new)
+        .unwrap_or_else(|| panic!("focused geometry fixture needs {needle:?}"));
+    let unit = focused_syntax_unit_at_source(&projection, source_offset)
+        .unwrap_or_else(|error| panic!("focused geometry unit must resolve: {error}"));
+    projection
+        .activate_focused_syntax(&document, unit)
+        .unwrap_or_else(|error| panic!("focused geometry must activate: {error}"));
+    fixture_from_projection(&document, &projection)
 }
 
 fn viewport() -> gpui::Bounds<gpui::Pixels> {
@@ -165,10 +191,14 @@ fn top_level_code_uses_shared_box_padding_and_input_geometry() {
         f32::from(first_line.origin.x + first_line.text_inset_x),
         code.paint.bounds.x + metrics.padding_x
     );
-    assert!(
+    assert_eq!(
+        f32::from(first_line.origin.y) - code.paint.bounds.y,
+        metrics.padding_top
+    );
+    assert_eq!(
         code.paint.bounds.y + code.paint.bounds.height
-            - f32::from(last_line.origin.y + last_line.height)
-            >= metrics.padding_bottom
+            - f32::from(last_line.origin.y + last_line.height),
+        metrics.padding_bottom
     );
     let badge = code
         .language_badge
@@ -194,8 +224,8 @@ fn top_level_code_uses_shared_box_padding_and_input_geometry() {
         code.paint.bounds.x + metrics.padding_x
     );
     assert_eq!(
-        f32::from(clip.size.width),
-        code.paint.bounds.width - metrics.padding_x * 2.0
+        f32::from(clip.origin.x + clip.size.width) + 8.0,
+        badge.paint.bounds.x
     );
     let interaction = line
         .interaction_bounds
@@ -238,12 +268,37 @@ fn no_language_code_keeps_top_and_bottom_padding() {
     assert!(code.language_badge.is_none());
     let (first, last) = touched_line_range(&layout, code.visual_range)
         .unwrap_or_else(|error| panic!("plain code lines must resolve: {error}"));
-    assert!(f32::from(layout.lines[first].origin.y) - code.paint.bounds.y >= metrics.padding_top);
-    assert!(
-        code.paint.bounds.y + code.paint.bounds.height
-            - f32::from(layout.lines[last].origin.y + layout.lines[last].height)
-            >= metrics.padding_bottom
+    assert_eq!(
+        f32::from(layout.lines[first].origin.y) - code.paint.bounds.y,
+        metrics.padding_top
     );
+    assert_eq!(
+        code.paint.bounds.y + code.paint.bounds.height
+            - f32::from(layout.lines[last].origin.y + layout.lines[last].height),
+        metrics.padding_bottom
+    );
+}
+
+#[test]
+fn focused_fence_rows_replace_resting_chrome_without_reflow() {
+    for (source, needle, has_language) in [
+        ("```rust\nlet value = 1;\n```\n", "value", true),
+        ("```\nfirst\nsecond\n```\n", "second", false),
+    ] {
+        let (resting_plan, resting_layout) = fixture(source);
+        let (focused_plan, focused_layout) = focused_code_fixture(source, needle);
+        let (_, resting_code) = resolved_code(&resting_plan, &resting_layout);
+        let (_, focused_code) = resolved_code(&focused_plan, &focused_layout);
+
+        assert_eq!(resting_layout.height, focused_layout.height);
+        assert_eq!(resting_code.paint.bounds.y, focused_code.paint.bounds.y);
+        assert_eq!(
+            resting_code.paint.bounds.height,
+            focused_code.paint.bounds.height
+        );
+        assert_eq!(resting_code.language_badge.is_some(), has_language);
+        assert!(focused_code.language_badge.is_none());
+    }
 }
 
 #[test]
@@ -322,10 +377,10 @@ fn code_chrome_uses_only_its_visual_range_and_resolves_badge() {
         badge.paint.bounds.y + badge.paint.bounds.height
             <= code.paint.bounds.y + code.paint.bounds.height
     );
-    let Some(first_line) = layout.lines.first() else {
-        panic!("code fixture must retain a shaped body line");
-    };
-    assert!(f32::from(first_line.origin.y) >= badge.paint.bounds.y + badge.paint.bounds.height);
+    assert_eq!(
+        badge.paint.bounds.y,
+        code.paint.bounds.y + code.layout.badge_top
+    );
     assert_eq!(code.paint.viewport_clip, resolved.viewport_clip);
 }
 
@@ -449,6 +504,9 @@ fn task_image_raw_and_thematic_primitives_are_bounded() {
                 value.paint.bounds.width > 0.0 && value.paint.bounds.height > 0.0
             }
             ResolvedPresentationPrimitive::ThematicBreak(value) => {
+                value.paint.bounds.width > 0.0 && value.paint.bounds.height > 0.0
+            }
+            ResolvedPresentationPrimitive::ListBullet(value) => {
                 value.paint.bounds.width > 0.0 && value.paint.bounds.height > 0.0
             }
             ResolvedPresentationPrimitive::QuoteBar(_)

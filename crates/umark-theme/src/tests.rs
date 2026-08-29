@@ -371,9 +371,9 @@ fn code_block_geometry_is_shared_and_every_field_is_validated() {
     assert_eq!(metrics, macchiato.typography.markdown.code_block_layout);
     assert_eq!(metrics.outer_margin_x, 20.0);
     assert_eq!(metrics.padding_x, 16.0);
-    assert_eq!(metrics.padding_top, 14.0);
+    assert_eq!(metrics.padding_top, 16.0);
     assert_eq!(metrics.padding_bottom, 16.0);
-    assert_eq!(metrics.badge_top, 10.0);
+    assert_eq!(metrics.badge_top, 12.0);
     assert_eq!(metrics.badge_right, 12.0);
     assert_eq!(metrics.corner_radius, 7.0);
 

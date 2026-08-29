@@ -1083,7 +1083,8 @@ fn remap_focused_semantic_regions(
             !(inside_unit
                 && matches!(
                     region.kind,
-                    crate::semantic_projection::RichSemanticRegionKind::TaskCheckbox(_)
+                    crate::semantic_projection::RichSemanticRegionKind::BulletMarker
+                        | crate::semantic_projection::RichSemanticRegionKind::TaskCheckbox(_)
                         | crate::semantic_projection::RichSemanticRegionKind::Image(_)
                 ))
         })
@@ -1100,6 +1101,7 @@ fn remap_focused_semantic_regions(
                 && region.source_span.end() <= unit.source_span.end()
             {
                 code.language = None;
+                code.syntax_fences_visible = true;
             }
             Ok(remapped)
         })

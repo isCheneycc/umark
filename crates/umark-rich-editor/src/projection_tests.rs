@@ -940,6 +940,13 @@ fn exact_lists_project_markers_tasks_nesting_and_tightness() {
     assert!(!visual.contains("[x]"));
 
     let regions = projection.semantic_regions(0).unwrap_or_default();
+    assert_eq!(
+        regions
+            .iter()
+            .filter(|region| matches!(region.kind, RichSemanticRegionKind::BulletMarker))
+            .count(),
+        3
+    );
     assert!(regions.iter().any(|region| matches!(
         region.kind,
         RichSemanticRegionKind::TaskCheckbox(umark_render_model::TaskState::Checked)

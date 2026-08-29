@@ -120,6 +120,12 @@ pub struct CodeSemanticDescriptor {
     pub info: BoundedText,
     /// First language token, when present.
     pub language: Option<BoundedText>,
+    /// Whether the lossless opening and closing fences are currently visible.
+    ///
+    /// The presentation layer uses this explicit projection fact to exchange
+    /// the resting chrome insets for the two source fence rows without
+    /// changing the code block's outer geometry.
+    pub syntax_fences_visible: bool,
 }
 
 /// Bounded inert-raw metadata.
@@ -165,6 +171,8 @@ pub enum RichSemanticRegionKind {
         /// Zero-based item position within its list.
         index: usize,
     },
+    /// One inactive unordered-list marker rendered as a native circle.
+    BulletMarker,
     /// One atomic task checkbox.
     TaskCheckbox(TaskState),
     /// One quote level.
@@ -406,6 +414,14 @@ fn project_list_into(
             range: marker_visual,
             kind: RichStyleKind::ListMarker,
         });
+        if matches!(list.kind, ListKind::Bullet) {
+            drafts.push(RegionDraft {
+                node_id: parsed_item.id,
+                source_span: list_marker,
+                depth: depth.saturating_add(2),
+                kind: RichSemanticRegionKind::BulletMarker,
+            });
+        }
         let mut item_cursor = list_marker.end();
         match render_item.task {
             Some(task) => {
@@ -808,6 +824,7 @@ fn project_code_into(
                         .language
                         .as_deref()
                         .map(|value| BoundedText::new(value, MAX_SEMANTIC_LABEL_BYTES)),
+                    syntax_fences_visible: false,
                 }),
             });
         }
@@ -842,6 +859,7 @@ fn project_code_into(
                 .language
                 .as_deref()
                 .map(|value| BoundedText::new(value, MAX_SEMANTIC_LABEL_BYTES)),
+            syntax_fences_visible: false,
         }),
     });
     Ok(true)

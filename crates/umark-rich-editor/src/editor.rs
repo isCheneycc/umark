@@ -7,20 +7,21 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::sync::Arc;
+use std::time::Duration;
 
 use gpui::{
     App, AppContext, Bounds, ContentMask, Context, CursorStyle, Element, ElementId,
     ElementInputHandler, Entity, FocusHandle, Focusable, GlobalElementId, InspectorElementId,
     IntoElement, LayoutId, MouseButton, PaintQuad, Pixels, Render, RenderImage, ScrollWheelEvent,
-    Style, Subscription, TextAlign, TextRun, Window, div, fill, point, prelude::*, px, relative,
-    size,
+    Style, Subscription, Task, TextAlign, TextRun, Window, div, fill, point, prelude::*, px,
+    relative, size,
 };
 use umark_document::{
     AnchorBias, DocumentBuffer, DocumentRevision, DocumentSnapshot, EditKind, HistoryDirection,
     Selection, SourceSpan, TextAnchor, Utf8Offset,
 };
 use umark_markdown::ParsedDocument;
-use umark_theme::{ThemeId, UmarkTheme};
+use umark_theme::{TextMetrics, ThemeId, UmarkTheme};
 use unicode_segmentation::UnicodeSegmentation as _;
 
 use crate::events::RichEditorEvent;
@@ -29,6 +30,12 @@ use crate::projection::{ProjectionError, RichBlockKind, RichProjection};
 use crate::viewport_reveal::{
     DEFAULT_REVEAL_MARGIN, PendingViewportAnchor, RichRevealPolicy, RichViewportRevealDiagnostic,
 };
+
+/// Native-feeling insertion-caret cadence used by GPUI's public input
+/// components and Zed's editor.
+const CARET_BLINK_INTERVAL: Duration = Duration::from_millis(500);
+/// Keep the caret continuously visible immediately after direct input.
+const CARET_BLINK_PAUSE: Duration = Duration::from_millis(500);
 
 /// Failure at the formal Rich Editor boundary.
 #[derive(Debug)]
@@ -211,6 +218,10 @@ pub struct RichEditor {
     image_requests_deferred: bool,
     pending_scroll_restore: Option<RichScrollPosition>,
     pending_viewport_anchor: Option<PendingViewportAnchor>,
+    caret_visible: bool,
+    caret_blink_active: bool,
+    caret_blink_epoch: u64,
+    caret_blink_task: Task<()>,
     _subscriptions: [Subscription; 2],
 }
 
@@ -253,11 +264,13 @@ impl RichEditor {
     ) -> Self {
         let focus_handle = cx.focus_handle().tab_stop(true);
         let selection = Selection::collapsed_at(Utf8Offset::new(0), AnchorBias::After);
-        let focus_subscription = cx.on_focus_in(&focus_handle, window, |_, _, cx| {
+        let focus_subscription = cx.on_focus_in(&focus_handle, window, |editor, _, cx| {
+            editor.start_caret_blinking(cx);
             cx.emit(RichEditorEvent::FocusChanged { focused: true });
             cx.notify();
         });
-        let blur_subscription = cx.on_focus_out(&focus_handle, window, |_, _, _, cx| {
+        let blur_subscription = cx.on_focus_out(&focus_handle, window, |editor, _, _, cx| {
+            editor.stop_caret_blinking(cx);
             cx.emit(RichEditorEvent::FocusChanged { focused: false });
             cx.notify();
         });
@@ -276,8 +289,62 @@ impl RichEditor {
             image_requests_deferred: false,
             pending_scroll_restore: None,
             pending_viewport_anchor: None,
+            caret_visible: false,
+            caret_blink_active: false,
+            caret_blink_epoch: 0,
+            caret_blink_task: Task::ready(()),
             _subscriptions: [focus_subscription, blur_subscription],
         }
+    }
+
+    fn start_caret_blinking(&mut self, cx: &mut Context<Self>) {
+        self.caret_blink_active = true;
+        self.restart_caret_blink_after(Duration::ZERO, cx);
+    }
+
+    fn stop_caret_blinking(&mut self, cx: &mut Context<Self>) {
+        self.caret_blink_active = false;
+        self.caret_visible = false;
+        self.caret_blink_epoch = self.caret_blink_epoch.wrapping_add(1);
+        self.caret_blink_task = Task::ready(());
+        cx.notify();
+    }
+
+    fn reset_caret_blink(&mut self, cx: &mut Context<Self>) {
+        if !self.caret_blink_active {
+            return;
+        }
+        self.restart_caret_blink_after(CARET_BLINK_PAUSE, cx);
+    }
+
+    fn restart_caret_blink_after(&mut self, delay: Duration, cx: &mut Context<Self>) {
+        self.caret_visible = true;
+        self.caret_blink_epoch = self.caret_blink_epoch.wrapping_add(1);
+        let epoch = self.caret_blink_epoch;
+        let first_interval = if delay.is_zero() {
+            CARET_BLINK_INTERVAL
+        } else {
+            delay
+        };
+        self.caret_blink_task = cx.spawn(async move |this, cx| {
+            let mut interval = first_interval;
+            loop {
+                cx.background_executor().timer(interval).await;
+                let result = this.update(cx, |editor, cx| {
+                    if !editor.caret_blink_active || editor.caret_blink_epoch != epoch {
+                        return false;
+                    }
+                    editor.caret_visible = !editor.caret_visible;
+                    cx.notify();
+                    true
+                });
+                if !matches!(result, Ok(true)) {
+                    break;
+                }
+                interval = CARET_BLINK_INTERVAL;
+            }
+        });
+        cx.notify();
     }
 
     /// Creates an editor with an already accepted immutable parse.
@@ -374,7 +441,7 @@ impl RichEditor {
             self.activate_focused_syntax_region(anchor, None, viewport_anchor, cx)?;
         match activation {
             crate::focused_syntax::FocusedSyntaxActivation::Activate(_) => Ok(changed),
-            crate::focused_syntax::FocusedSyntaxActivation::NoEditableUnit => Ok(false),
+            crate::focused_syntax::FocusedSyntaxActivation::NoEditableUnit => Ok(changed),
             crate::focused_syntax::FocusedSyntaxActivation::RequiresSplit { source_span } => {
                 Err(RichEditorError::UnsupportedStructure {
                     operation: "focused syntax reveal",
@@ -444,7 +511,18 @@ impl RichEditor {
             activation = crate::focused_syntax::FocusedSyntaxActivation::Activate(unit);
         }
         let crate::focused_syntax::FocusedSyntaxActivation::Activate(unit) = activation else {
-            return Ok((activation, false));
+            let changed = if matches!(
+                activation,
+                crate::focused_syntax::FocusedSyntaxActivation::NoEditableUnit
+            ) && self.focused_syntax_region.is_some()
+            {
+                let changed = self.clear_focused_syntax(cx)?;
+                self.pending_viewport_anchor = viewport_anchor;
+                changed
+            } else {
+                false
+            };
+            return Ok((activation, changed));
         };
         if self.focused_syntax_region.as_ref().is_some_and(|focused| {
             focused.owner_block_index == unit.owner_block_index
@@ -1759,12 +1837,27 @@ impl RichEditor {
                 }
             }
         }
+        let focused_presentation_changed =
+            if self.focused_syntax_region.as_ref().is_some_and(|focused| {
+                !focused
+                    .source_span
+                    .contains_inclusive_end(selection.anchor.offset)
+                    || !focused
+                        .source_span
+                        .contains_inclusive_end(selection.head.offset)
+            }) {
+                self.clear_focused_syntax(cx)?
+            } else {
+                false
+            };
         if self.state.selection == selection {
-            return Ok(false);
+            self.reset_caret_blink(cx);
+            return Ok(focused_presentation_changed);
         }
         self.block_input_origin = None;
         self.pending_block_input = None;
         self.state.selection = selection;
+        self.reset_caret_blink(cx);
         self.preferred_vertical_x = None;
         if let Some(pending) = self.state.pending_inline_format {
             self.set_pending_inline_format(pending.retained_for_selection(selection), cx);
@@ -1798,6 +1891,7 @@ impl RichEditor {
         replacement: &str,
         cx: &mut Context<Self>,
     ) {
+        self.reset_caret_blink(cx);
         if let Err(error) = self.try_replace_committed(requested_visual_utf16, replacement, cx) {
             self.record_editor_error("committed input", error, cx);
         }
@@ -2116,6 +2210,16 @@ impl RichEditor {
                 )
             }),
         )
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn caret_blink_state_for_test(&self) -> (bool, bool) {
+        (self.caret_blink_active, self.caret_visible)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn start_caret_blinking_for_test(&mut self, cx: &mut Context<Self>) {
+        self.start_caret_blinking(cx);
     }
 
     fn refresh_block_input_after_commit(
@@ -4341,10 +4445,7 @@ impl RichEditor {
                     };
                     match activation {
                         crate::focused_syntax::FocusedSyntaxActivation::Activate(_) => {}
-                        crate::focused_syntax::FocusedSyntaxActivation::NoEditableUnit => {
-                            self.drag_anchor = None;
-                            return;
-                        }
+                        crate::focused_syntax::FocusedSyntaxActivation::NoEditableUnit => {}
                         crate::focused_syntax::FocusedSyntaxActivation::RequiresSplit {
                             source_span,
                         } => {
@@ -5337,6 +5438,7 @@ impl Element for RichEditorElement {
         }
         let caret = if self.editor.read(cx).state.selection.is_collapsed()
             && self.editor.read(cx).state.focus_handle.is_focused(window)
+            && self.editor.read(cx).caret_visible
         {
             let visual = {
                 let editor = self.editor.read(cx);
@@ -5986,6 +6088,15 @@ fn append_resolved_structured_paint(
                         bounds: resolved_bounds(visible),
                     });
             }
+            crate::presentation_geometry::ResolvedPresentationPrimitive::ListBullet(bullet) => {
+                if bullet.paint.visible_bounds.is_some() {
+                    let bounds = resolved_bounds(bullet.paint.bounds);
+                    paint.foregrounds.push(
+                        fill(bounds, palette.resolve(bullet.color))
+                            .corner_radii(bounds.size.height / 2.0),
+                    );
+                }
+            }
         }
     }
     Ok(())
@@ -6082,7 +6193,7 @@ fn shape_structured_text(
         }
         _ => crate::theme::font_weight(metrics.weight),
     };
-    let font_size = window.rem_size() * (metrics.size_points / 16.0);
+    let font_size = rich_font_size(metrics);
     let line_height = px(metrics.line_height.max(metrics.size_points));
     let runs = [TextRun {
         len: single_line.len(),
@@ -6388,6 +6499,9 @@ pub(crate) fn replaced_visual_ranges_for_plan(
             crate::presentation::RichPresentationPrimitive::TaskControl(value) => {
                 ranges.push(value.visual_range);
             }
+            crate::presentation::RichPresentationPrimitive::ListBullet(value) => {
+                ranges.push(value.visual_range);
+            }
             crate::presentation::RichPresentationPrimitive::CodeBlock(_)
             | crate::presentation::RichPresentationPrimitive::ThematicBreak(_)
             | crate::presentation::RichPresentationPrimitive::Table(_)
@@ -6443,6 +6557,9 @@ fn resolved_primitive_bottom(
             value.paint.bounds
         }
         crate::presentation_geometry::ResolvedPresentationPrimitive::TaskControl(value) => {
+            value.paint.bounds
+        }
+        crate::presentation_geometry::ResolvedPresentationPrimitive::ListBullet(value) => {
             value.paint.bounds
         }
     };
@@ -6523,7 +6640,7 @@ fn shape_block(
         | RichBlockKind::SyntheticEmpty
         | RichBlockKind::PendingReparse => palette.muted,
     };
-    let font_size = window.rem_size() * (metrics.size_points / 16.0);
+    let font_size = rich_font_size(metrics);
     let line_height = px(metrics.line_height.max(metrics.size_points));
     let top = editor
         .state
@@ -6534,8 +6651,10 @@ fn shape_block(
         bounds.origin.x,
         bounds.origin.y + px(top) - editor.state.scroll_y,
     );
-    let wrap_width =
-        (bounds.size.width - crate::selection_geometry::TEXT_INSET_X * 2.0).max(px(1.0));
+    let wrap_width = (bounds.size.width
+        - crate::selection_geometry::TEXT_INSET_X
+        - crate::selection_geometry::TEXT_TRAILING_INSET_X)
+        .max(px(1.0));
     let slices = crate::selection_geometry::logical_line_slices(&text);
     let mut lines = Vec::with_capacity(slices.len());
     for slice in slices {
@@ -6769,6 +6888,15 @@ pub(crate) fn metrics_for_block(
         RichBlockKind::BlockQuote => &markdown.quote,
         _ => &markdown.paragraph,
     }
+}
+
+/// Resolves renderer-neutral Markdown points directly to macOS logical pixels.
+///
+/// Rich typography is a fixed product scale. It must not inherit an unrelated
+/// root `rem` value from window chrome, because doing so would silently turn a
+/// configured 16 px paragraph into a different painted size.
+pub(crate) fn rich_font_size(metrics: &TextMetrics) -> Pixels {
+    px(metrics.size_points)
 }
 
 fn thematic_break_context_is_safe(

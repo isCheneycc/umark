@@ -15,8 +15,8 @@ viewport movement, the root-cause follow-up is verified, and the exact Build
 > geometry handles List Item whitespace and deepest nesting; unsupported
 > Table/Raw/Mermaid requires double click or an explicit command. Step
 > 16C-V2B-1 gives Rich and Native Preview one validated fenced-code geometry:
-> 20 px outer margins, 16 px horizontal inner padding, 14/16 px body vertical
-> padding, 10/12 px badge offsets, and one radius. Paint, scroll, caret,
+> 20 px outer margins, 16 px four-sided body padding, 12/12 px badge top/right
+> offsets, and one radius. Paint, scroll, caret,
 > selection, hit testing, and IME consume final mounted geometry. Finder Quick
 > Look CSS, Markdown semantics, one-buffer ownership, thresholds, and release
 > state remain unchanged. Interleaved A/B resolves the prior source-map timing

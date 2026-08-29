@@ -201,7 +201,8 @@ fn thematic_raw_and_task_plans_are_inert_and_tokenized() {
             RichPresentationPrimitive::QuoteBar(_)
             | RichPresentationPrimitive::CodeBlock(_)
             | RichPresentationPrimitive::Table(_)
-            | RichPresentationPrimitive::Image(_) => false,
+            | RichPresentationPrimitive::Image(_)
+            | RichPresentationPrimitive::ListBullet(_) => false,
         });
         assert!(has_expected, "missing {expected:?} for {source:?}");
     }

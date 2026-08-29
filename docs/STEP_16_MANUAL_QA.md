@@ -259,8 +259,9 @@ candidate and do not change the numbered 150-item release matrix:
 6. Markdown body text is visibly larger and readable.
 7. Source Editor text and 22-point line rhythm are visibly larger.
 8. Sidebar, title-bar, and mode-control typography is larger.
-9. Title-bar and primary-toolbar icons render at 18 × 18.
-10. Enlarged icons are centered, unclipped, and do not move traffic lights.
+9. Title-bar icons render at 16 × 16 inside unchanged controls; primary-toolbar
+   icons retain their 18 × 18 semantic scale.
+10. Icons are centered, unclipped, and do not move traffic lights.
 11. H1–H6 retain a natural hierarchy.
 12. Fenced and inline Code remain readable.
 13. Focused Syntax activation/restoration does not change block typography.

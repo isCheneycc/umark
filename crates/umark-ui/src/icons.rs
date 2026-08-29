@@ -18,11 +18,21 @@ pub struct UmarkIconMetrics {
 
 /// Shared default icon scale for every Umark product surface.
 pub const UMARK_ICON_METRICS: UmarkIconMetrics = UmarkIconMetrics {
-    title_bar: 18.0,
+    title_bar: 16.0,
     toolbar: 18.0,
     sidebar: 18.0,
     inline_status: 16.0,
 };
+
+/// Existing title-bar button extent and pointer target.
+pub const TITLE_BAR_CONTROL_SIZE: f32 = 24.0;
+
+/// Semantic component size that makes the locked button render a 16 px icon.
+///
+/// `gpui-component::Button` replaces an icon's own size with 75% of its
+/// semantic button size. Callers therefore use this value for `with_size` and
+/// independently refine the outer control to [`TITLE_BAR_CONTROL_SIZE`].
+pub const TITLE_BAR_COMPONENT_SIZE: f32 = UMARK_ICON_METRICS.title_bar / 0.75;
 
 /// Builds a title-bar icon with an explicit shared size instead of inheriting
 /// the surrounding text size.
@@ -54,7 +64,7 @@ impl IconNamed for UmarkIcon {
 mod tests {
     use gpui_component::IconNamed as _;
 
-    use super::{UMARK_ICON_METRICS, UmarkIcon};
+    use super::{TITLE_BAR_COMPONENT_SIZE, TITLE_BAR_CONTROL_SIZE, UMARK_ICON_METRICS, UmarkIcon};
 
     #[test]
     fn sidebar_icons_have_distinct_embedded_paths() {
@@ -69,14 +79,17 @@ mod tests {
     }
 
     #[test]
-    fn product_icon_metrics_use_the_v2a_semantic_scale() {
-        assert_eq!(UMARK_ICON_METRICS.title_bar, 18.0);
+    fn title_bar_icons_use_a_16_pixel_canvas_without_shrinking_controls() {
+        assert_eq!(UMARK_ICON_METRICS.title_bar, 16.0);
         assert_eq!(UMARK_ICON_METRICS.toolbar, 18.0);
         assert_eq!(UMARK_ICON_METRICS.sidebar, 18.0);
         assert_eq!(UMARK_ICON_METRICS.inline_status, 16.0);
+        assert_eq!(TITLE_BAR_CONTROL_SIZE, 24.0);
+        assert!(
+            (TITLE_BAR_COMPONENT_SIZE * 0.75 - UMARK_ICON_METRICS.title_bar).abs() < f32::EPSILON
+        );
 
         let source = include_str!("icons.rs");
-        assert!(!source.contains(concat!("TITLE_BAR_ICON_SIZE: f32 = ", "16.0")));
         assert!(source.contains("px(UMARK_ICON_METRICS.title_bar)"));
     }
 }

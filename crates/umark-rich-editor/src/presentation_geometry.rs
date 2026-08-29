@@ -15,8 +15,8 @@ use umark_theme::CodeBlockMetrics;
 
 use crate::editor_state::{LaidOutRichBlock, LaidOutRichLine};
 use crate::presentation::{
-    ImagePresentationRequest, ImagePresentationState, PresentationRect, RichPaletteToken,
-    RichPresentationPrimitive, RichStructuredPresentationPlan,
+    CodeBlockPresentation, ImagePresentationRequest, ImagePresentationState, PresentationRect,
+    RichPaletteToken, RichPresentationPrimitive, RichStructuredPresentationPlan,
 };
 use crate::selection_geometry::TEXT_INSET_X;
 use crate::semantic_projection::{BoundedText, RawSemanticDescriptor};
@@ -28,6 +28,7 @@ const MAX_GEOMETRY_COORDINATE: f32 = 1_000_000_000.0;
 const MAX_RESOLVED_TABLE_COLUMNS: usize = 128;
 const MAX_RESOLVED_TABLE_ROWS: usize = 1_024;
 const MAX_RESOLVED_TABLE_CELLS: usize = 4_096;
+const CODE_BADGE_TEXT_GAP: f32 = 8.0;
 
 /// A finite rectangle in window-space logical pixels.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -286,6 +287,17 @@ pub struct ResolvedTaskControl {
     pub color: RichPaletteToken,
 }
 
+/// A resolved native unordered-list circle.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ResolvedListBullet {
+    /// Exact canonical list-marker source range.
+    pub source_span: SourceSpan,
+    /// Circular marker geometry and clip.
+    pub paint: ResolvedPaintBounds,
+    /// Marker palette token.
+    pub color: RichPaletteToken,
+}
+
 /// A paint-ready structured primitive.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ResolvedPresentationPrimitive {
@@ -303,6 +315,8 @@ pub enum ResolvedPresentationPrimitive {
     Image(ResolvedImage),
     /// Atomic task checkbox.
     TaskControl(ResolvedTaskControl),
+    /// Native unordered-list circle.
+    ListBullet(ResolvedListBullet),
 }
 
 /// Paint-ready geometry for one mounted structured block.
@@ -415,13 +429,13 @@ pub fn resolve_structured_presentation(
     })
 }
 
-/// Reserves vertical header space required by mounted structured primitives.
+/// Reserves stable vertical chrome required by mounted structured primitives.
 ///
-/// Fenced-code language badges are real chrome rather than overlays on top of
-/// the first code line. The caller invokes this exactly once after shaping the
-/// projected block and before resolving presentation geometry. Every mounted
-/// line at or after a badge-bearing code range moves by the bounded header
-/// height, preserving later nested/list content in the same top-level block.
+/// A resting fenced-code block reserves the exact configured top and bottom
+/// padding around its content. When focused source syntax exposes the fences,
+/// the opening and closing rows become those same padding bands. Resting and
+/// focused code therefore share one outer box and do not move following text.
+/// Language badges overlay the first content row and never allocate a header.
 pub fn apply_structured_layout_insets(
     plan: &RichStructuredPresentationPlan,
     layout: &mut LaidOutRichBlock,
@@ -441,16 +455,10 @@ pub fn apply_structured_layout_insets(
         .collect::<Vec<_>>();
     code_blocks.sort_by_key(|code| (code.visual_range.start(), code.visual_range.end()));
 
-    let mut added_height = 0.0_f32;
+    let mut height_delta = 0.0_f32;
     for code in code_blocks {
-        let header_height = code
-            .language_badge
-            .as_ref()
-            .map_or(0.0, |badge| code.layout.badge_top + badge.bounds.height);
-        let before = checked_add(header_height, code.layout.padding_top)?;
-        let after = code.layout.padding_bottom;
-        if !extent_is_valid(before)
-            || !extent_is_valid(after)
+        if !extent_is_valid(code.layout.padding_top)
+            || !extent_is_valid(code.layout.padding_bottom)
             || !extent_is_valid(code.layout.outer_margin_x)
             || !extent_is_valid(code.layout.padding_x)
         {
@@ -464,16 +472,55 @@ pub fn apply_structured_layout_insets(
         for line in &mut layout.lines[first_touched..=last_touched] {
             line.text_inset_x = gpui::px(text_inset);
         }
-        for line in &mut layout.lines[first_touched..] {
-            line.origin.y += gpui::px(before);
-        }
-        for line in &mut layout.lines[last_touched.saturating_add(1)..] {
-            line.origin.y += gpui::px(after);
-        }
-        added_height = checked_add(added_height, checked_add(before, after)?)?;
+
+        let code_delta = if code.syntax_fences_visible {
+            if first_touched >= last_touched
+                || code.layout.padding_top <= 0.0
+                || code.layout.padding_bottom <= 0.0
+            {
+                return Err(GeometryError::InvalidLayoutGeometry);
+            }
+
+            let opening_delta = checked_sub(
+                code.layout.padding_top,
+                f32::from(layout.lines[first_touched].height),
+            )?;
+            layout.lines[first_touched].height = gpui::px(code.layout.padding_top);
+            for line in &mut layout.lines[first_touched.saturating_add(1)..] {
+                line.origin.y += gpui::px(opening_delta);
+            }
+
+            let closing_delta = checked_sub(
+                code.layout.padding_bottom,
+                f32::from(layout.lines[last_touched].height),
+            )?;
+            layout.lines[last_touched].height = gpui::px(code.layout.padding_bottom);
+            for line in &mut layout.lines[last_touched.saturating_add(1)..] {
+                line.origin.y += gpui::px(closing_delta);
+            }
+            checked_add(opening_delta, closing_delta)?
+        } else {
+            for line in &mut layout.lines[first_touched..=last_touched] {
+                line.origin.y += gpui::px(code.layout.padding_top);
+            }
+            let total_padding = checked_add(code.layout.padding_top, code.layout.padding_bottom)?;
+            for line in &mut layout.lines[last_touched.saturating_add(1)..] {
+                line.origin.y += gpui::px(total_padding);
+            }
+
+            // The resting projection retains one unpainted logical fence row
+            // in its base block height. Replace that row with the real padding
+            // bands instead of stacking padding on top of phantom geometry.
+            checked_sub(total_padding, code.line_height.get())?
+        };
+        height_delta = checked_add(height_delta, code_delta)?;
     }
-    layout.height += gpui::px(added_height);
-    Ok(())
+    let resolved_height = checked_add(f32::from(layout.height), height_delta)?;
+    if !extent_is_valid(resolved_height) || resolved_height <= 0.0 {
+        return Err(GeometryError::InvalidLayoutGeometry);
+    }
+    layout.height = gpui::px(resolved_height);
+    validate_layout(layout)
 }
 
 /// Installs final fenced-code clipping and pointer bounds on the exact shaped
@@ -500,11 +547,21 @@ pub fn apply_resolved_code_line_bounds(
             gpui::point(gpui::px(bounds.x), gpui::px(bounds.y)),
             gpui::size(gpui::px(bounds.width), gpui::px(bounds.height)),
         );
-        for line in &mut layout.lines[first..=last] {
+        for (line_index, line) in layout.lines[first..=last].iter_mut().enumerate() {
+            let line_right = if line_index == 0 {
+                code.language_badge.as_ref().map_or(inner_right, |badge| {
+                    (badge.paint.bounds.x - CODE_BADGE_TEXT_GAP).min(inner_right)
+                })
+            } else {
+                inner_right
+            };
+            if line_right <= inner_left {
+                return Err(GeometryError::InvalidLayoutGeometry);
+            }
             line.interaction_bounds = Some(interaction);
             line.text_clip_bounds = Some(Bounds::new(
                 gpui::point(gpui::px(inner_left), line.origin.y),
-                gpui::size(gpui::px(inner_right - inner_left), line.height),
+                gpui::size(gpui::px(line_right - inner_left), line.height),
             ));
         }
     }
@@ -599,21 +656,14 @@ fn resolve_primitive(
             let x = minimum_x.max(content_x);
             let right = checked_sub(viewport.right()?, code.layout.outer_margin_x)?;
             let width = checked_sub(right, x)?.max(MIN_PAINT_EXTENT);
-            let header_height = code
-                .language_badge
-                .as_ref()
-                .map_or(0.0, |badge| code.layout.badge_top + badge.bounds.height);
-            let before = checked_add(header_height, code.layout.padding_top)?;
+            let (before, after) = code_chrome_insets(code);
             let chrome_top = checked_sub(range.top, before)?;
             let bounds = ResolvedPresentationRect::try_new(
                 x,
                 chrome_top,
                 width,
-                checked_add(
-                    checked_add(range.bottom - range.top, before)?,
-                    code.layout.padding_bottom,
-                )?
-                .max(MIN_PAINT_EXTENT),
+                checked_add(checked_add(range.bottom - range.top, before)?, after)?
+                    .max(MIN_PAINT_EXTENT),
             )?;
             let language_badge = code
                 .language_badge
@@ -730,6 +780,28 @@ fn resolve_primitive(
                 },
             ))
         }
+        RichPresentationPrimitive::ListBullet(bullet) => {
+            let range = resolve_visual_range(layout, bullet.visual_range)?;
+            let diameter = bullet.diameter.get();
+            let y = range.top + ((range.bottom - range.top - diameter) / 2.0).max(0.0);
+            let bounds =
+                ResolvedPresentationRect::try_new(range.left + 1.0, y, diameter, diameter)?;
+            Ok(ResolvedPresentationPrimitive::ListBullet(
+                ResolvedListBullet {
+                    source_span: bullet.source_span,
+                    paint: ResolvedPaintBounds::try_new(bounds, viewport)?,
+                    color: bullet.color,
+                },
+            ))
+        }
+    }
+}
+
+fn code_chrome_insets(code: &CodeBlockPresentation) -> (f32, f32) {
+    if code.syntax_fences_visible {
+        (0.0, 0.0)
+    } else {
+        (code.layout.padding_top, code.layout.padding_bottom)
     }
 }
 

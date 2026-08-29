@@ -14,9 +14,9 @@ static HTML/CSS contract and is not changed by this step.
 |---|---:|
 | Outer margin, each side | 20 px |
 | Inner horizontal padding | 16 px |
-| Body top padding | 14 px |
+| Body top padding | 16 px |
 | Body bottom padding | 16 px |
-| Language badge top | 10 px |
+| Language badge top | 12 px |
 | Language badge right | 12 px |
 | Corner radius | 7 px |
 
@@ -42,10 +42,13 @@ mapping, and IME candidate geometry consume those final shaped values. A
 padding click maps to the nearest line edge; an outer-margin click is not a
 code-content hit.
 
-Vertical layout reserves real space before painting. A language-bearing block
-contains badge top spacing, badge height, body top padding, shaped lines, and
-bottom padding. A block without a language still receives both body paddings.
-The code background and badge never move with horizontal text scrolling.
+Vertical layout reserves exactly 16 px on every side of the visible code body.
+When focused source syntax exposes the fences, the opening and closing rows
+occupy those same vertical padding bands, keeping the outer box and following
+content stationary. The language badge overlays the first body row with equal
+12 px top/right insets and does not allocate a header. A block without a
+language still receives both vertical paddings. The code background and badge
+never move with horizontal text scrolling.
 
 Horizontal overflow is computed from the widest exact code line minus the
 inner text width. The stored request is clamped again after resize, and the
@@ -65,7 +68,7 @@ them into the editable lane.
 Preview keeps its 48 px Markdown content column. A code item reduces its outer
 item padding by 20 px, then the code renderer applies the shared 20 px outer
 margin. The resulting code box aligns with paragraph content while its body
-uses the same 16/14/16 padding and 7 px radius as Rich.
+uses the same 16 px four-sided body padding and 7 px radius as Rich.
 
 The Preview header and Copy control remain Preview-owned. Large-code fallback
 stays bounded and visible, uses the same inner padding, and never clones the

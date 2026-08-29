@@ -72,7 +72,7 @@ renderer. `TextMetrics` carries `font`, `size_points`, `line_height`, and
 (paragraph, H1–H6, inline code, code block, table, quote, plus spacing,
 indents, and padding values). Step 16C-V2B-1 adds `CodeBlockMetrics` as the
 directional fenced-code geometry contract: 20 px outer margins, 16 px inner
-horizontal padding, 14/16 px body top/bottom padding, 10/12 px badge offsets,
+four-sided body padding, 12/12 px badge top/right offsets,
 and a shared 7 px radius. Every field is independently validated.
 
 Validation requires: all `f32` values finite; font sizes ≥ 4.0 pt; line height

@@ -144,9 +144,9 @@ pub struct CodeBlockMetrics {
     pub outer_margin_x: f32,
     /// Horizontal space between code chrome and code text.
     pub padding_x: f32,
-    /// Vertical space between header chrome and the first code line.
+    /// Vertical space above code content.
     pub padding_top: f32,
-    /// Vertical space between the last code line and the bottom border.
+    /// Minimum vertical space below resting code content.
     pub padding_bottom: f32,
     /// Language badge offset from the code box top.
     pub badge_top: f32,
@@ -412,9 +412,9 @@ pub fn default_typography() -> UmarkTypography {
             code_block_layout: CodeBlockMetrics {
                 outer_margin_x: 20.0,
                 padding_x: 16.0,
-                padding_top: 14.0,
+                padding_top: 16.0,
                 padding_bottom: 16.0,
-                badge_top: 10.0,
+                badge_top: 12.0,
                 badge_right: 12.0,
                 corner_radius: 7.0,
             },

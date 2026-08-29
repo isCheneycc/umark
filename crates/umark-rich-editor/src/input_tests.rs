@@ -1,6 +1,7 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Duration;
 
 use gpui::{AppContext as _, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, TestAppContext};
 use umark_document::{
@@ -39,6 +40,19 @@ fn layout_block(
         height: gpui::px(height),
         lines: Vec::new(),
     }
+}
+
+#[test]
+fn rich_editor_uses_the_exact_16_pixel_default_body_font() {
+    let theme = umark_theme::umark_light();
+    assert_eq!(
+        crate::editor::rich_font_size(&theme.typography.markdown.paragraph),
+        gpui::px(16.0)
+    );
+    assert_eq!(
+        crate::editor::metrics_for_block(&theme, RichBlockKind::Paragraph).size_points,
+        16.0
+    );
 }
 
 #[test]
@@ -227,6 +241,48 @@ fn projected_block_text(
         .visual_map
         .text_for_utf8_range(document, range)
         .unwrap_or_else(|error| panic!("test block text: {error}"))
+}
+
+#[gpui::test]
+fn focused_caret_blinks_on_a_native_half_second_cadence(cx: &mut TestAppContext) {
+    let (editor, cx) = cx.add_window_view(|window, cx| {
+        let document = cx.new(|_| DocumentBuffer::from_text("alpha"));
+        let parsed = Arc::new(parse(document.read(cx)));
+        crate::editor::RichEditor::new(document, parsed, umark_theme::umark_light(), window, cx)
+            .unwrap_or_else(|error| panic!("caret editor: {error}"))
+    });
+    editor.update(cx, |editor, cx| {
+        editor.start_caret_blinking_for_test(cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        editor.read_with(cx, |editor, _| editor.caret_blink_state_for_test()),
+        (true, true)
+    );
+
+    cx.background_executor
+        .advance_clock(Duration::from_millis(499));
+    cx.run_until_parked();
+    assert_eq!(
+        editor.read_with(cx, |editor, _| editor.caret_blink_state_for_test()),
+        (true, true)
+    );
+
+    cx.background_executor
+        .advance_clock(Duration::from_millis(1));
+    cx.run_until_parked();
+    assert_eq!(
+        editor.read_with(cx, |editor, _| editor.caret_blink_state_for_test()),
+        (true, false)
+    );
+
+    cx.background_executor
+        .advance_clock(Duration::from_millis(500));
+    cx.run_until_parked();
+    assert_eq!(
+        editor.read_with(cx, |editor, _| editor.caret_blink_state_for_test()),
+        (true, true)
+    );
 }
 
 #[gpui::test]
@@ -423,6 +479,50 @@ fn focused_syntax_switches_between_items_in_one_list_without_history(cx: &mut Te
             editor.document().read(cx).undo_history().undo_len(),
             undo_len
         );
+    });
+}
+
+#[gpui::test]
+fn caret_leaving_a_list_item_restores_its_native_bullet(cx: &mut TestAppContext) {
+    let source = "Hero requirements:\n\n- first\n- second\n";
+    let first = source.find("first").unwrap_or_else(|| panic!("first item"));
+    let list_start = source
+        .find("- first")
+        .unwrap_or_else(|| panic!("first marker"));
+    let paragraph_end = source.find('\n').unwrap_or_else(|| panic!("paragraph end"));
+    let (editor, cx) = cx.add_window_view(|window, cx| {
+        let document = cx.new(|_| DocumentBuffer::from_text(source));
+        let parsed = Arc::new(parse(document.read(cx)));
+        crate::editor::RichEditor::new(document, parsed, umark_theme::umark_light(), window, cx)
+            .unwrap_or_else(|error| panic!("blank separator editor: {error}"))
+    });
+    editor.update(cx, |editor, cx| {
+        assert!(matches!(
+            editor.focus_syntax_at(TextAnchor::after(Utf8Offset::new(first)), cx),
+            Ok(true)
+        ));
+        assert!(editor.focused_syntax_region().is_some_and(|focused| {
+            focused.unit_kind == crate::FocusedSyntaxUnitKind::ListItem
+        }));
+        let changed = editor.set_selection(
+            Selection::collapsed(TextAnchor::after(Utf8Offset::new(paragraph_end))),
+            cx,
+        );
+        assert!(matches!(changed, Ok(true)), "caret move: {changed:?}");
+        assert!(editor.focused_syntax_region().is_none());
+        let list_block = editor
+            .projection()
+            .and_then(|projection| projection.block_for_source(Utf8Offset::new(list_start)))
+            .unwrap_or_else(|| panic!("restored list block"));
+        let text = projected_block_text(
+            editor
+                .projection()
+                .unwrap_or_else(|| panic!("restored projection")),
+            editor.document().read(cx),
+            list_block,
+        );
+        assert!(text.contains("• first"));
+        assert!(!text.contains("- first"));
     });
 }
 
@@ -1608,6 +1708,51 @@ fn quote_presentation_replaces_only_atomic_bars_and_keeps_body_text() {
 }
 
 #[test]
+fn unordered_list_presentation_replaces_each_glyph_with_a_native_circle() {
+    let document = DocumentBuffer::from_text("- first\n- second\n- third\n");
+    let projection = project(&document);
+    let block = projection.block(0).unwrap_or_else(|| panic!("list block"));
+    let plan = crate::presentation::plan_structured_presentation(
+        &projection,
+        0,
+        crate::presentation::RichPresentationMetrics::try_new(
+            320.0,
+            48.0,
+            20.0,
+            umark_theme::umark_light()
+                .typography
+                .markdown
+                .code_block_layout,
+            umark_theme::umark_light().typography.markdown.list_indent,
+        )
+        .unwrap_or_else(|error| panic!("metrics: {error}")),
+        |text, _| text.len() as f32 * 8.0,
+        |_| crate::presentation::ImagePresentationState::NotRequested,
+    )
+    .unwrap_or_else(|error| panic!("list presentation: {error}"))
+    .unwrap_or_else(|| panic!("list presentation plan"));
+    let bullets = plan
+        .primitives
+        .iter()
+        .filter_map(|primitive| match primitive {
+            crate::presentation::RichPresentationPrimitive::ListBullet(bullet) => Some(bullet),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let hidden = crate::editor::replaced_visual_ranges_for_plan(&plan, block);
+    let text = projected_text(&projection, &document);
+
+    assert_eq!(bullets.len(), 3);
+    assert!(bullets.iter().all(|bullet| bullet.diameter.get() == 6.0));
+    assert_eq!(hidden.len(), 3);
+    assert!(
+        hidden
+            .iter()
+            .all(|range| { text.get(range.start().get()..range.end().get()) == Some("• ") })
+    );
+}
+
+#[test]
 fn exact_structured_selection_uses_the_painted_bounds() {
     let image_span = SourceSpan::try_new(Utf8Offset::new(7), Utf8Offset::new(25))
         .unwrap_or_else(|error| panic!("image span: {error}"));
@@ -1666,7 +1811,7 @@ fn native_table_pointer_target_uses_exact_painted_bounds() {
 }
 
 #[gpui::test]
-fn code_language_badge_inset_is_used_for_ime_candidate_geometry(cx: &mut TestAppContext) {
+fn code_language_badge_overlay_keeps_ime_on_the_code_row(cx: &mut TestAppContext) {
     let source = "```rust\nx\n```";
     let (editor, cx) = cx.add_window_view(|window, cx| {
         let document = cx.new(|_| DocumentBuffer::from_text(source));
@@ -1707,10 +1852,6 @@ fn code_language_badge_inset_is_used_for_ime_candidate_geometry(cx: &mut TestApp
     let candidate = candidate.unwrap_or_else(|| panic!("code candidate bounds"));
 
     assert!(
-        candidate.origin.y >= gpui::px(24.0),
-        "language badge header must move candidate below chrome: {candidate:?}"
-    );
-    assert!(
         candidate.origin.x >= gpui::px(36.0),
         "IME candidate must follow outer margin and inner padding: {candidate:?}"
     );
@@ -1718,6 +1859,7 @@ fn code_language_badge_inset_is_used_for_ime_candidate_geometry(cx: &mut TestApp
         let line =
             crate::selection_geometry::line_for_visual_utf16(&editor.state_ref().layouts, visual)
                 .unwrap_or_else(|| panic!("code line must remain mounted"));
+        assert_eq!(candidate.origin.y, line.origin.y);
         let selection = crate::selection_geometry::selection_bounds(line, 0, 1)
             .unwrap_or_else(|| panic!("code selection must use shaped geometry"));
         let clip = line
@@ -2556,6 +2698,41 @@ fn soft_wrap_candidates_never_split_extended_graphemes() {
                 .any(|offset| offset == slice.end_utf8)
         );
     }
+}
+
+#[gpui::test]
+fn styled_soft_wrapped_lines_keep_the_trailing_content_inset(cx: &mut TestAppContext) {
+    let source = "你是一名兼具品牌设计能力、交互设计能力和工程能力的资深创意前端工程师。请在当前代码仓库中，**直接设计并实现一个可运行、可构建、可继续替换正式素材的国际品牌官网。**\n";
+    let (editor, cx) = cx.add_window_view(|window, cx| {
+        let document = cx.new(|_| DocumentBuffer::from_text(source));
+        let parsed = Arc::new(parse(document.read(cx)));
+        crate::editor::RichEditor::new(document, parsed, umark_theme::umark_light(), window, cx)
+            .unwrap_or_else(|error| panic!("trailing inset editor: {error}"))
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+
+    editor.read_with(cx, |editor, _| {
+        let viewport = editor
+            .viewport_bounds()
+            .unwrap_or_else(|| panic!("trailing inset viewport"));
+        let safe_right = viewport.origin.x + viewport.size.width
+            - crate::selection_geometry::TEXT_TRAILING_INSET_X;
+        let lines = editor
+            .state_ref()
+            .layouts
+            .iter()
+            .flat_map(|layout| &layout.lines)
+            .collect::<Vec<_>>();
+        assert!(lines.len() >= 2, "fixture must soft-wrap");
+        for line in lines {
+            let painted_right = line.origin.x + line.text_inset_x + line.shaped.width();
+            assert!(
+                painted_right <= safe_right,
+                "painted line right {painted_right:?} escaped safe right {safe_right:?}"
+            );
+        }
+    });
 }
 
 #[test]

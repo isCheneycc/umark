@@ -14,7 +14,7 @@ use gpui_component::{
 };
 
 use crate::{
-    icons::{UmarkIcon, title_bar_icon},
+    icons::{TITLE_BAR_COMPONENT_SIZE, TITLE_BAR_CONTROL_SIZE, UmarkIcon, title_bar_icon},
     mode_switcher::{ModeSwitcherHandlers, ModeSwitcherState, render_mode_switcher},
     shell_layout::{SIDEBAR_DIVIDER_WIDTH, TRAFFIC_LIGHT_SAFE_AREA},
     shell_state::{LEFT_SIDEBAR_DEFAULT_WIDTH, RIGHT_SIDEBAR_DEFAULT_WIDTH},
@@ -194,7 +194,8 @@ pub fn render_workspace_title_bar(
                 .child(title_bar_control_guard(
                     "title-file-sidebar-control-guard",
                     Button::new("title-toggle-file-sidebar")
-                        .small()
+                        .with_size(px(TITLE_BAR_COMPONENT_SIZE))
+                        .size(px(TITLE_BAR_CONTROL_SIZE))
                         .ghost()
                         .icon(title_bar_icon(UmarkIcon::SidebarLeft))
                         .tooltip(if left_visible {
@@ -214,7 +215,8 @@ pub fn render_workspace_title_bar(
                 .child(title_bar_control_guard(
                     "title-outline-control-guard",
                     Button::new("title-toggle-outline")
-                        .small()
+                        .with_size(px(TITLE_BAR_COMPONENT_SIZE))
+                        .size(px(TITLE_BAR_CONTROL_SIZE))
                         .ghost()
                         .icon(title_bar_icon(UmarkIcon::SidebarRight))
                         .tooltip(if right_visible {
@@ -306,13 +308,11 @@ mod tests {
         assert!(source.contains(".pr(px(TITLE_BAR_RIGHT_INSET))"));
         assert!(source.contains("const TITLE_BAR_RIGHT_INSET: f32 = 12.0"));
         assert!(source.contains(
-            "Button::new(\"title-toggle-file-sidebar\")\n                        .small()"
+            "Button::new(\"title-toggle-file-sidebar\")\n                        .with_size(px(TITLE_BAR_COMPONENT_SIZE))\n                        .size(px(TITLE_BAR_CONTROL_SIZE))"
         ));
-        assert!(
-            source.contains(
-                "Button::new(\"title-toggle-outline\")\n                        .small()"
-            )
-        );
+        assert!(source.contains(
+            "Button::new(\"title-toggle-outline\")\n                        .with_size(px(TITLE_BAR_COMPONENT_SIZE))\n                        .size(px(TITLE_BAR_CONTROL_SIZE))"
+        ));
         assert!(!body.contains(".checked("));
         assert!(!body.contains(".selected("));
         assert_eq!(body.matches("title_bar_control_guard(").count(), 4);
@@ -331,7 +331,7 @@ mod tests {
     }
 
     #[test]
-    fn enlarged_product_icons_fit_the_existing_title_bar() {
+    fn product_icons_fit_the_existing_title_bar() {
         let vertical_inset =
             centered_vertical_inset(TITLE_BAR_HEIGHT, UMARK_ICON_METRICS.title_bar);
         assert!(vertical_inset >= 8.0);

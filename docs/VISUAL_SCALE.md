@@ -4,8 +4,10 @@
 
 Step 16C-V2A establishes the default desktop reading scale. Renderer-neutral
 typography remains owned by `umark-theme`; GPUI adapters consume those metrics
-without private per-view font defaults. Light and Catppuccin Macchiato use the
-same geometry and differ only in color.
+without private per-view font defaults. Rich Edit resolves those metrics
+directly as macOS logical pixels, so the 16-point Markdown body cannot be
+silently rescaled by an unrelated window `rem` value. Light and Catppuccin
+Macchiato use the same geometry and differ only in color.
 
 ## Typography
 
@@ -45,14 +47,15 @@ typography for a Heading, Quote, Code block, or other Rich block.
 
 | Semantic role | V2A canvas |
 |---|---:|
-| Title bar | 18 × 18 |
+| Title bar | 16 × 16 |
 | Primary toolbar | 18 × 18 |
 | Sidebar | 18 × 18 |
 | Inline status | 16 × 16 |
 
-The five current title-bar product controls all use the 18-point title-bar
-metric. Native macOS traffic lights, system-owned native icon geometry, the App
-icon, Finder Quick Look icon, and decorative dividers are outside this scale.
+The five current title-bar product controls all use the 16-point title-bar
+metric inside unchanged 24-point button bounds. Native macOS traffic lights,
+system-owned native icon geometry, the App icon, Finder Quick Look icon, and
+decorative dividers are outside this scale.
 
 ## Layout contract
 
